@@ -241,7 +241,6 @@ fn plan_response_framing(
 ) -> Result<BodyMode, EncodeError> {
     let tunnel = request_method == Method::CONNECT && status.is_success();
     let strictly_forbidden = status.is_informational() || status == StatusCode::NO_CONTENT;
-    let metadata_only = request_method == Method::HEAD || status == StatusCode::NOT_MODIFIED;
 
     if tunnel || strictly_forbidden {
         if metadata.size.exact() != Some(0) || metadata.trailers != TrailerHint::None {
@@ -253,9 +252,20 @@ fn plan_response_framing(
         return Ok(BodyMode::None);
     }
 
-    if metadata_only {
-        // These headers describe the corresponding representation, but no
-        // producer frames are sent and its payload bounds are not consumed.
+    if status == StatusCode::NOT_MODIFIED {
+        // A 304 has no content. Never synthesize Content-Length: a caller may
+        // supply one only when it equals the corresponding 200 representation
+        // length, which this layer cannot know.
+        if headers.contains_key(TRANSFER_ENCODING) {
+            return Err(EncodeError::InvalidFraming);
+        }
+        parse_content_length(headers).map_err(map_head_error)?;
+        return Ok(BodyMode::None);
+    }
+
+    if request_method == Method::HEAD {
+        // HEAD describes the corresponding representation, but no producer
+        // frames are sent and its payload bounds are not consumed.
         plan_representation_framing(headers, version, metadata)?;
         return Ok(BodyMode::None);
     }
@@ -966,16 +976,67 @@ mod tests {
     }
 
     #[test]
-    fn metadata_only_responses_suppress_payload_but_not_representation_headers() {
-        for (method, status) in [(Method::HEAD, StatusCode::OK), (Method::GET, StatusCode::NOT_MODIFIED)] {
-            let metadata = BodyMetadata::exact(123);
-            let head =
-                encode_response_head(status, Version::HTTP_11, HeaderMap::new(), metadata, &method, LIMITS).unwrap();
-            assert_eq!(head.head.body, BodyMode::None);
-            assert!(head.bytes.windows(21).any(|b| b == b"content-length: 123\r\n"));
-            let mut encoder = BodyEncoder::new(head.head.body, metadata, LIMITS).unwrap();
-            assert!(encoder.finish().unwrap().is_empty());
-        }
+    fn head_preserves_representation_length_and_304_never_synthesizes_one() {
+        let metadata = BodyMetadata::exact(123);
+        let head = encode_response_head(
+            StatusCode::OK,
+            Version::HTTP_11,
+            HeaderMap::new(),
+            metadata,
+            &Method::HEAD,
+            LIMITS,
+        )
+        .unwrap();
+        assert_eq!(head.head.body, BodyMode::None);
+        assert!(head.bytes.windows(21).any(|b| b == b"content-length: 123\r\n"));
+        let mut encoder = BodyEncoder::new(head.head.body, metadata, LIMITS).unwrap();
+        assert!(encoder.finish().unwrap().is_empty());
+
+        let metadata = BodyMetadata::exact(0);
+        let not_modified = encode_response_head(
+            StatusCode::NOT_MODIFIED,
+            Version::HTTP_11,
+            HeaderMap::new(),
+            metadata,
+            &Method::GET,
+            LIMITS,
+        )
+        .unwrap();
+        assert_eq!(not_modified.head.body, BodyMode::None);
+        assert!(!not_modified.bytes.windows(14).any(|b| b == b"content-length"));
+        let mut encoder = BodyEncoder::new(not_modified.head.body, metadata, LIMITS).unwrap();
+        assert!(encoder.finish().unwrap().is_empty());
+
+        let metadata = BodyMetadata::exact(123);
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("123"));
+        let supplied = encode_response_head(
+            StatusCode::NOT_MODIFIED,
+            Version::HTTP_11,
+            headers,
+            metadata,
+            &Method::GET,
+            LIMITS,
+        )
+        .unwrap();
+        assert_eq!(supplied.head.body, BodyMode::None);
+        assert!(supplied.bytes.windows(21).any(|b| b == b"content-length: 123\r\n"));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        assert_eq!(
+            encode_response_head(
+                StatusCode::NOT_MODIFIED,
+                Version::HTTP_11,
+                headers,
+                BodyMetadata::exact(0),
+                &Method::GET,
+                LIMITS
+            )
+            .unwrap_err(),
+            EncodeError::InvalidFraming
+        );
+
         let metadata = BodyMetadata::unknown();
         assert_eq!(
             encode_response_head(

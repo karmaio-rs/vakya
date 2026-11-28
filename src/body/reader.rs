@@ -61,17 +61,28 @@ impl<R: AsyncRead + 'static> ReaderBody<R> {
     /// # Errors
     /// Returns `InvalidInput` for zero or sizes greater than `isize::MAX`.
     pub fn with_chunk_size(reader: R, chunk_size: usize) -> io::Result<Self> {
+        let mut body = Self {
+            reads: OwnedRead::new(reader),
+            chunk_size: DEFAULT_CHUNK,
+            done: false,
+        };
+        body.set_chunk_size(chunk_size)?;
+        Ok(body)
+    }
+
+    /// Updates the maximum read and recycling bound.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` for zero or sizes greater than `isize::MAX`.
+    pub(super) fn set_chunk_size(&mut self, chunk_size: usize) -> io::Result<()> {
         if chunk_size == 0 || chunk_size > isize::MAX as usize {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid reader body chunk size",
             ));
         }
-        Ok(Self {
-            reads: OwnedRead::new(reader),
-            chunk_size,
-            done: false,
-        })
+        self.chunk_size = chunk_size;
+        Ok(())
     }
 
     /// Cancel and settle any retained read, returning the original reader and buffer.

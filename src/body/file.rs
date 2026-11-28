@@ -7,20 +7,25 @@ use karmaio::{
 };
 use std::io;
 
-/// A supplied file streamed positionally within its metadata length snapshot.
+/// The default maximum bytes read per frame.
+const DEFAULT_CHUNK: usize = 16 * 1024;
+
+/// A supplied file streamed positionally within a byte extent.
 ///
-/// Reads start at offset zero and use bounded 16 KiB chunks, independent of the
-/// file descriptor's seek position. Exact remaining length is advertised and
-/// trailers are absent. Growth beyond the initial snapshot is ignored; EOF
-/// before that boundary is `UnexpectedEof`. This is a length snapshot, not a
-/// snapshot of file contents: concurrent writes may change bytes within it.
-/// Frame waits retain the same owned-reader operation machinery as [`ReaderBody`].
-/// File acquisition, paths, routing, permissions, MIME types, and ranges remain
-/// application policy. Reading and metadata require an active Karmaio runtime.
+/// Reads start at the configured offset and use bounded 16 KiB chunks by
+/// default, independent of the file descriptor's seek position. Exact remaining
+/// length is advertised and trailers are absent. Growth beyond the extent is
+/// ignored; EOF before the extent boundary is `UnexpectedEof`. This is a length
+/// snapshot, not a snapshot of file contents: concurrent writes may change bytes
+/// within it. Frame waits retain the same owned-reader operation machinery as
+/// [`ReaderBody`]. File acquisition, paths, routing, permissions, MIME types,
+/// and ranges remain application policy. Reading and metadata require an active
+/// Karmaio runtime.
 pub struct FileBody {
     reader: ReaderBody<PositionalFile>,
     snapshot_len: u64,
     remaining: u64,
+    chunk_size: usize,
     done: bool,
 }
 
@@ -28,7 +33,8 @@ pub struct FileBody {
 pub struct FileParts {
     /// The originally supplied file, with its descriptor seek position untouched.
     pub file: File,
-    /// Initial metadata length used as the body boundary.
+    /// The body boundary: the metadata length for [`FileBody::new`], or
+    /// `offset + length` for [`FileBody::from_range`].
     pub snapshot_len: u64,
     /// Next positional offset after successful reads, including raced completion.
     pub offset: u64,
@@ -45,12 +51,40 @@ impl FileBody {
     /// Returns the original metadata error. On failure the supplied file is dropped.
     pub async fn new(file: File) -> io::Result<Self> {
         let snapshot_len = file.metadata().await?.len();
+        Self::from_range(file, 0, snapshot_len)
+    }
+
+    /// Stream `length` bytes starting at `offset` without querying metadata.
+    ///
+    /// The caller owns the range decision (for example, an HTTP byte range). The
+    /// body ends after `length` bytes; a short read before that boundary is
+    /// `UnexpectedEof`. The caller must ensure the range is within the file at
+    /// the time of the read.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` if `offset + length` overflows `u64`.
+    pub fn from_range(file: File, offset: u64, length: u64) -> io::Result<Self> {
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file body extent overflow"))?;
+        let reader = ReaderBody::with_chunk_size(PositionalFile { file, offset }, DEFAULT_CHUNK)?;
         Ok(Self {
-            reader: ReaderBody::new(PositionalFile { file, offset: 0 }),
-            snapshot_len,
-            remaining: snapshot_len,
+            reader,
+            snapshot_len: end,
+            remaining: length,
+            chunk_size: DEFAULT_CHUNK,
             done: false,
         })
+    }
+
+    /// Sets the maximum bytes read per frame.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` for zero or sizes greater than `isize::MAX`.
+    pub fn with_chunk_size(mut self, chunk_size: usize) -> io::Result<Self> {
+        self.reader.set_chunk_size(chunk_size)?;
+        self.chunk_size = chunk_size;
+        Ok(self)
     }
 
     /// Cancel and settle a retained positional read and recover the supplied file.
@@ -79,7 +113,7 @@ impl Body for FileBody {
             self.done = true;
             return Ok(None);
         }
-        let width = self.remaining.min(16 * 1024) as usize;
+        let width = self.remaining.min(self.chunk_size as u64) as usize;
         match self.reader.next_chunk(width).await {
             Ok(Some(buffer)) => {
                 self.remaining -= buffer.len() as u64;
