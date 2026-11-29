@@ -14,9 +14,11 @@ pub(crate) fn channel<T, E>() -> (Producer<T, E>, Consumer<T, E>) {
 /// Stores protocol-specific policy in the existing shared allocation.
 pub(crate) fn channel_with_policy<T, E, P>(policy: P) -> (Producer<T, E, P>, Consumer<T, E, P>) {
     let shared = Rc::new(Shared {
-        state: RefCell::new(State::Idle),
-        producer_waker: RefCell::new(None),
-        consumer_waker: RefCell::new(None),
+        inner: RefCell::new(Inner {
+            state: State::Idle,
+            producer_waker: None,
+            consumer_waker: None,
+        }),
         policy,
     });
 
@@ -39,10 +41,16 @@ enum EndpointLifecycle {
 }
 
 struct Shared<T, E, P> {
-    state: RefCell<State<T, E>>,
-    producer_waker: RefCell<Option<Waker>>,
-    consumer_waker: RefCell<Option<Waker>>,
+    inner: RefCell<Inner<T, E>>,
     policy: P,
+}
+
+/// Rendezvous state and both wakers share one borrow flag. Wakers are always
+/// taken out and woken after the borrow is released.
+struct Inner<T, E> {
+    state: State<T, E>,
+    producer_waker: Option<Waker>,
+    consumer_waker: Option<Waker>,
 }
 
 enum State<T, E> {
@@ -86,7 +94,7 @@ impl<T, E, P> Producer<T, E, P> {
 
     /// Returns whether the consumer endpoint has been abandoned.
     pub(crate) fn is_abandoned(&self) -> bool {
-        matches!(*self.shared.state.borrow(), State::Abandoned(_))
+        matches!(self.shared.inner.borrow().state, State::Abandoned(_))
     }
 
     /// Closes the body normally and wakes a waiting consumer.
@@ -105,11 +113,11 @@ impl<T, E, P> Producer<T, E, P> {
         }
 
         let wake = {
-            let mut state = self.shared.state.borrow_mut();
-            match &*state {
+            let mut inner = self.shared.inner.borrow_mut();
+            match &inner.state {
                 State::Idle | State::Demanded => {
-                    *state = terminal;
-                    self.shared.consumer_waker.borrow_mut().take()
+                    inner.state = terminal;
+                    inner.consumer_waker.take()
                 }
                 State::Abandoned(_) => None,
                 State::Offered(_) => {
@@ -154,19 +162,20 @@ impl<T, E, P> Drop for Consumer<T, E, P> {
             return;
         }
 
+        // An offered item stays in the abandoned state for its `Offer` to reclaim.
         let wake = {
-            let mut state = self.shared.state.borrow_mut();
-            let offered = match std::mem::replace(&mut *state, State::Abandoned(None)) {
+            let mut inner = self.shared.inner.borrow_mut();
+            let offered = match std::mem::replace(&mut inner.state, State::Abandoned(None)) {
                 State::Offered(item) => Some(item),
                 State::Abandoned(item) => item,
                 State::Idle | State::Demanded => None,
                 terminal @ (State::Closed | State::Disconnected | State::Failed(_)) => {
-                    *state = terminal;
+                    inner.state = terminal;
                     return;
                 }
             };
-            *state = State::Abandoned(offered);
-            self.shared.producer_waker.borrow_mut().take()
+            inner.state = State::Abandoned(offered);
+            inner.producer_waker.take()
         };
         wake_one(wake);
     }
@@ -181,25 +190,23 @@ impl<T, E, P> Future for Demand<'_, T, E, P> {
     type Output = Result<(), DemandError>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let shared = &self.producer.shared;
-        let state = shared.state.borrow_mut();
+        let mut inner = self.producer.shared.inner.borrow_mut();
 
-        match &*state {
-            State::Demanded => Poll::Ready(Ok(())),
+        match &inner.state {
+            State::Demanded | State::Offered(_) => Poll::Ready(Ok(())),
             State::Idle => {
-                replace_waker(&mut shared.producer_waker.borrow_mut(), context.waker());
+                replace_waker(&mut inner.producer_waker, context.waker());
                 Poll::Pending
             }
             State::Abandoned(_) => Poll::Ready(Err(DemandError::Abandoned)),
             State::Closed | State::Disconnected | State::Failed(_) => Poll::Ready(Err(DemandError::Closed)),
-            State::Offered(_) => Poll::Ready(Ok(())),
         }
     }
 }
 
 impl<T, E, P> Drop for Demand<'_, T, E, P> {
     fn drop(&mut self) {
-        self.producer.shared.producer_waker.borrow_mut().take();
+        self.producer.shared.inner.borrow_mut().producer_waker.take();
     }
 }
 
@@ -230,35 +237,34 @@ impl<T, E, P> Future for Offer<'_, T, E, P> {
         let this = self.get_mut();
         let shared = &this.producer.shared;
 
-        if matches!(this.lifecycle, OfferLifecycle::Pending(_)) {
+        if let OfferLifecycle::Pending(_) = this.lifecycle {
             let OfferLifecycle::Pending(item) = std::mem::replace(&mut this.lifecycle, OfferLifecycle::Submitted)
             else {
                 unreachable!();
             };
-            let mut state = shared.state.borrow_mut();
-            match &mut *state {
-                State::Idle | State::Demanded => {
-                    *state = State::Offered(item);
-                    replace_waker(&mut shared.producer_waker.borrow_mut(), context.waker());
-                    let wake = shared.consumer_waker.borrow_mut().take();
-                    drop(state);
-                    wake_one(wake);
-                    return Poll::Pending;
+            let wake = {
+                let mut inner = shared.inner.borrow_mut();
+                match &inner.state {
+                    State::Idle | State::Demanded => {
+                        inner.state = State::Offered(item);
+                        replace_waker(&mut inner.producer_waker, context.waker());
+                        inner.consumer_waker.take()
+                    }
+                    State::Abandoned(_) => return Poll::Ready(Err(OfferError::Abandoned(item))),
+                    State::Closed | State::Disconnected | State::Failed(_) => {
+                        return Poll::Ready(Err(OfferError::Closed(item)));
+                    }
+                    State::Offered(_) => unreachable!("one producer submitted overlapping offers"),
                 }
-                State::Abandoned(_) => {
-                    return Poll::Ready(Err(OfferError::Abandoned(item)));
-                }
-                State::Closed | State::Disconnected | State::Failed(_) => {
-                    return Poll::Ready(Err(OfferError::Closed(item)));
-                }
-                State::Offered(_) => unreachable!("one producer submitted overlapping offers"),
-            }
+            };
+            wake_one(wake);
+            return Poll::Pending;
         }
 
-        let mut state = shared.state.borrow_mut();
-        match &mut *state {
+        let mut inner = shared.inner.borrow_mut();
+        match &mut inner.state {
             State::Offered(_) => {
-                replace_waker(&mut shared.producer_waker.borrow_mut(), context.waker());
+                replace_waker(&mut inner.producer_waker, context.waker());
                 Poll::Pending
             }
             State::Idle | State::Demanded => Poll::Ready(Ok(())),
@@ -275,25 +281,20 @@ impl<T, E, P> Future for Offer<'_, T, E, P> {
 
 impl<T, E, P> Drop for Offer<'_, T, E, P> {
     fn drop(&mut self) {
-        self.producer.shared.producer_waker.borrow_mut().take();
-        if matches!(self.lifecycle, OfferLifecycle::Pending(_)) {
-            return;
-        }
-
         let (item, wake) = {
-            let mut state = self.producer.shared.state.borrow_mut();
-            match std::mem::replace(&mut *state, State::Idle) {
-                State::Offered(item) => (Some(item), self.producer.shared.consumer_waker.borrow_mut().take()),
+            let mut inner = self.producer.shared.inner.borrow_mut();
+            inner.producer_waker.take();
+            if matches!(self.lifecycle, OfferLifecycle::Pending(_)) {
+                return;
+            }
+            match std::mem::replace(&mut inner.state, State::Idle) {
+                State::Offered(item) => (Some(item), inner.consumer_waker.take()),
                 State::Abandoned(item) => {
-                    *state = State::Abandoned(None);
+                    inner.state = State::Abandoned(None);
                     (item, None)
                 }
-                other @ (State::Idle | State::Demanded) => {
-                    *state = other;
-                    (None, None)
-                }
-                other @ (State::Closed | State::Disconnected | State::Failed(_)) => {
-                    *state = other;
+                other => {
+                    inner.state = other;
                     (None, None)
                 }
             }
@@ -327,53 +328,44 @@ impl<T, E, P> Future for Take<'_, T, E, P> {
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let consumer = &mut self.get_mut().consumer;
-        let shared = &consumer.shared;
-        let mut state = shared.state.borrow_mut();
-
-        match std::mem::replace(&mut *state, State::Idle) {
-            State::Idle | State::Demanded => {
-                *state = State::Demanded;
-                replace_waker(&mut shared.consumer_waker.borrow_mut(), context.waker());
-                let wake = shared.producer_waker.borrow_mut().take();
-                drop(state);
-                wake_one(wake);
-                Poll::Pending
+        let (output, wake) = {
+            let mut inner = consumer.shared.inner.borrow_mut();
+            match std::mem::replace(&mut inner.state, State::Idle) {
+                State::Idle | State::Demanded => {
+                    inner.state = State::Demanded;
+                    replace_waker(&mut inner.consumer_waker, context.waker());
+                    (Poll::Pending, inner.producer_waker.take())
+                }
+                State::Offered(item) => (Poll::Ready(Ok(Some(item))), inner.producer_waker.take()),
+                State::Closed => {
+                    inner.state = State::Closed;
+                    (Poll::Ready(Ok(None)), None)
+                }
+                State::Failed(error) => {
+                    inner.state = State::Closed;
+                    (Poll::Ready(Err(TakeError::Failed(error))), None)
+                }
+                State::Disconnected => {
+                    inner.state = State::Closed;
+                    (Poll::Ready(Err(TakeError::Disconnected)), None)
+                }
+                State::Abandoned(item) => {
+                    inner.state = State::Abandoned(item);
+                    unreachable!("an abandoned consumer cannot be polled")
+                }
             }
-            State::Offered(item) => {
-                let wake = shared.producer_waker.borrow_mut().take();
-                drop(state);
-                wake_one(wake);
-                Poll::Ready(Ok(Some(item)))
-            }
-            State::Closed => {
-                *state = State::Closed;
-                drop(state);
-                consumer.lifecycle = EndpointLifecycle::Complete;
-                Poll::Ready(Ok(None))
-            }
-            State::Failed(error) => {
-                *state = State::Closed;
-                drop(state);
-                consumer.lifecycle = EndpointLifecycle::Complete;
-                Poll::Ready(Err(TakeError::Failed(error)))
-            }
-            State::Disconnected => {
-                *state = State::Closed;
-                drop(state);
-                consumer.lifecycle = EndpointLifecycle::Complete;
-                Poll::Ready(Err(TakeError::Disconnected))
-            }
-            State::Abandoned(item) => {
-                *state = State::Abandoned(item);
-                unreachable!("an abandoned consumer cannot be polled")
-            }
+        };
+        if matches!(output, Poll::Ready(Ok(None) | Err(_))) {
+            consumer.lifecycle = EndpointLifecycle::Complete;
         }
+        wake_one(wake);
+        output
     }
 }
 
 impl<T, E, P> Drop for Take<'_, T, E, P> {
     fn drop(&mut self) {
-        self.consumer.shared.consumer_waker.borrow_mut().take();
+        self.consumer.shared.inner.borrow_mut().consumer_waker.take();
     }
 }
 
@@ -386,10 +378,11 @@ impl<T, E, P> Future for Abandoned<'_, T, E, P> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        if self.producer.is_abandoned() {
+        let mut inner = self.producer.shared.inner.borrow_mut();
+        if matches!(inner.state, State::Abandoned(_)) {
             Poll::Ready(())
         } else {
-            replace_waker(&mut self.producer.shared.producer_waker.borrow_mut(), context.waker());
+            replace_waker(&mut inner.producer_waker, context.waker());
             Poll::Pending
         }
     }
@@ -397,7 +390,7 @@ impl<T, E, P> Future for Abandoned<'_, T, E, P> {
 
 impl<T, E, P> Drop for Abandoned<'_, T, E, P> {
     fn drop(&mut self) {
-        self.producer.shared.producer_waker.borrow_mut().take();
+        self.producer.shared.inner.borrow_mut().producer_waker.take();
     }
 }
 
