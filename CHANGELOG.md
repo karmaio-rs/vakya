@@ -9,6 +9,7 @@ The project follows [Semantic Versioning](https://semver.org/). During the `0.1.
 ### Added
 
 - `Connection` implements `IntoFuture`, so a connection can be awaited or spawned directly.
+- `RequestContext::into_parts` separates a `RequestControl` (close and informational responses) from an `UpgradeSlot`, so each can be handed to different code.
 
 ### Changed
 
@@ -18,6 +19,7 @@ The project follows [Semantic Versioning](https://semver.org/). During the `0.1.
 - **Breaking:** concurrent `SendRequest::reserve` calls now wait in arrival order instead of failing with `Busy`.
 - **Breaking:** removed `SendRequest::send_request_with_upgrade`, `SendRequest::send_request_with_typed_upgrade`, `PendingResponse::response_with_upgrade`, and `PendingResponse::response_with_typed_upgrade`. Claim with `PendingResponse::on_upgrade` before awaiting `PendingResponse::response`.
 - **Breaking:** upgrade claims are a single `OnUpgrade` that resolves to `BoxedUpgraded`. Removed `on_upgrade_typed` and `BoxedOnUpgrade`; recover concrete halves with `BoxedUpgraded::downcast`, or leave the upgrade unclaimed to receive them from `ConnectionOutcome::Upgraded`.
+- **Breaking:** server connections accept an `HttpService` instead of `Service<(Request<Incoming>, RequestContext)>`. Every `Service<Request<Incoming>>` is an `HttpService`; wrap handlers that need the context with `server::with_context`. Removed `request_service_fn` and `RequestServiceFn`.
 - **Breaking:** `SizeHint::with_bounds` returns `Option<SizeHint>` instead of a `LocalMessage` error.
 - **Breaking:** removed `BusyReason::ReservationWaiter`; reservations no longer fail while another waits.
 - **Breaking:** `TlsInfo::alpn_protocol` returns the negotiated identifier borrowed from the value (`Option<&[u8]>`) rather than a `'static` slice.

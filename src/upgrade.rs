@@ -146,7 +146,14 @@ pub(crate) trait UpgradeStorage {
     fn upgrade_state(&self) -> &RefCell<UpgradeState>;
 }
 
-pub(crate) struct UpgradeSlot {
+/// The one place an exchange's upgrade can be claimed from.
+///
+/// A slot is separated from a server's request context with
+/// [`crate::server::RequestContext::into_parts`], so an upgrade can be claimed
+/// apart from the other request controls. It is not cloneable and does not
+/// require `Send` or `Sync`. Dropping an unclaimed slot leaves the transport to
+/// [`crate::connection::ConnectionOutcome::Upgraded`].
+pub struct UpgradeSlot {
     shared: Rc<dyn UpgradeStorage>,
 }
 
@@ -157,7 +164,13 @@ impl fmt::Debug for UpgradeSlot {
 }
 
 impl UpgradeSlot {
-    pub(crate) fn claim(&mut self) -> OnUpgrade {
+    /// Claim upgraded I/O, delivered after HTTP hands off the transport.
+    ///
+    /// Claim before handoff. A duplicate claim fails with `Upgrade`, as do
+    /// claims after the driver retires or transfers the transport. Dropping
+    /// the claim before delivery returns the transport through
+    /// [`crate::connection::ConnectionOutcome::Upgraded`] instead.
+    pub fn on_upgrade(&mut self) -> OnUpgrade {
         let mut state = self.shared.upgrade_state().borrow_mut();
         match state.phase {
             ClaimPhase::Unclaimed => state.phase = ClaimPhase::Claimed { alive: true },
@@ -531,8 +544,8 @@ mod tests {
     fn boxed_claim_delivery_and_abandonment_preserve_ownership() {
         karmaio::Runtime::new().unwrap().block_on(async {
             let (pending, mut slot) = channel();
-            let claim = slot.claim();
-            assert_eq!(slot.claim().await.unwrap_err().kind(), ErrorKind::Upgrade);
+            let claim = slot.on_upgrade();
+            assert_eq!(slot.on_upgrade().await.unwrap_err().kind(), ErrorKind::Upgrade);
             assert_eq!(
                 pending
                     .fulfill(Upgraded {
@@ -549,7 +562,7 @@ mod tests {
 
             {
                 let (pending, mut slot) = channel();
-                drop(slot.claim());
+                drop(slot.on_upgrade());
                 let returned = pending
                     .fulfill(Upgraded {
                         reader: Reader::new([]),
@@ -580,11 +593,11 @@ mod tests {
                 })
                 .unwrap_err();
             assert_eq!(returned.read_ahead(), b"returned");
-            assert_eq!(slot.claim().await.unwrap_err().kind(), ErrorKind::Upgrade);
+            assert_eq!(slot.on_upgrade().await.unwrap_err().kind(), ErrorKind::Upgrade);
 
             let (pending, mut slot) = channel();
             drop(pending);
-            assert_eq!(slot.claim().await.unwrap_err().kind(), ErrorKind::Upgrade);
+            assert_eq!(slot.on_upgrade().await.unwrap_err().kind(), ErrorKind::Upgrade);
         });
     }
 
@@ -594,9 +607,9 @@ mod tests {
             let (pending, mut slot) = channel();
             let count = Arc::new(WakeCount(AtomicUsize::new(0)));
             let waker = Waker::from(count.clone());
-            let mut upgrade = pin!(slot.claim());
+            let mut upgrade = pin!(slot.on_upgrade());
             assert!(upgrade.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
-            let duplicate = slot.claim();
+            let duplicate = slot.on_upgrade();
             assert_eq!(duplicate.await.unwrap_err().kind(), ErrorKind::Upgrade);
             drop(pending);
             assert!(count.0.load(Ordering::Relaxed) > 0);

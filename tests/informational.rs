@@ -22,8 +22,7 @@ use vakya::{
     body::{Body, BodyExt, Either, Empty, Frame, Full, Incoming, SizeHint, TrailerHint},
     client::{ResponseEvent, conn::http1::Builder as Client},
     error::ErrorKind,
-    server::{RequestContext, conn::http1::Builder as Server},
-    service::service_fn,
+    server::{RequestContext, conn::http1::Builder as Server, with_context},
 };
 fn reader(bytes: &'static [u8]) -> Reader {
     Reader::new([ReadStep::Data(Bytes::from_static(bytes))])
@@ -46,7 +45,7 @@ fn upload() -> Request<Full<Bytes>> {
 fn server_informationals_are_acknowledged_after_write_and_enforce_limits() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let (writer, bytes) = ObservedWriter::new();
-        let service = service_fn(async |(_, mut context): (Request<Incoming>, RequestContext)| {
+        let service = with_context(async |_request, mut context| {
             for status in [100, 101, 200] {
                 assert_eq!(
                     context.send_informational(info(status)).await.unwrap_err().kind(),
@@ -278,7 +277,7 @@ fn expect_echo_survives_context_drop_and_buffered_payload_without_late_continue(
             } else {
                 vec![ReadStep::Data(Bytes::from([head.as_slice(), b"upload"].concat()))]
             };
-            let service = vakya::server::request_service_fn(async |request: Request<Incoming>| {
+            let service = vakya::service::service_fn(async |request: Request<Incoming>| {
                 Ok::<_, Infallible>(Response::new(request.into_body()))
             });
             let (writer, bytes) = ObservedWriter::new();
@@ -321,9 +320,8 @@ fn late_context_sends_fail_without_emitting_an_extra_head() {
         }
     }
     karmaio::Runtime::new().unwrap().block_on(async {
-        let service = service_fn(async |(_, context): (Request<Incoming>, RequestContext)| {
-            Ok::<_, Infallible>(Response::new(Late { context: Some(context) }))
-        });
+        let service =
+            with_context(async |_request, context| Ok::<_, Infallible>(Response::new(Late { context: Some(context) })));
         let (writer, bytes) = ObservedWriter::new();
         Server::new()
             .serve_connection(
@@ -354,19 +352,17 @@ fn supplied_tcp_continue_supports_demand_before_and_after_service_return() {
                 )
                 .await;
                 let (server, _) = accepted.unwrap();
-                let service = service_fn(
-                    async |(mut request, mut context): (Request<Incoming>, RequestContext)| {
-                        context.send_informational(info(103)).await.unwrap();
-                        if consume_first {
-                            let body = request.body_mut().collect(16).await.unwrap();
-                            assert_eq!(body.bytes().as_ref(), b"upload");
-                            Ok::<_, Infallible>(Response::new(Either::Left(Full::new(body.into_parts().0))))
-                        } else {
-                            drop(context);
-                            Ok(Response::new(Either::Right(request.into_body())))
-                        }
-                    },
-                );
+                let service = with_context(async |mut request, mut context| {
+                    context.send_informational(info(103)).await.unwrap();
+                    if consume_first {
+                        let body = request.body_mut().collect(16).await.unwrap();
+                        assert_eq!(body.bytes().as_ref(), b"upload");
+                        Ok::<_, Infallible>(Response::new(Either::Left(Full::new(body.into_parts().0))))
+                    } else {
+                        drop(context);
+                        Ok(Response::new(Either::Right(request.into_body())))
+                    }
+                });
                 let server = Server::new().serve_tcp(server, service);
                 let (sender, driver) = Client::new()
                     .continue_wait(Some(Duration::from_secs(30)))
@@ -432,7 +428,7 @@ fn canceled_informational_waiter_does_not_drop_in_flight_head_before_final() {
             complete: complete.clone(),
             bytes: bytes.clone(),
         };
-        let service = service_fn(async |(_, mut context): (Request<Incoming>, RequestContext)| {
+        let service = with_context(async |_request, mut context| {
             {
                 let mut informational = pin!(context.send_informational(info(103)));
                 assert!(poll(informational.as_mut()).is_pending());
@@ -493,12 +489,10 @@ fn receive_failure_settles_an_in_flight_informational_write() {
             ReadStep::Wait(started.clone()),
             ReadStep::Error(io::Error::other("original receive failure")),
         ]);
-        let service = service_fn(
-            async |(mut request, mut context): (Request<Incoming>, RequestContext)| {
-                let _ = pair(context.send_informational(info(103)), request.body_mut().collect(8)).await;
-                Ok::<_, Infallible>(Response::new(Empty::new()))
-            },
-        );
+        let service = with_context(async |mut request, mut context| {
+            let _ = pair(context.send_informational(info(103)), request.body_mut().collect(8)).await;
+            Ok::<_, Infallible>(Response::new(Empty::new()))
+        });
         let mut driver = pin!(
             Server::new()
                 .serve_connection(

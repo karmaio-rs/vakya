@@ -11,7 +11,8 @@ use vakya::{
     client::conn::http1::Builder as Client,
     connection::ConnectionOutcome,
     error::{Error, ErrorDetail, ErrorKind, LimitKind},
-    server::{conn::http1::Builder as Server, request_service_fn},
+    server::conn::http1::Builder as Server,
+    service::service_fn,
 };
 
 fn fragmented(bytes: Vec<u8>) -> Reader {
@@ -81,7 +82,7 @@ fn both_roles_enforce_total_extension_budgets_after_other_limit_updates() {
             server.outgoing_trailer_limit(256);
             let mut wire = b"POST / HTTP/1.1\r\nhost: test\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
             wire.extend_from_slice(body);
-            let service = request_service_fn(async |request: Request<Incoming>| {
+            let service = service_fn(async |request: Request<Incoming>| {
                 let _ = request.into_body().drain(32).await;
                 Ok::<_, Infallible>(Response::new(Empty::new()))
             });

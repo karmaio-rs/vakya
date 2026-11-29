@@ -22,13 +22,13 @@ use vakya::{
     body::{BodyExt, BoxBody, Empty, Full, Incoming, IncomingData},
     client::conn::http1::Builder as ClientBuilder,
     error::Error,
-    server::{RequestContext, conn::http1::Builder as ServerBuilder},
-    service::service_fn,
+    server::{RequestContext, conn::http1::Builder as ServerBuilder, with_context},
     upgrade::Upgraded,
 };
 
 async fn proxy(
-    (req, mut context): (Request<Incoming>, RequestContext),
+    req: Request<Incoming>,
+    mut context: RequestContext,
 ) -> Result<Response<BoxBody<'static, Bytes, Error>>, Error> {
     println!("req: {req:?}");
 
@@ -163,7 +163,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(err) = ServerBuilder::new()
                 .preserve_header_case(true)
                 .title_case_headers(true)
-                .serve_tcp(socket, service_fn(proxy))
+                .serve_tcp(socket, with_context(proxy))
                 .run()
                 .await
             {

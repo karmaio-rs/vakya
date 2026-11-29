@@ -20,9 +20,10 @@ use crate::{
     },
     server::{
         conn::http1::config::Config as ServerConfig,
+        HttpService,
         context::{self, Command, InformationalReceiver, RequestContext},
     },
-    service::Service,
+
     upgrade::{PendingUpgrade, Upgraded},
 };
 use http::{
@@ -51,7 +52,7 @@ pub(crate) async fn run<I, S, B, T>(
 where
     I: IntoOwnedSplit,
     T: Receive<I::ReadHalf>,
-    S: Service<(Request<Incoming>, RequestContext), Response = Response<B>>,
+    S: HttpService<ResBody = B>,
     S::Error: std::error::Error + 'static,
     B: Body,
     B::Error: std::error::Error + 'static,
@@ -77,7 +78,7 @@ async fn run_inner<I, S, B, T>(
 where
     I: IntoOwnedSplit,
     T: Receive<I::ReadHalf>,
-    S: Service<(Request<Incoming>, RequestContext), Response = Response<B>>,
+    S: HttpService<ResBody = B>,
     S::Error: std::error::Error + 'static,
     B: Body,
     B::Error: std::error::Error + 'static,
@@ -240,7 +241,7 @@ async fn exchange<R, W, S, B, T>(
 where
     W: AsyncWrite,
     T: Receive<R>,
-    S: Service<(Request<Incoming>, RequestContext), Response = Response<B>>,
+    S: HttpService<ResBody = B>,
     S::Error: std::error::Error + 'static,
     B: Body,
     B::Error: std::error::Error + 'static,
@@ -456,10 +457,10 @@ async fn call_service<W, S, B>(
 ) -> Result<Response<B>, Error>
 where
     W: AsyncWrite,
-    S: Service<(Request<Incoming>, RequestContext), Response = Response<B>>,
+    S: HttpService<ResBody = B>,
     S::Error: std::error::Error + 'static,
 {
-    let mut call = pin!(cancellable_wait(service.call((request, context)), Some(source.token())));
+    let mut call = pin!(cancellable_wait(HttpService::call(service, request, context), Some(source.token())));
     let mut heads = pin!(write_informationals(transmit, informationals, version, config, source));
     match race(call.as_mut(), heads.as_mut()).await {
         Race::First(result) => {

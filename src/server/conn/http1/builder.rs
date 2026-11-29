@@ -1,14 +1,12 @@
 use super::{Connection, config::Config};
 use crate::connection::{ConnectionControl, ConnectionOutcome};
 use crate::{
-    body::{Body, Incoming},
+    body::Body,
     error::Error,
     io::transport::{Portable, Tcp},
     proto::h1::server,
-    server::RequestContext,
-    service::Service,
+    server::HttpService,
 };
-use http::{Request, Response};
 use karmaio::{io::IntoOwnedSplit, net::tcp::TcpStream};
 use std::future::Future;
 
@@ -81,18 +79,19 @@ impl Builder {
     /// Create a connection from established, independently splittable Karmaio I/O.
     /// The caller must have selected HTTP/1 on any negotiated transport.
     /// Generic transports use portable reads; no dialing, accepting, or spawning
-    /// occurs here. Services receive `(Request<Incoming>, RequestContext)`.
+    /// occurs here. Any [`HttpService`] works: a plain service over
+    /// `Request<Incoming>`, or [`crate::server::with_context`] for request controls.
     /// The connection owns a configuration copy and does not borrow the builder.
     ///
     /// ```
     /// use karmaio::io::IntoOwnedSplit;
-    /// use vakya::{Request, Response};
-    /// use vakya::{body::{Empty, Incoming}, error::Error, service::service_fn};
-    /// use vakya::server::{RequestContext, conn::http1::Builder};
+    /// use vakya::Response;
+    /// use vakya::{body::Empty, error::Error};
+    /// use vakya::server::{conn::http1::Builder, with_context};
     ///
     /// async fn serve<I: IntoOwnedSplit>(io: I) -> Result<(), Error> {
     ///     let calls = std::cell::Cell::new(0);
-    ///     let service = service_fn(async |(_, context): (Request<Incoming>, RequestContext)| {
+    ///     let service = with_context(async |_request, context| {
     ///         calls.set(calls.get() + 1);
     ///         context.close_connection();
     ///         Ok::<_, std::convert::Infallible>(Response::new(Empty::new()))
@@ -109,7 +108,7 @@ impl Builder {
     ) -> Connection<impl Future<Output = Result<ConnectionOutcome<I::ReadHalf, I::WriteHalf>, Error>> + use<I, S, B>>
     where
         I: IntoOwnedSplit,
-        S: Service<(Request<Incoming>, RequestContext), Response = Response<B>>,
+        S: HttpService<ResBody = B>,
         S::Error: std::error::Error + 'static,
         B: Body,
         B::Error: std::error::Error + 'static,
@@ -150,7 +149,7 @@ impl Builder {
     >
     where
         I: IntoOwnedSplit + 'static,
-        S: Service<(Request<Incoming>, RequestContext), Response = Response<B>>,
+        S: HttpService<ResBody = B>,
         S::Error: std::error::Error + 'static,
         B: Body,
         B::Error: std::error::Error + 'static,
@@ -187,7 +186,7 @@ impl Builder {
         > + use<S, B>,
     >
     where
-        S: Service<(Request<Incoming>, RequestContext), Response = Response<B>>,
+        S: HttpService<ResBody = B>,
         S::Error: std::error::Error + 'static,
         B: Body,
         B::Error: std::error::Error + 'static,

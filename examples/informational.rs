@@ -8,13 +8,10 @@ use vakya::{
     Request, Response,
     body::{Full, Incoming},
     error::Error,
-    server::{RequestContext, conn::http1::Builder},
-    service::service_fn,
+    server::{RequestContext, conn::http1::Builder, with_context},
 };
 
-async fn early_hints(
-    (_request, mut context): (Request<Incoming>, RequestContext),
-) -> Result<Response<Full<Bytes>>, Error> {
+async fn early_hints(_request: Request<Incoming>, mut context: RequestContext) -> Result<Response<Full<Bytes>>, Error> {
     let hints = Response::builder()
         .status(103)
         .header("link", "</style.css>; rel=preload; as=style")
@@ -35,7 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let (socket, _) = listener.accept().await?;
         karmaio::runtime::spawn_local(async move {
-            if let Err(err) = Builder::new().serve_tcp(socket, service_fn(early_hints)).run().await {
+            if let Err(err) = Builder::new().serve_tcp(socket, with_context(early_hints)).run().await {
                 eprintln!("Error serving connection: {err:?}");
             }
         });

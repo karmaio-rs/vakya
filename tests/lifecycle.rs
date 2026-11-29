@@ -22,7 +22,7 @@ use vakya::{
     client::conn::http1::Builder as Client,
     connection::ConnectionOutcome,
     error::{Error, ErrorDetail, ErrorKind, LimitKind},
-    server::{RequestContext, conn::http1::Builder as Server},
+    server::conn::http1::Builder as Server,
     service::service_fn,
 };
 fn reader(bytes: &'static [u8]) -> Reader {
@@ -60,7 +60,7 @@ fn abort_terminates_pending_service_and_closes_reservations() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let gate = Gate::default();
         let called = Cell::new(false);
-        let service = service_fn(async |_: (Request<Incoming>, RequestContext)| {
+        let service = service_fn(async |_: Request<Incoming>| {
             called.set(true);
             gate.wait().await;
             Ok::<_, Infallible>(Response::new(Empty::new()))
@@ -88,7 +88,7 @@ fn abort_terminates_pending_service_and_closes_reservations() {
 #[test]
 fn graceful_deadline_escalates_while_service_waits() {
     karmaio::Runtime::new().unwrap().block_on(async {
-        let service = service_fn(async |_: (Request<Incoming>, RequestContext)| {
+        let service = service_fn(async |_: Request<Incoming>| {
             std::future::pending::<()>().await;
             Ok::<_, Infallible>(Response::new(Empty::new()))
         });
@@ -116,8 +116,7 @@ fn write_progress_timeout_excludes_waiting_for_application_frames() {
         }
     }
     karmaio::Runtime::new().unwrap().block_on(async {
-        let service =
-            service_fn(async |_: (Request<Incoming>, RequestContext)| Ok::<_, Infallible>(Response::new(Waiting)));
+        let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Waiting)));
         let mut builder = Server::new();
         builder.write_progress_timeout(Some(std::time::Duration::from_millis(2)));
         let connection = builder.serve_connection(
@@ -246,7 +245,7 @@ fn write_timeout_recovers_payload_before_recycling() {
         let recycled = Rc::new(Cell::new(0));
         let submitted = Rc::new(Cell::new(false));
         let gate = Gate::default();
-        let service = service_fn(async |_: (Request<Incoming>, RequestContext)| {
+        let service = service_fn(async |_: Request<Incoming>| {
             Ok::<_, Infallible>(Response::new(One {
                 data: Some(Bytes::from_static(b"x")),
                 recycled: recycled.clone(),
@@ -283,7 +282,7 @@ fn server_graceful_cancels_idle_read_without_calling_service() {
             karmaio::net::tcp::TcpListener::bind("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()).unwrap();
         let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().await.unwrap();
-        let service = service_fn(async |_: (Request<Incoming>, RequestContext)| {
+        let service = service_fn(async |_: Request<Incoming>| {
             panic!("idle shutdown admitted a request");
             #[allow(unreachable_code)]
             Ok::<_, Infallible>(Response::new(Empty::new()))
@@ -303,8 +302,7 @@ fn head_deadline_does_not_reset_on_incremental_progress() {
         let gate = Gate::default();
         let mut builder = Server::new();
         builder.head_timeout(Some(std::time::Duration::from_millis(2)));
-        let service =
-            service_fn(async |_: (Request<Incoming>, RequestContext)| Ok::<_, Infallible>(Response::new(Empty::new())));
+        let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Empty::new())));
         let reader = Reader::new([
             ReadStep::Data(Bytes::from_static(b"GET / HTTP/1.1\r\n")),
             ReadStep::Wait(gate.clone()),
@@ -396,7 +394,7 @@ fn normal_server_closure_settles_idle_read_then_shuts_down_once() {
                 "active" => reader(b"GET / HTTP/1.1\r\nhost: example\r\n\r\n"),
                 _ => Reader::new([]),
             };
-            let service = service_fn(async move |_: (Request<Incoming>, RequestContext)| {
+            let service = service_fn(async move |_: Request<Incoming>| {
                 if mode == "active" {
                     service_slot.borrow().as_ref().unwrap().graceful_shutdown();
                 }
@@ -443,9 +441,7 @@ fn abort_and_deadline_settle_shutdown_and_preserve_original_failure() {
             for failure in [false, true] {
                 let complete = Gate::default();
                 let calls = Rc::new(Cell::new(0));
-                let service = service_fn(async |_: (Request<Incoming>, RequestContext)| {
-                    Ok::<_, Infallible>(Response::new(Empty::new()))
-                });
+                let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Empty::new())));
                 let connection = Server::new().serve_connection(
                     (
                         Reader::new([]),
@@ -595,7 +591,7 @@ fn both_roles_flush_heads_and_streamed_data_before_production_finishes() {
 
         let visible = Rc::new(RefCell::new(Vec::new()));
         let produce = Gate::default();
-        let service = service_fn(async |_: (Request<Incoming>, RequestContext)| {
+        let service = service_fn(async |_: Request<Incoming>| {
             Ok::<_, Infallible>(Response::new(Waiting {
                 produce: produce.clone(),
                 sent: false,
@@ -668,7 +664,7 @@ fn draining_enforces_payload_and_wire_budgets_in_both_roles() {
             // the service before its drain wait observes the producer error.
             let retained = RefCell::new(None);
             let admitted = Gate::default();
-            let service = service_fn(async |(request, _): (Request<Incoming>, RequestContext)| {
+            let service = service_fn(async |request: Request<Incoming>| {
                 retained.replace(Some(request.into_body()));
                 admitted.open();
                 Ok::<_, Infallible>(Response::new(Empty::new()))
@@ -746,7 +742,7 @@ fn asymmetric_head_limits_are_enforced_in_both_roles() {
             let request = format!("GET / HTTP/1.1\r\nhost: example\r\nconnection: close\r\n{peer_header}\r\n");
             let mut server = Server::new();
             server.incoming_head_limits(incoming, 10).outgoing_head_limit(outgoing);
-            let service = service_fn(async |_: (Request<Incoming>, RequestContext)| {
+            let service = service_fn(async |_: Request<Incoming>| {
                 Ok::<_, Infallible>(
                     Response::builder()
                         .header("x-local", &padding)

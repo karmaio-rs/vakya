@@ -25,7 +25,7 @@ use vakya::{
     client::{ResponseEvent, conn::http1::Builder as Client},
     connection::ConnectionOutcome,
     error::ErrorKind,
-    server::{RequestContext, conn::http1::Builder as Server},
+    server::{conn::http1::Builder as Server, with_context},
     service::service_fn,
     tls::{HTTP_11_ALPN, TlsInfo, rustls},
 };
@@ -209,16 +209,14 @@ fn supplied_tls_reuses_http_and_attaches_metadata_to_every_head() {
                 peer_closed: peer_closed.clone(),
             })
             .await;
-            let service = service_fn(
-                async move |(request, mut context): (Request<Incoming>, RequestContext)| {
-                    metadata(request.extensions().get::<TlsInfo>().unwrap(), alpn, true);
-                    context
-                        .send_informational(Response::builder().status(103).body(()).unwrap())
-                        .await
-                        .unwrap();
-                    Ok::<_, Infallible>(Response::new(Empty::new()))
-                },
-            );
+            let service = with_context(async move |request, mut context| {
+                metadata(request.extensions().get::<TlsInfo>().unwrap(), alpn, true);
+                context
+                    .send_informational(Response::builder().status(103).body(()).unwrap())
+                    .await
+                    .unwrap();
+                Ok::<_, Infallible>(Response::new(Empty::new()))
+            });
             let server = Server::new().serve_tls(server, service).unwrap();
             let serving = spawn_local(server.run());
             let (sender, client) = Client::new().handshake_tls::<_, Empty>(client).unwrap();
@@ -247,7 +245,7 @@ fn supplied_tls_reuses_http_and_attaches_metadata_to_every_head() {
 fn incompatible_alpn_is_rejected_before_http_admission() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let (client, server) = connected(Some(b"h2")).await;
-        let service = service_fn(async |_: (Request<Incoming>, RequestContext)| {
+        let service = service_fn(async |_: Request<Incoming>| {
             panic!("incompatible TLS stream reached service");
             #[allow(unreachable_code)]
             Ok::<_, Infallible>(Response::new(Empty::new()))
@@ -300,7 +298,7 @@ fn encrypted_echo_keeps_upload_alive_after_early_final_head() {
         })
         .await;
         let calls = Cell::new(0);
-        let service = service_fn(async |(request, _): (Request<Incoming>, RequestContext)| {
+        let service = service_fn(async |request: Request<Incoming>| {
             calls.set(calls.get() + 1);
             Ok::<_, Infallible>(Response::new(request.into_body()))
         });
@@ -342,7 +340,7 @@ fn tls_handoff_preserves_encrypted_io_for_upgrade_and_connect() {
     karmaio::Runtime::new().unwrap().block_on(async {
         for tunnel in [false, true] {
             let (client, server) = connected(Some(HTTP_11_ALPN)).await;
-            let service = service_fn(async |_: (Request<Incoming>, RequestContext)| {
+            let service = service_fn(async |_: Request<Incoming>| {
                 let response = if tunnel {
                     Response::builder().status(200)
                 } else {
@@ -403,8 +401,7 @@ fn tls_handoff_preserves_encrypted_io_for_upgrade_and_connect() {
 fn abort_settles_a_pending_decrypted_read() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let (_client, server) = connected(Some(HTTP_11_ALPN)).await;
-        let service =
-            service_fn(async |_: (Request<Incoming>, RequestContext)| Ok::<_, Infallible>(Response::new(Empty::new())));
+        let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Empty::new())));
         let server = Server::new().serve_tls(server, service).unwrap();
         let control = server.control();
         let mut run = pin!(server.run());
@@ -444,7 +441,7 @@ fn connect_tunnel_supports_tls_and_a_nested_http_connection() {
         let (client, accepted) = pair(TcpStream::connect(listener.local_addr().unwrap()), listener.accept()).await;
         let server = Server::new().serve_connection(
             accepted.unwrap().0,
-            service_fn(async |_: (Request<Incoming>, RequestContext)| Ok::<_, Infallible>(Response::new(Empty::new()))),
+            service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Empty::new()))),
         );
         let (sender, client) = Client::new().handshake(client.unwrap());
         let pending = sender
@@ -484,7 +481,7 @@ fn connect_tunnel_supports_tls_and_a_nested_http_connection() {
         let server = Server::new()
             .serve_tls(
                 server.unwrap(),
-                service_fn(async |(request, context): (Request<Incoming>, RequestContext)| {
+                with_context(async |request, context| {
                     assert_eq!(request.uri(), "/nested");
                     assert!(request.extensions().get::<TlsInfo>().is_some());
                     context.close_connection();
@@ -530,7 +527,7 @@ fn graceful_server_completion_sends_tls_close_notification() {
         let server = Server::new()
             .serve_tls(
                 server,
-                service_fn(async move |_: (Request<Incoming>, RequestContext)| {
+                service_fn(async move |_: Request<Incoming>| {
                     service_slot.borrow().as_ref().unwrap().graceful_shutdown();
                     Ok::<_, Infallible>(Response::new(Empty::new()))
                 }),

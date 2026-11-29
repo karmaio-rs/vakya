@@ -8,13 +8,11 @@ use vakya::{
     Method, Request, Response, StatusCode,
     body::{Body, BodyExt, BoxBody, CollectError, Empty, Full, Incoming, IncomingData},
     error::Error,
-    server::{RequestContext, conn::http1::Builder},
+    server::conn::http1::Builder,
     service::service_fn,
 };
 
-async fn echo(
-    (req, _context): (Request<Incoming>, RequestContext),
-) -> Result<Response<BoxBody<'static, Bytes, Error>>, Error> {
+async fn echo(req: Request<Incoming>) -> Result<Response<BoxBody<'static, Bytes, Error>>, Error> {
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/") => Ok(Response::new(full(
             "Try POSTing data to /echo such as: `curl localhost:3000/echo -XPOST -d \"hello world\"`",

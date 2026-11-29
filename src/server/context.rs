@@ -16,8 +16,10 @@ use std::{
 /// This handle is not cloneable. Dropping it has no effect on body consumption.
 /// It may be retained while producing a response; close requests made after a
 /// head was sent affect connection reuse rather than rewriting that head.
+/// Use [`RequestContext::into_parts`] to hold the upgrade claim apart from
+/// the other controls.
 pub struct RequestContext {
-    shared: Rc<Shared>,
+    control: RequestControl,
     upgrade: UpgradeSlot,
 }
 
@@ -29,25 +31,64 @@ impl std::fmt::Debug for RequestContext {
 
 impl RequestContext {
     /// Finish this exchange and close instead of accepting another request.
+    /// See [`RequestControl::close_connection`].
+    #[inline]
+    pub fn close_connection(&self) {
+        self.control.close_connection();
+    }
+
+    /// Claim upgraded I/O, delivered after HTTP hands off the transport.
+    ///
+    /// The future resolves only after retained HTTP operations settle, with
+    /// the halves erased as a [`crate::upgrade::BoxedUpgraded`]; recover
+    /// concrete types with [`crate::upgrade::BoxedUpgraded::downcast`]. See
+    /// [`UpgradeSlot::on_upgrade`] for when a claim fails.
+    #[inline]
+    pub fn on_upgrade(&mut self) -> OnUpgrade {
+        self.upgrade.on_upgrade()
+    }
+
+    /// Write an informational response before the final response is selected.
+    /// See [`RequestControl::send_informational`].
+    ///
+    /// # Errors
+    /// Fails as [`RequestControl::send_informational`] does.
+    #[inline]
+    pub async fn send_informational(&mut self, response: Response<()>) -> Result<(), Error> {
+        self.control.send_informational(response).await
+    }
+
+    /// Separate the connection and informational controls from the upgrade
+    /// claim, so each can be handed to different code.
+    ///
+    /// Both parts keep the guarantees of the whole: neither is cloneable, and
+    /// dropping either leaves the request body and the other part unaffected.
+    #[inline]
+    pub fn into_parts(self) -> (RequestControl, UpgradeSlot) {
+        (self.control, self.upgrade)
+    }
+}
+
+/// Connection and informational controls separated from a [`RequestContext`].
+///
+/// This handle is not cloneable and does not require `Send` or `Sync`.
+pub struct RequestControl {
+    shared: Rc<Shared>,
+}
+
+impl std::fmt::Debug for RequestControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestControl").finish_non_exhaustive()
+    }
+}
+
+impl RequestControl {
+    /// Finish this exchange and close instead of accepting another request.
     /// This does not abort a body or cancel pending I/O. Calls after this
     /// exchange has completed have no effect.
     #[inline]
     pub fn close_connection(&self) {
         self.shared.close.set(true);
-    }
-
-    /// Claim upgraded I/O, delivered after HTTP hands off the transport.
-    ///
-    /// Claim before handoff. The future resolves only after retained HTTP
-    /// operations settle, with the halves erased as a
-    /// [`crate::upgrade::BoxedUpgraded`]; recover concrete types with
-    /// [`crate::upgrade::BoxedUpgraded::downcast`]. A duplicate claim fails
-    /// with `Upgrade`, as do claims after driver retirement or transfer.
-    /// Dropping the claim before delivery returns the transport through the
-    /// driver's `ConnectionOutcome::Upgraded` instead.
-    #[inline]
-    pub fn on_upgrade(&mut self) -> OnUpgrade {
-        self.upgrade.claim()
     }
 
     /// Write an informational response before the final response is selected.
@@ -184,7 +225,7 @@ pub(crate) fn channel(close: bool) -> (RequestContext, InformationalReceiver, Pe
     let (upgrade, upgrade_slot) = upgrade::channel(shared.clone());
     (
         RequestContext {
-            shared: shared.clone(),
+            control: RequestControl { shared: shared.clone() },
             upgrade: upgrade_slot,
         },
         InformationalReceiver { shared },
@@ -311,8 +352,8 @@ mod tests {
     #[test]
     fn upgrade_endpoints_share_the_existing_server_context_allocation() {
         let (context, receiver, upgrade) = channel(false);
-        assert!(upgrade.uses_storage(context.shared.as_ref()));
-        assert!(Rc::ptr_eq(&context.shared, &receiver.shared));
+        assert!(upgrade.uses_storage(context.control.shared.as_ref()));
+        assert!(Rc::ptr_eq(&context.control.shared, &receiver.shared));
     }
 
     #[test]
@@ -351,7 +392,7 @@ mod tests {
             assert!(matches!(poll(send.as_mut()), Poll::Ready(Err(error)) if error.kind() == ErrorKind::LocalMessage));
         }
         drop(receiver);
-        assert_eq!(context.shared.admission.get(), Admission::Closed);
+        assert_eq!(context.control.shared.admission.get(), Admission::Closed);
         let mut send = pin!(context.send_informational(head()));
         assert!(matches!(poll(send.as_mut()), Poll::Ready(Err(error)) if error.kind() == ErrorKind::Closed));
     }

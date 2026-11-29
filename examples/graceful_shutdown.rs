@@ -14,11 +14,11 @@ use bytes::Bytes;
 use vakya::{
     Request, Response,
     body::{Full, Incoming},
-    server::{RequestContext, conn::http1::Builder},
+    server::conn::http1::Builder,
     service::service_fn,
 };
 
-async fn hello(_: (Request<Incoming>, RequestContext)) -> Result<Response<Full<Bytes>>, Infallible> {
+async fn hello(_: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
     println!("in hello before sleep");
     karmaio::time::sleep(Duration::from_secs(6)).await;
     println!("in hello after sleep");

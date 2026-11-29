@@ -138,7 +138,7 @@ impl PendingResponse {
     /// driver's `ConnectionOutcome::Upgraded` instead.
     #[inline]
     pub fn on_upgrade(&mut self) -> OnUpgrade {
-        self.upgrade.claim()
+        self.upgrade.on_upgrade()
     }
 
     /// Observe informational heads in wire order, followed by one final response.

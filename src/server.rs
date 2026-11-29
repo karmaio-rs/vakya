@@ -4,7 +4,7 @@
 //! HTTP exchange while the caller drives the returned connection.
 pub mod conn;
 pub(crate) mod context;
-pub use context::RequestContext;
+pub use context::{RequestContext, RequestControl};
 
-mod request_service;
-pub use request_service::{RequestServiceFn, request_service_fn};
+mod service;
+pub use service::{HttpService, WithContext, with_context};

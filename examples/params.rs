@@ -8,7 +8,7 @@ use vakya::{
     Method, Request, Response, StatusCode,
     body::{BodyExt, BoxBody, CollectError, Empty, Full, Incoming},
     error::Error,
-    server::{RequestContext, conn::http1::Builder},
+    server::conn::http1::Builder,
     service::service_fn,
 };
 
@@ -16,9 +16,7 @@ static INDEX: &[u8] = b"<html><body><form action=\"post\" method=\"post\">Name: 
 static MISSING: &[u8] = b"Missing field";
 static NOTNUMERIC: &[u8] = b"Number field is not numeric";
 
-async fn param_example(
-    (req, _context): (Request<Incoming>, RequestContext),
-) -> Result<Response<BoxBody<'static, Bytes, Error>>, Error> {
+async fn param_example(req: Request<Incoming>) -> Result<Response<BoxBody<'static, Bytes, Error>>, Error> {
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/") | (&Method::GET, "/post") => Ok(Response::new(full(INDEX))),
         (&Method::POST, "/post") => {

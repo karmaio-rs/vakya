@@ -21,7 +21,7 @@ use vakya::{
     client::conn::http1::Builder as Client,
     connection::ConnectionOutcome,
     error::ErrorKind,
-    server::{RequestContext, conn::http1::Builder as Server},
+    server::{conn::http1::Builder as Server, with_context},
     service::service_fn,
     upgrade::UpgradeKind,
 };
@@ -81,8 +81,7 @@ fn server_transfers_settled_halves_and_serves_read_ahead_before_transport() {
             } else {
                 b"POST / HTTP/1.1\r\nHost: test\r\nConnection: upgrade\r\nUpgrade: test/1\r\n\r\nraw"
             };
-            let service =
-                service_fn(async |(_, _): (Request<Incoming>, RequestContext)| Ok::<_, Infallible>(response(tunnel)));
+            let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(response(tunnel)));
             let result = Server::new()
                 .auto_date(false)
                 .serve_connection(
@@ -143,7 +142,7 @@ fn retained_context_cannot_claim_an_already_returned_transport() {
     karmaio::Runtime::new().unwrap().block_on(async {
         for abandon_claim in [false, true] {
             let retained = RefCell::new(None);
-            let service = service_fn(async |(_, mut context): (Request<Incoming>, RequestContext)| {
+            let service = with_context(async |_request, mut context| {
                 if abandon_claim {
                     drop(context.on_upgrade());
                 }
@@ -193,7 +192,7 @@ fn server_claims_preserve_transport() {
     karmaio::Runtime::new().unwrap().block_on(async {
         {
             let claimed = RefCell::new(None);
-            let service = service_fn(async |(_, mut context): (Request<Incoming>, RequestContext)| {
+            let service = with_context(async |_request, mut context| {
                 let claim = UpgradeClaim(context.on_upgrade());
                 claimed.replace(Some(claim));
                 Ok::<_, Infallible>(response(false))
@@ -220,6 +219,38 @@ fn server_claims_preserve_transport() {
             let (_, writer, _, _) = upgraded.into_parts();
             assert!(writer.output.ends_with(b"\r\n\r\n"));
         }
+    });
+}
+
+#[test]
+fn split_upgrade_slot_claims_after_its_control_is_dropped() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let claimed = RefCell::new(None);
+        let service = with_context(async |_request, context| {
+            let (control, mut slot) = context.into_parts();
+            drop(control);
+            claimed.replace(Some(UpgradeClaim(slot.on_upgrade())));
+            assert_eq!(slot.on_upgrade().await.unwrap_err().kind(), ErrorKind::Upgrade);
+            Ok::<_, Infallible>(response(false))
+        });
+        let outcome = Server::new()
+            .auto_date(false)
+            .serve_connection(
+                (
+                    reader(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: upgrade\r\nUpgrade: test/1\r\n\r\nraw"),
+                    Writer::limited(128),
+                ),
+                service,
+            )
+            .run()
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ConnectionOutcome::UpgradeClaimed(UpgradeKind::Protocol)
+        ));
+        let upgraded = claimed.into_inner().unwrap().receive().await;
+        assert_eq!(upgraded.read_ahead(), b"raw");
     });
 }
 
@@ -321,7 +352,7 @@ fn upgrade_future_fails_when_the_response_does_not_upgrade() {
 #[test]
 fn mismatched_switches_fail_before_server_writes_or_client_handoff() {
     karmaio::Runtime::new().unwrap().block_on(async {
-        let service = service_fn(async |(_, _): (Request<Incoming>, RequestContext)| {
+        let service = service_fn(async |_: Request<Incoming>| {
             let mut response = response(false);
             response.headers_mut().insert("upgrade", "other".parse().unwrap());
             Ok::<_, Infallible>(response)
@@ -426,7 +457,7 @@ fn early_switch_waits_for_upload_and_failure_never_transfers_io() {
 fn server_switch_waits_for_retained_request_body_to_finish() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let held = RefCell::new(None);
-        let service = service_fn(async |(request, _): (Request<Incoming>, RequestContext)| {
+        let service = service_fn(async |request: Request<Incoming>| {
             held.replace(Some(request.into_body()));
             Ok::<_, Infallible>(response(false))
         });
@@ -459,9 +490,7 @@ fn supplied_tcp_handoff_leaves_both_transports_open_for_application_io() {
                 )
                 .await;
                 let (socket, _) = accepted.unwrap();
-                let service = service_fn(async |(_, _): (Request<Incoming>, RequestContext)| {
-                    Ok::<_, Infallible>(response(tunnel))
-                });
+                let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(response(tunnel)));
                 let server = Server::new().serve_tcp(socket, service);
                 let (sender, client) = Client::new().handshake_tcp(connected.unwrap());
                 let pending = sender.start_request(request(Empty::new(), tunnel)).await.unwrap();
@@ -549,8 +578,7 @@ fn server_handoff_waits_for_flush_and_preserves_flush_failures() {
     karmaio::Runtime::new().unwrap().block_on(async {
         for fail in [false, true] {
             let gate = Gate::default();
-            let service =
-                service_fn(async |(_, _): (Request<Incoming>, RequestContext)| Ok::<_, Infallible>(response(false)));
+            let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(response(false)));
             let writer = Flush {
                 writer: Writer::limited(128),
                 gate: gate.clone(),

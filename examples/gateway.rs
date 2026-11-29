@@ -5,17 +5,11 @@
 use std::{io, net::SocketAddr};
 
 use vakya::{
-    Request, Response,
-    body::Incoming,
-    client::conn::http1::Builder as ClientBuilder,
-    server::{RequestContext, conn::http1::Builder as ServerBuilder},
-    service::service_fn,
+    Request, Response, body::Incoming, client::conn::http1::Builder as ClientBuilder,
+    server::conn::http1::Builder as ServerBuilder, service::service_fn,
 };
 
-async fn gateway(
-    (mut req, _context): (Request<Incoming>, RequestContext),
-    out_addr: SocketAddr,
-) -> Result<Response<Incoming>, io::Error> {
+async fn gateway(mut req: Request<Incoming>, out_addr: SocketAddr) -> Result<Response<Incoming>, io::Error> {
     let uri_string = format!(
         "http://{out_addr}{}",
         req.uri().path_and_query().map(|path| path.as_str()).unwrap_or("/")

@@ -9,7 +9,7 @@ use vakya::{
     body::{BodyExt, BoxBody, CollectError, Full, Incoming, IncomingData},
     client::conn::http1::Builder as ClientBuilder,
     error::Error,
-    server::{RequestContext, conn::http1::Builder as ServerBuilder},
+    server::conn::http1::Builder as ServerBuilder,
     service::service_fn,
 };
 
@@ -69,9 +69,7 @@ fn api_get_response() -> Response<BoxBody<'static, Bytes, Error>> {
     }
 }
 
-async fn response_examples(
-    (req, _context): (Request<Incoming>, RequestContext),
-) -> Result<Response<BoxBody<'static, Bytes, Error>>, io::Error> {
+async fn response_examples(req: Request<Incoming>) -> Result<Response<BoxBody<'static, Bytes, Error>>, io::Error> {
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/") | (&Method::GET, "/index.html") => Ok(Response::new(full(INDEX))),
         (&Method::GET, "/test.html") => client_request_response().await,

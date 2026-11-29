@@ -12,8 +12,7 @@ use vakya::{
     Request, Response, StatusCode,
     body::Empty,
     client::conn::http1::Builder as ClientBuilder,
-    server::{RequestContext, conn::http1::Builder as ServerBuilder},
-    service::service_fn,
+    server::{RequestContext, conn::http1::Builder as ServerBuilder, with_context},
     upgrade::BoxedUpgraded,
 };
 
@@ -31,7 +30,8 @@ async fn server_upgraded_io(mut upgraded: BoxedUpgraded) -> io::Result<()> {
 }
 
 async fn server_upgrade(
-    (req, mut context): (Request<vakya::body::Incoming>, RequestContext),
+    req: Request<vakya::body::Incoming>,
+    mut context: RequestContext,
 ) -> std::result::Result<Response<Empty>, Infallible> {
     let mut res = Response::new(Empty::new());
     if !req.headers().contains_key(http::header::UPGRADE) {
@@ -131,7 +131,7 @@ async fn main() -> Result<()> {
             };
             karmaio::runtime::spawn_local(async move {
                 if let Err(err) = ServerBuilder::new()
-                    .serve_tcp(socket, service_fn(server_upgrade))
+                    .serve_tcp(socket, with_context(server_upgrade))
                     .run()
                     .await
                 {

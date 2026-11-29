@@ -8,12 +8,12 @@ use vakya::{
     Request, Response,
     body::{Full, Incoming},
     error::Error,
-    server::{RequestContext, conn::http1::Builder},
+    server::conn::http1::Builder,
     service::service_fn,
     tls::{HTTP_11_ALPN, rustls},
 };
 
-async fn hello((request, _context): (Request<Incoming>, RequestContext)) -> Result<Response<Full<Bytes>>, Error> {
+async fn hello(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Error> {
     request.into_body().drain(64 * 1024).await?;
     Ok(Response::new(Full::new(Bytes::from_static(b"Hello over TLS\n"))))
 }

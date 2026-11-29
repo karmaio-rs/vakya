@@ -7,7 +7,8 @@ use std::{convert::Infallible, net::SocketAddr};
 use vakya::{
     Method, Request, Response, StatusCode,
     body::{Either, Full, Incoming},
-    server::{conn::http1::Builder, request_service_fn},
+    server::conn::http1::Builder,
+    service::service_fn,
 };
 
 type EchoBody = Either<Full<Bytes>, Incoming>;
@@ -38,7 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let (stream, _) = listener.accept().await?;
         karmaio::runtime::spawn_local(async move {
-            if let Err(error) = Builder::new().serve_tcp(stream, request_service_fn(echo)).run().await {
+            if let Err(error) = Builder::new().serve_tcp(stream, service_fn(echo)).run().await {
                 eprintln!("Connection failed: {error:?}");
             }
         });

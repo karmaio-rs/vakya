@@ -610,12 +610,10 @@ fn supplied_tcp_duplex_echo_keeps_upload_alive_after_final_response() {
             .await;
             let client = connected.unwrap();
             let (server, _) = accepted.unwrap();
-            let service = vakya::service::service_fn(
-                async |(request, context): (Request<vakya::body::Incoming>, vakya::server::RequestContext)| {
-                    drop(context);
-                    Ok::<_, Infallible>(Response::new(request.into_body()))
-                },
-            );
+            let service = vakya::server::with_context(async |request, context| {
+                drop(context);
+                Ok::<_, Infallible>(Response::new(request.into_body()))
+            });
             let server = vakya::server::conn::http1::Builder::new().serve_tcp(server, service);
             let gate = Gate::default();
             let produced = Cell::new(false);

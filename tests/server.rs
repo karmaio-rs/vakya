@@ -18,7 +18,7 @@ use vakya::{
     Request, Response,
     body::{Body, BodyExt, Empty, Frame, Full, Incoming, SizeHint, TrailerHint},
     error::{Error, ErrorKind},
-    server::{RequestContext, conn::http1::Builder},
+    server::{conn::http1::Builder, with_context},
     service::service_fn,
 };
 
@@ -35,7 +35,7 @@ fn http10_expectation_and_upgrade_reach_service_without_informational_or_handoff
             "Expect: 100-continue\r\nConnection: upgrade\r\nUpgrade: websocket\r\n",
         ] {
             let called = Cell::new(false);
-            let service = service_fn(async |(request, _): (Request<Incoming>, RequestContext)| {
+            let service = service_fn(async |request: Request<Incoming>| {
                 called.set(true);
                 assert_eq!(request.version(), vakya::Version::HTTP_10);
                 assert_eq!(request.into_body().collect(1).await.unwrap().bytes().as_ref(), b"x");
@@ -63,7 +63,7 @@ fn keep_alive_preserves_buffered_requests_and_borrowed_local_service() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let calls = Cell::new(0);
         let local = Rc::new(String::from("reply"));
-        let service = service_fn(async |(request, context): (Request<Incoming>, RequestContext)| {
+        let service = with_context(async |request, context| {
             calls.set(calls.get() + 1);
             if request.uri().path() == "/two" { context.close_connection(); }
             Ok::<_, Infallible>(Response::new(Full::new(Bytes::copy_from_slice(local.as_bytes()))))
@@ -82,7 +82,7 @@ fn keep_alive_preserves_buffered_requests_and_borrowed_local_service() {
 #[test]
 fn preserved_request_header_case_is_reused_when_forwarded() {
     karmaio::Runtime::new().unwrap().block_on(async {
-        let service = service_fn(async |(request, _): (Request<Incoming>, RequestContext)| {
+        let service = service_fn(async |request: Request<Incoming>| {
             let (parts, _) = request.into_parts();
             let mut response = Response::new(Empty::new());
             *response.headers_mut() = parts.headers;
@@ -116,7 +116,7 @@ fn preserved_request_header_case_is_reused_when_forwarded() {
 #[test]
 fn streaming_echo_preserves_trailers_and_applies_title_case() {
     karmaio::Runtime::new().unwrap().block_on(async {
-        let service = vakya::server::request_service_fn(async |request: Request<Incoming>| {
+        let service = vakya::service::service_fn(async |request: Request<Incoming>| {
             Ok::<_, Infallible>(Response::new(request.into_body()))
         });
         let (writer, bytes) = ObservedWriter::new();
@@ -144,7 +144,7 @@ fn early_final_does_not_cancel_an_externally_retained_upload() {
     karmaio::Runtime::new().unwrap().block_on(async {
         for status in [200, 400] {
             let retained = Rc::new(RefCell::new(None));
-            let service = service_fn(async |(request, _context): (Request<Incoming>, RequestContext)| {
+            let service = service_fn(async |request: Request<Incoming>| {
                 *retained.borrow_mut() = Some(request.into_body());
                 Ok::<_, Infallible>(
                     Response::builder()
@@ -184,7 +184,7 @@ fn early_final_does_not_cancel_an_externally_retained_upload() {
 fn abandoning_request_body_finishes_response_and_retires_connection() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let calls = Cell::new(0);
-        let service = service_fn(async |(_request, _context): (Request<Incoming>, RequestContext)| {
+        let service = service_fn(async |_request: Request<Incoming>| {
             calls.set(calls.get() + 1);
             Ok::<_, Infallible>(
                 Response::builder()
@@ -232,7 +232,7 @@ impl Body for CountedBody {
 fn head_suppresses_body_production_and_preserves_representation_length() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let polls = Rc::new(Cell::new(0));
-        let service = service_fn(async |_: (Request<Incoming>, RequestContext)| {
+        let service = service_fn(async |_: Request<Incoming>| {
             Ok::<_, Infallible>(Response::new(CountedBody { polls: polls.clone() }))
         });
         let (writer, bytes) = ObservedWriter::new();
@@ -258,7 +258,7 @@ fn head_suppresses_body_production_and_preserves_representation_length() {
 fn date_insertion_preserves_supplied_values_and_can_be_disabled() {
     karmaio::Runtime::new().unwrap().block_on(async {
         for (automatic, supplied) in [(true, false), (true, true), (false, false)] {
-            let service = service_fn(async |_: (Request<Incoming>, RequestContext)| {
+            let service = service_fn(async |_: Request<Incoming>| {
                 let mut response = Response::new(Empty::new());
                 if supplied {
                     response
@@ -301,11 +301,9 @@ impl std::error::Error for LocalError {}
 fn service_and_body_errors_retain_local_sources() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let identity = Rc::new(());
-        let service = service_fn(
-            async |_: (Request<Incoming>, RequestContext)| -> Result<Response<Empty>, LocalError> {
-                Err(LocalError(identity.clone()))
-            },
-        );
+        let service = service_fn(async |_: Request<Incoming>| -> Result<Response<Empty>, LocalError> {
+            Err(LocalError(identity.clone()))
+        });
         let error = Builder::new()
             .serve_connection(
                 (reader(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n"), Writer::new([])),
@@ -329,9 +327,8 @@ fn service_and_body_errors_retain_local_sources() {
                 Err(LocalError(self.0.clone()))
             }
         }
-        let service = service_fn(async |_: (Request<Incoming>, RequestContext)| {
-            Ok::<_, Infallible>(Response::new(FailedBody(identity.clone())))
-        });
+        let service =
+            service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(FailedBody(identity.clone()))));
         let error = Builder::new()
             .serve_connection(
                 (reader(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n"), Writer::new([])),
@@ -352,12 +349,10 @@ fn service_and_body_errors_retain_local_sources() {
 #[test]
 fn receive_failure_preserves_source_when_service_is_still_waiting() {
     karmaio::Runtime::new().unwrap().block_on(async {
-        let service = service_fn(
-            async |(request, _): (Request<Incoming>, RequestContext)| -> Result<Response<Empty>, Error> {
-                let _ = request.into_body().collect(8).await;
-                std::future::pending().await
-            },
-        );
+        let service = service_fn(async |request: Request<Incoming>| -> Result<Response<Empty>, Error> {
+            let _ = request.into_body().collect(8).await;
+            std::future::pending().await
+        });
         let input = Reader::new([
             ReadStep::Data(Bytes::from_static(
                 b"POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r\n",
@@ -381,7 +376,7 @@ fn receive_failure_preserves_source_when_service_is_still_waiting() {
 #[test]
 fn invalid_local_framing_fails_before_response_bytes_are_written() {
     karmaio::Runtime::new().unwrap().block_on(async {
-        let service = service_fn(async |_: (Request<Incoming>, RequestContext)| {
+        let service = service_fn(async |_: Request<Incoming>| {
             Ok::<_, Infallible>(
                 Response::builder()
                     .header("content-length", "9")
@@ -420,9 +415,8 @@ fn supplied_tcp_connection_serves_a_complete_exchange() {
             wire
         });
         let (socket, _) = listener.accept().await.unwrap();
-        let service = service_fn(async |(request, _): (Request<Incoming>, RequestContext)| {
-            Ok::<_, Infallible>(Response::new(request.into_body()))
-        });
+        let service =
+            service_fn(async |request: Request<Incoming>| Ok::<_, Infallible>(Response::new(request.into_body())));
         Builder::new()
             .auto_date(false)
             .serve_tcp(socket, service)
@@ -451,22 +445,20 @@ fn response_write_failure_settles_an_already_submitted_request_read() {
     }
     karmaio::Runtime::new().unwrap().block_on(async {
         let retained = Rc::new(RefCell::new(None));
-        let service = service_fn(
-            async |(request, _): (Request<Incoming>, RequestContext)| -> Result<Response<Empty>, Error> {
-                let mut body = request.into_body();
-                assert_eq!(body.next_frame().await?.unwrap().into_data().unwrap().as_ref(), b"a");
-                assert!(
-                    poll_fn(|cx| {
-                        let mut next = pin!(body.next_frame());
-                        Poll::Ready(next.as_mut().poll(cx))
-                    })
-                    .await
-                    .is_pending()
-                );
-                *retained.borrow_mut() = Some(body);
-                Ok(Response::new(Empty::new()))
-            },
-        );
+        let service = service_fn(async |request: Request<Incoming>| -> Result<Response<Empty>, Error> {
+            let mut body = request.into_body();
+            assert_eq!(body.next_frame().await?.unwrap().into_data().unwrap().as_ref(), b"a");
+            assert!(
+                poll_fn(|cx| {
+                    let mut next = pin!(body.next_frame());
+                    Poll::Ready(next.as_mut().poll(cx))
+                })
+                .await
+                .is_pending()
+            );
+            *retained.borrow_mut() = Some(body);
+            Ok(Response::new(Empty::new()))
+        });
         let complete = Gate::default();
         let calls = Rc::new(Cell::new(0));
         let input = Counted {
@@ -544,7 +536,7 @@ fn illegal_request_heads_reject_admission_and_send_errors_unless_disabled() {
             ),
         ] {
             let calls = Cell::new(0);
-            let service = service_fn(async |_: (Request<Incoming>, RequestContext)| {
+            let service = service_fn(async |_: Request<Incoming>| {
                 calls.set(calls.get() + 1);
                 Ok::<_, Infallible>(Response::new(Empty::new()))
             });

@@ -9,7 +9,7 @@ use vakya::{
     Request, Response,
     body::{Full, Incoming},
     error::Error,
-    server::{RequestContext, conn::http1::Builder},
+    server::conn::http1::Builder,
     service::service_fn,
 };
 
@@ -24,7 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (socket, _) = listener.accept().await?;
         let counter = counter.clone();
         karmaio::runtime::spawn_local(async move {
-            let service = service_fn(async move |(_req, _context): (Request<Incoming>, RequestContext)| {
+            let service = service_fn(async move |_req: Request<Incoming>| {
                 let count = counter.get();
                 counter.set(count + 1);
                 Ok::<_, Error>(Response::new(Full::new(Bytes::from(format!("Request #{count}")))))

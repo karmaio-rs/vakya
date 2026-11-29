@@ -7,7 +7,7 @@ use bytes::Bytes;
 use vakya::{
     Request, Response,
     body::{Full, Incoming},
-    server::{RequestContext, conn::http1::Builder},
+    server::conn::http1::Builder,
     service::Service,
 };
 
@@ -15,11 +15,11 @@ struct Svc {
     counter: Cell<i32>,
 }
 
-impl Service<(Request<Incoming>, RequestContext)> for Svc {
+impl Service<Request<Incoming>> for Svc {
     type Response = Response<Full<Bytes>>;
     type Error = Infallible;
 
-    async fn call(&self, (req, _context): (Request<Incoming>, RequestContext)) -> Result<Self::Response, Self::Error> {
+    async fn call(&self, req: Request<Incoming>) -> Result<Self::Response, Self::Error> {
         fn mk_response(body: String) -> Result<Response<Full<Bytes>>, Infallible> {
             Ok(Response::new(Full::new(Bytes::from(body))))
         }

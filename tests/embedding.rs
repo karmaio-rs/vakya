@@ -90,7 +90,7 @@ fn server_recovery_settles_idle_read_and_preserves_bytes_returned_after_cancel()
         let flags = flags();
         flags.flush.open();
         let calls = std::cell::Cell::new(0);
-        let service = vakya::server::request_service_fn(async |_: Request<vakya::body::Incoming>| {
+        let service = vakya::service::service_fn(async |_: Request<vakya::body::Incoming>| {
             calls.set(calls.get() + 1);
             panic!("unadmitted idle input must be returned");
             #[allow(unreachable_code)]
@@ -130,7 +130,7 @@ fn server_recovery_returns_buffered_input_after_clean_message_closure() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let flags = flags();
         flags.flush.open();
-        let service = vakya::server::request_service_fn(async |_: Request<vakya::body::Incoming>| {
+        let service = vakya::service::service_fn(async |_: Request<vakya::body::Incoming>| {
             Ok::<_, std::convert::Infallible>(vakya::Response::new(Empty::new()))
         });
         let connection = vakya::server::conn::http1::Builder::new().serve_connection(
@@ -157,7 +157,7 @@ fn recovery_mode_retires_abandonment_and_rejects_abort_or_invalid_protocol() {
         for mode in ["abandon", "abort", "invalid"] {
             let flags = flags();
             flags.flush.open();
-            let service = vakya::server::request_service_fn(async |_: Request<vakya::body::Incoming>| {
+            let service = vakya::service::service_fn(async |_: Request<vakya::body::Incoming>| {
                 Ok::<_, std::convert::Infallible>(vakya::Response::new(Empty::new()))
             });
             let wire = if mode == "invalid" {
