@@ -66,7 +66,6 @@ pub type BoxedConnection<'a, R, W> =
     Connection<Pin<Box<dyn Future<Output = Result<ConnectionOutcome<R, W>, Error>> + 'a>>>;
 
 impl<F> Connection<F> {
-    #[cfg_attr(not(any(feature = "client", feature = "server")), allow(dead_code))]
     pub(crate) fn new(future: F, control: ConnectionControl) -> Self {
         Self { future, control }
     }
@@ -175,7 +174,6 @@ impl Shutdown {
     }
 }
 
-#[cfg_attr(not(any(feature = "client", feature = "server")), allow(dead_code))]
 impl ConnectionControl {
     pub(crate) fn new(role: &'static str) -> Self {
         Self {

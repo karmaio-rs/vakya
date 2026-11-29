@@ -22,7 +22,7 @@ type IncomingConsumer = pipe::Consumer<Frame<IncomingData>, Error, DrainPolicy>;
 
 impl IncomingProducer {
     /// Charge consumed framing bytes only after a consumer opts into draining.
-    #[cfg(feature = "http1")]
+    #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
     pub(crate) fn charge_drain(&self, bytes: usize, payload: usize) -> Result<(), crate::error::LimitKind> {
         let Some((wire, data)) = self.policy().remaining.get() else {
             return Ok(());
@@ -92,9 +92,8 @@ impl Incoming {
         if let Some(consumer) = &self.consumer {
             consumer.drain_budget(max_payload_bytes, self.drain.wire_allowance);
         }
-        let deadline = std::time::Instant::now()
-            .checked_add(self.drain.timeout)
-            .ok_or_else(|| Error::new(ErrorKind::LocalMessage, "invalid drain timeout duration"))?;
+        // A timeout too large to represent as a deadline never elapses.
+        let deadline = std::time::Instant::now().checked_add(self.drain.timeout);
         let drain = async {
             let mut remaining = max_payload_bytes;
             let mut budget = crate::future::WorkBudget::new();
@@ -108,6 +107,9 @@ impl Incoming {
                 }
             }
             Ok(())
+        };
+        let Some(deadline) = deadline else {
+            return drain.await;
         };
         karmaio::time::timeout_at(deadline, drain).await.map_err(|_| {
             Error::new(ErrorKind::Timeout, "body drain deadline exceeded")
@@ -141,7 +143,7 @@ impl Incoming {
         )
     }
 
-    #[cfg(any(feature = "client", feature = "server"))]
+    #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
     pub(crate) fn with_drain_config(mut self, config: DrainConfig) -> Self {
         self.drain = config;
         self
@@ -490,7 +492,7 @@ mod tests {
         task::{Context, Poll, Waker},
     };
 
-    #[cfg(feature = "http1")]
+    #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
     #[test]
     fn drain_limits_distinguish_payload_and_wire_without_partial_charging() {
         use crate::error::LimitKind;

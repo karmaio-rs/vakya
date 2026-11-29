@@ -119,9 +119,7 @@ fn write_progress_timeout_excludes_waiting_for_application_frames() {
         let service =
             service_fn(async |_: (Request<Incoming>, RequestContext)| Ok::<_, Infallible>(Response::new(Waiting)));
         let mut builder = Server::new();
-        builder
-            .write_progress_timeout(Some(std::time::Duration::from_millis(2)))
-            .unwrap();
+        builder.write_progress_timeout(Some(std::time::Duration::from_millis(2)));
         let connection = builder.serve_connection(
             (reader(b"GET / HTTP/1.1\r\nhost: example\r\n\r\n"), Writer::new([])),
             service,
@@ -150,9 +148,9 @@ fn tcp_head_and_demanded_body_timeouts_cancel_real_reads() {
             }
             let mut builder = Client::new();
             if body {
-                builder.body_progress_timeout(Some(Duration::from_millis(2))).unwrap();
+                builder.body_progress_timeout(Some(Duration::from_millis(2)));
             } else {
-                builder.head_timeout(Some(Duration::from_millis(2))).unwrap();
+                builder.head_timeout(Some(Duration::from_millis(2)));
             }
             let (sender, connection) = builder.handshake::<_, Empty>(stream.into_split());
             let pending = sender
@@ -255,9 +253,7 @@ fn write_timeout_recovers_payload_before_recycling() {
             }))
         });
         let mut builder = Server::new();
-        builder
-            .write_progress_timeout(Some(std::time::Duration::from_millis(2)))
-            .unwrap();
+        builder.write_progress_timeout(Some(std::time::Duration::from_millis(2)));
         let connection = builder.serve_connection(
             (
                 reader(b"GET / HTTP/1.1\r\nhost: example\r\n\r\n"),
@@ -306,7 +302,7 @@ fn head_deadline_does_not_reset_on_incremental_progress() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let gate = Gate::default();
         let mut builder = Server::new();
-        builder.head_timeout(Some(std::time::Duration::from_millis(2))).unwrap();
+        builder.head_timeout(Some(std::time::Duration::from_millis(2)));
         let service =
             service_fn(async |_: (Request<Incoming>, RequestContext)| Ok::<_, Infallible>(Response::new(Empty::new())));
         let reader = Reader::new([
@@ -334,7 +330,7 @@ fn drain_deadline_abandons_and_settles_a_stalled_tcp_body() {
         let (stream, _) = listener.accept().await.unwrap();
         peer.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n").unwrap();
         let mut builder = Client::new();
-        builder.drain_timeout(std::time::Duration::from_millis(10)).unwrap();
+        builder.drain_timeout(std::time::Duration::from_millis(10));
         let (sender, connection) = builder.handshake_tcp::<Empty>(stream);
         let pending = sender
             .start_request(
@@ -718,11 +714,7 @@ fn asymmetric_head_limits_are_enforced_in_both_roles() {
             };
             let response = format!("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n{peer_header}\r\n");
             let mut client = Client::new();
-            client
-                .incoming_head_limits(incoming, 10)
-                .unwrap()
-                .outgoing_head_limit(outgoing)
-                .unwrap();
+            client.incoming_head_limits(incoming, 10).outgoing_head_limit(outgoing);
             let (sender, connection) =
                 client.handshake::<_, Empty>((Reader::new([ReadStep::Data(Bytes::from(response))]), Writer::new([])));
             let app = sender.send_request(
@@ -753,11 +745,7 @@ fn asymmetric_head_limits_are_enforced_in_both_roles() {
 
             let request = format!("GET / HTTP/1.1\r\nhost: example\r\nconnection: close\r\n{peer_header}\r\n");
             let mut server = Server::new();
-            server
-                .incoming_head_limits(incoming, 10)
-                .unwrap()
-                .outgoing_head_limit(outgoing)
-                .unwrap();
+            server.incoming_head_limits(incoming, 10).outgoing_head_limit(outgoing);
             let service = service_fn(async |_: (Request<Incoming>, RequestContext)| {
                 Ok::<_, Infallible>(
                     Response::builder()

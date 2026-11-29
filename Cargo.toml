@@ -20,12 +20,12 @@ edition = "2024"
 [features]
 default = []
 http1 = ["dep:httparse"]
-client = ["http1"]
-server = ["http1", "dep:httpdate"]
+client = []
+server = ["dep:httpdate"]
 fs = ["karmaio/fs"]
 tls = ["karmaio/tls-rustls"]
 tracing = ["dep:tracing"]
-full = ["client", "server", "tls", "tracing", "fs"]
+full = ["http1", "client", "server", "tls", "tracing", "fs"]
 
 [dependencies]
 bytes = "1"
@@ -41,71 +41,71 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [[example]]
 name = "hello"
-required-features = ["server"]
+required-features = ["http1", "server"]
 
 [[example]]
 name = "file_server"
-required-features = ["server", "fs"]
+required-features = ["http1", "server", "fs"]
 
 [[example]]
 name = "owned_echo"
-required-features = ["server"]
+required-features = ["http1", "server"]
 
 [[example]]
 name = "echo"
-required-features = ["server"]
+required-features = ["http1", "server"]
 
 [[example]]
 name = "client"
-required-features = ["client"]
+required-features = ["http1", "client"]
 
 [[example]]
 name = "client_json"
-required-features = ["client"]
+required-features = ["http1", "client"]
 
 [[example]]
 name = "gateway"
-required-features = ["client", "server"]
+required-features = ["http1", "client", "server"]
 
 [[example]]
 name = "graceful_shutdown"
-required-features = ["server"]
+required-features = ["http1", "server"]
 
 [[example]]
 name = "http_proxy"
-required-features = ["client", "server"]
+required-features = ["http1", "client", "server"]
 
 [[example]]
 name = "params"
-required-features = ["server"]
+required-features = ["http1", "server"]
 
 [[example]]
 name = "service_struct_impl"
-required-features = ["server"]
+required-features = ["http1", "server"]
 
 [[example]]
 name = "state"
-required-features = ["server"]
+required-features = ["http1", "server"]
 
 [[example]]
 name = "upgrades"
-required-features = ["client", "server"]
+required-features = ["http1", "client", "server"]
 
 [[example]]
 name = "web_api"
-required-features = ["client", "server"]
+required-features = ["http1", "client", "server"]
 
 [[example]]
 name = "informational"
-required-features = ["server"]
+required-features = ["http1", "server"]
 
 [[example]]
 name = "https_client"
-required-features = ["client", "tls"]
+required-features = ["http1", "client", "tls"]
 
 [[example]]
 name = "https_server"
-required-features = ["server", "tls"]
+required-features = ["http1", "server", "tls"]
 
 [[example]]
 name = "body_utilities"

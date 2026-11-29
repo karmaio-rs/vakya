@@ -5,7 +5,7 @@ use crate::{
     client::{SendRequest, admission},
     error::Error,
     io::transport::{Portable, Tcp},
-    proto::h1::{client, config::assign_deadline},
+    proto::h1::client,
 };
 use karmaio::{io::IntoOwnedSplit, net::tcp::TcpStream};
 use std::future::Future;
@@ -26,145 +26,27 @@ impl Builder {
         Self::default()
     }
 
-    /// Set incoming head bytes and field count without changing outgoing limits.
-    ///
-    /// # Errors
-    /// Returns `LocalMessage` for zero limits without changing configuration.
-    pub fn incoming_head_limits(&mut self, bytes: usize, fields: usize) -> Result<&mut Self, Error> {
-        self.config.settings.protocol.incoming_head_limits(bytes, fields)?;
-        Ok(self)
-    }
-
-    /// Set encoded head bytes without changing incoming limits.
-    ///
-    /// # Errors
-    /// Returns `LocalMessage` for zero without changing configuration.
-    pub fn outgoing_head_limit(&mut self, bytes: usize) -> Result<&mut Self, Error> {
-        self.config.settings.protocol.outgoing_head_limit(bytes)?;
-        Ok(self)
-    }
-
-    /// Set incoming chunk-line, trailer-byte, and trailer-field limits independently.
-    /// The total chunk-extension budget is preserved; configure it separately
-    /// with [`Self::incoming_chunk_extension_limit`].
-    ///
-    /// # Errors
-    /// Returns `LocalMessage` for zero limits without changing configuration.
-    pub fn incoming_framing_limits(
-        &mut self,
-        chunk_line: usize,
-        trailer_bytes: usize,
-        trailer_fields: usize,
-    ) -> Result<&mut Self, Error> {
-        self.config
-            .settings
-            .protocol
-            .incoming_framing_limits(chunk_line, trailer_bytes, trailer_fields)?;
-        Ok(self)
-    }
-
-    /// Set the total incoming chunk-extension bytes allowed per message body.
-    /// Defaults to 16 KiB; zero forbids extensions. The budget includes the
-    /// semicolon and extension syntax on every chunk, including the last chunk.
-    /// Other framing-limit setters preserve this setting. Payload bytes are
-    /// unaffected; use [`crate::body::BodyExt::limit`] to bound consumption.
-    pub fn incoming_chunk_extension_limit(&mut self, bytes: usize) -> &mut Self {
-        self.config.settings.protocol.incoming_chunk_extension_limit(bytes);
-        self
-    }
-
-    /// Set encoded trailer bytes without changing incoming limits.
-    ///
-    /// # Errors
-    /// Returns `LocalMessage` for zero without changing configuration.
-    pub fn outgoing_trailer_limit(&mut self, bytes: usize) -> Result<&mut Self, Error> {
-        self.config.settings.protocol.outgoing_trailer_limit(bytes)?;
-        Ok(self)
-    }
-
-    /// Set the maximum informational heads per exchange, including automatic
-    /// 100 Continue. Defaults to 16; zero disables informational responses.
-    pub fn max_informational(&mut self, count: usize) -> &mut Self {
-        self.config.settings.protocol.max_informational = count;
-        self
-    }
+    crate::proto::h1::config::shared_builder_setters!();
 
     /// Set the total deadline for a final response head, including informational responses.
     /// Defaults to disabled; `None` disables it. Incremental bytes do not
     /// reset this budget. The clock starts when the driver awaits the head.
-    ///
-    /// # Errors
-    /// Returns `LocalMessage` if the duration cannot be represented as a deadline.
-    /// Rejection preserves the previous setting. Zero is an immediately expired budget.
-    pub fn head_timeout(&mut self, timeout: Option<std::time::Duration>) -> Result<&mut Self, Error> {
-        self.config.settings.set_head_timeout(timeout)?;
-        Ok(self)
-    }
-
-    /// Set the total budget for discarding an incoming body with `Incoming::drain`.
-    /// Defaults to five seconds. Progress does not reset this finite budget.
-    /// Zero permits only immediately ready completion.
-    ///
-    /// # Errors
-    /// Returns `LocalMessage` for an unrepresentable deadline without changing configuration.
-    pub fn drain_timeout(&mut self, timeout: std::time::Duration) -> Result<&mut Self, Error> {
-        self.config.settings.set_drain_timeout(timeout)?;
-        Ok(self)
-    }
-
-    /// Set extra wire bytes allowed above the payload limit passed to `Incoming::drain`.
-    /// Defaults to 64 KiB. Zero is allowed; the combined wire budget saturates at `u64::MAX`.
-    /// This bounds framing overhead without changing ordinary body decoding limits.
-    pub fn drain_wire_allowance(&mut self, bytes: u64) -> &mut Self {
-        self.config.settings.drain.wire_allowance = bytes;
+    /// Zero is an immediately expired budget; a duration too large to
+    /// represent as a deadline never elapses.
+    pub fn head_timeout(&mut self, timeout: Option<std::time::Duration>) -> &mut Self {
+        self.config.h1.head_timeout = timeout;
         self
-    }
-
-    /// Set the maximum wait for each demanded body read to make peer progress.
-    /// Disabled by default. Application pauses without demand are excluded.
-    ///
-    /// # Errors
-    /// Returns `LocalMessage` if the duration cannot be represented as a deadline.
-    /// Rejection preserves the previous setting. Zero is an immediately expired budget.
-    pub fn body_progress_timeout(&mut self, timeout: Option<std::time::Duration>) -> Result<&mut Self, Error> {
-        self.config.settings.set_body_progress_timeout(timeout)?;
-        Ok(self)
-    }
-
-    /// Set the maximum wait for each write, flush, or shutdown completion.
-    /// Disabled by default. Waiting for the application to produce a body frame
-    /// is excluded. Submitted operations are canceled and settled on timeout.
-    ///
-    /// # Errors
-    /// Returns `LocalMessage` if the duration cannot be represented as a deadline.
-    /// Rejection preserves the previous setting. Zero is an immediately expired budget.
-    pub fn write_progress_timeout(&mut self, timeout: Option<std::time::Duration>) -> Result<&mut Self, Error> {
-        self.config.settings.set_write_progress_timeout(timeout)?;
-        Ok(self)
-    }
-
-    /// Set preferred read size and the maximum initialized input retained by
-    /// the parser. Body data is delivered on demand; application-retained data
-    /// is outside this limit.
-    ///
-    /// # Errors
-    /// Returns an error for zero or reversed limits.
-    pub fn read_buffer_limits(&mut self, preferred: usize, retained: usize) -> Result<&mut Self, Error> {
-        self.config.settings.set_read_buffer_limits(preferred, retained)?;
-        Ok(self)
     }
 
     /// Configure bounded waiting after flushing an Expect: 100-continue request
     /// head. A peer 100, any final response, or timeout permits the upload.
     /// Defaults to one second. `None` sends the body immediately. This does
     /// not add an Expect header.
-    ///
-    /// # Errors
-    /// Returns `LocalMessage` if the duration cannot be represented as a deadline.
-    /// Rejection preserves the previous setting. Zero is an immediately expired budget.
-    pub fn continue_wait(&mut self, timeout: Option<std::time::Duration>) -> Result<&mut Self, Error> {
-        assign_deadline(&mut self.config.continue_wait, timeout)?;
-        Ok(self)
+    /// Zero is an immediately expired budget; a duration too large to
+    /// represent as a deadline never elapses.
+    pub fn continue_wait(&mut self, timeout: Option<std::time::Duration>) -> &mut Self {
+        self.config.continue_wait = timeout;
+        self
     }
 
     /// Record the original casing of received response header names.
@@ -175,7 +57,7 @@ impl Builder {
     /// fields without recorded metadata continue to use lowercase names.
     /// Defaults to `false`.
     pub fn preserve_header_case(&mut self, enabled: bool) -> &mut Self {
-        self.config.settings.protocol.preserve_header_case = enabled;
+        self.config.h1.preserve_header_case = enabled;
         self
     }
 
@@ -186,7 +68,7 @@ impl Builder {
     /// spelling takes precedence and title case is used only as a fallback.
     /// Defaults to `false`, which writes lowercase names.
     pub fn title_case_headers(&mut self, enabled: bool) -> &mut Self {
-        self.config.settings.protocol.title_case_headers(enabled);
+        self.config.h1.set_title_case_headers(enabled);
         self
     }
 
@@ -254,7 +136,7 @@ impl Builder {
         crate::tls::validate_alpn(io.alpn_protocol())?;
 
         let mut builder = self.clone();
-        builder.config.settings.tls_info = Some(crate::tls::TlsInfo::new(
+        builder.config.h1.tls_info = Some(crate::tls::TlsInfo::new(
             io.alpn_protocol(),
             io.protocol_version(),
             io.negotiated_cipher_suite(),
@@ -306,19 +188,15 @@ impl Builder {
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
-    use crate::error::ErrorKind;
     use std::time::Duration;
 
     #[test]
-    fn continue_wait_defaults_to_one_second_and_rejects_unrepresentable_deadlines() {
+    fn continue_wait_defaults_to_one_second_and_can_be_disabled() {
         let mut builder = Builder::new();
         assert_eq!(builder.config.continue_wait, Some(Duration::from_secs(1)));
-        assert_eq!(
-            builder.continue_wait(Some(Duration::MAX)).unwrap_err().kind(),
-            ErrorKind::LocalMessage
-        );
-        assert_eq!(builder.config.continue_wait, Some(Duration::from_secs(1)));
-        builder.continue_wait(None).unwrap();
+        builder.continue_wait(Some(Duration::MAX));
+        assert_eq!(builder.config.continue_wait, Some(Duration::MAX));
+        builder.continue_wait(None);
         assert_eq!(builder.config.continue_wait, None);
     }
 }

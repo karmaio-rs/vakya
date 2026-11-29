@@ -26,7 +26,7 @@ impl WorkBudget {
     }
 }
 
-#[cfg(feature = "http1")]
+#[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Race<A, B> {
     First(A),
@@ -36,7 +36,7 @@ pub(crate) enum Race<A, B> {
 /// Polls the first future preferentially without owning or dropping either.
 /// Submitted I/O must remain pinned and be driven to completion after a control
 /// event wins. A cancellation request alone does not recover its owned buffers.
-#[cfg(feature = "http1")]
+#[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
 pub(crate) async fn race<A: std::future::Future, B: std::future::Future>(
     mut first: std::pin::Pin<&mut A>,
     mut second: std::pin::Pin<&mut B>,
@@ -52,7 +52,7 @@ pub(crate) async fn race<A: std::future::Future, B: std::future::Future>(
 
 /// Cancels a drop-safe control wait. Never use this helper for submitted I/O:
 /// unlike `race`, it owns the losing future and drops it on cancellation.
-#[cfg(feature = "http1")]
+#[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
 pub(crate) async fn cancellable_wait<F: std::future::Future>(
     future: F,
     token: Option<karmaio::runtime::CancellationToken>,
@@ -66,7 +66,7 @@ pub(crate) async fn cancellable_wait<F: std::future::Future>(
     }
 }
 
-#[cfg(all(test, feature = "http1"))]
+#[cfg(all(test, all(feature = "http1", any(feature = "client", feature = "server"))))]
 mod tests {
     use super::*;
     use crate::test_transport::Gate;

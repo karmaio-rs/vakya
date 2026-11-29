@@ -33,7 +33,7 @@
 //! }
 //! ```
 
-#[cfg(any(feature = "client", feature = "server"))]
+#[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
 use crate::error::{Error, ErrorKind};
 pub use karmaio::tls::rustls;
 
@@ -55,7 +55,7 @@ pub struct TlsInfo {
 }
 
 impl TlsInfo {
-    #[cfg(any(feature = "client", feature = "server"))]
+    #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
     pub(crate) fn new(
         alpn_protocol: Option<&[u8]>,
         protocol_version: Option<rustls::ProtocolVersion>,
@@ -109,7 +109,7 @@ impl TlsInfo {
     }
 }
 
-#[cfg(any(feature = "client", feature = "server"))]
+#[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
 pub(crate) fn validate_alpn(protocol: Option<&[u8]>) -> Result<(), Error> {
     match protocol {
         None | Some(HTTP_11_ALPN) => Ok(()),

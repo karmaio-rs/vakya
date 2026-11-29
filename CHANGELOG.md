@@ -6,6 +6,11 @@ The project follows [Semantic Versioning](https://semver.org/). During the `0.1.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `client` and `server` no longer enable `http1`. Enable a protocol and a role together, for example `features = ["http1", "server"]`; a role without a protocol is a compile error.
+- **Breaking:** HTTP/1 builder setters are infallible and return `&mut Self`. Zero limits and reversed read-buffer limits panic; timeouts too large to represent as a deadline never elapse.
+
 ## [0.1.0-alpha.1] - 2026-09-18
 
 ### Added

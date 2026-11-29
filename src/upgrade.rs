@@ -300,7 +300,7 @@ pub struct Upgraded<R, W> {
 }
 
 impl<R, W> Upgraded<R, W> {
-    #[cfg(any(feature = "client", feature = "server"))]
+    #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
     pub(crate) fn new(reader: R, writer: W, read_ahead: Bytes, kind: UpgradeKind) -> Self {
         Self {
             reader,

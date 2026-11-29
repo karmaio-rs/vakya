@@ -1,87 +1,17 @@
 use super::{decode::DecodeLimits, encode::EncodeConfig, head::HeadLimits};
 use crate::body::incoming::DrainConfig;
-use crate::error::{Error, ErrorKind};
 use std::time::Duration;
 
-/// Protocol configuration shared by the client and server drivers.
-#[derive(Clone, Copy, Debug)]
+/// Protocol, timeout, and receive configuration shared by both HTTP/1 roles.
+///
+/// Role configurations embed this value and add only their own settings.
+#[derive(Clone, Debug)]
 pub(crate) struct Config {
     pub(crate) head: HeadLimits,
     pub(crate) decode: DecodeLimits,
     pub(crate) encode: EncodeConfig,
     pub(crate) max_informational: usize,
     pub(crate) preserve_header_case: bool,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            head: HeadLimits::new(64 * 1024, 100),
-            decode: DecodeLimits::default(),
-            encode: EncodeConfig::new(64 * 1024, 16 * 1024),
-            max_informational: 16,
-            preserve_header_case: false,
-        }
-    }
-}
-
-impl Config {
-    pub(crate) fn incoming_head_limits(&mut self, bytes: usize, headers: usize) -> Result<(), Error> {
-        if bytes == 0 || headers == 0 {
-            return Err(Error::new(ErrorKind::LocalMessage, "head limits must be nonzero"));
-        }
-        self.head = HeadLimits::new(bytes, headers);
-        Ok(())
-    }
-
-    pub(crate) fn incoming_framing_limits(
-        &mut self,
-        chunk_line: usize,
-        trailer_bytes: usize,
-        trailers: usize,
-    ) -> Result<(), Error> {
-        if chunk_line == 0 || trailer_bytes == 0 || trailers == 0 {
-            return Err(Error::new(
-                ErrorKind::LocalMessage,
-                "body framing limits must be nonzero",
-            ));
-        }
-        self.decode = self.decode.with_framing_limits(chunk_line, trailer_bytes, trailers);
-        Ok(())
-    }
-
-    pub(crate) fn incoming_chunk_extension_limit(&mut self, bytes: usize) {
-        self.decode = self.decode.with_chunk_extension_limit(bytes);
-    }
-
-    pub(crate) fn outgoing_head_limit(&mut self, bytes: usize) -> Result<(), Error> {
-        nonzero(bytes)?;
-        self.encode.max_head_bytes = bytes;
-        Ok(())
-    }
-
-    pub(crate) fn outgoing_trailer_limit(&mut self, bytes: usize) -> Result<(), Error> {
-        nonzero(bytes)?;
-        self.encode.max_trailer_bytes = bytes;
-        Ok(())
-    }
-
-    pub(crate) fn title_case_headers(&mut self, enabled: bool) {
-        self.encode.title_case_headers = enabled;
-    }
-}
-
-fn nonzero(bytes: usize) -> Result<(), Error> {
-    if bytes == 0 {
-        return Err(Error::new(ErrorKind::LocalMessage, "output limit must be nonzero"));
-    }
-    Ok(())
-}
-
-/// Timeouts, drain budget, and receive bounds shared by both HTTP/1 roles.
-#[derive(Clone, Debug)]
-pub(crate) struct ConnectionSettings {
-    pub(crate) protocol: Config,
     pub(crate) drain: DrainConfig,
     #[cfg(feature = "tls")]
     pub(crate) tls_info: Option<crate::tls::TlsInfo>,
@@ -92,10 +22,14 @@ pub(crate) struct ConnectionSettings {
     pub(crate) max_retained: usize,
 }
 
-impl Default for ConnectionSettings {
+impl Default for Config {
     fn default() -> Self {
         Self {
-            protocol: Config::default(),
+            head: HeadLimits::new(64 * 1024, 100),
+            decode: DecodeLimits::default(),
+            encode: EncodeConfig::new(64 * 1024, 16 * 1024),
+            max_informational: 16,
+            preserve_header_case: false,
             drain: DrainConfig::default(),
             #[cfg(feature = "tls")]
             tls_info: None,
@@ -108,117 +42,158 @@ impl Default for ConnectionSettings {
     }
 }
 
-impl ConnectionSettings {
-    pub(crate) fn set_head_timeout(&mut self, timeout: Option<Duration>) -> Result<(), Error> {
-        assign_deadline(&mut self.head_timeout, timeout)
+impl Config {
+    pub(crate) fn set_incoming_head_limits(&mut self, bytes: usize, fields: usize) {
+        self.head = HeadLimits::new(bytes, fields);
     }
 
-    pub(crate) fn set_body_progress_timeout(&mut self, timeout: Option<Duration>) -> Result<(), Error> {
-        assign_deadline(&mut self.body_progress_timeout, timeout)
+    pub(crate) fn set_outgoing_head_limit(&mut self, bytes: usize) {
+        assert!(bytes > 0, "outgoing head limit must be nonzero");
+        self.encode.max_head_bytes = bytes;
     }
 
-    pub(crate) fn set_write_progress_timeout(&mut self, timeout: Option<Duration>) -> Result<(), Error> {
-        assign_deadline(&mut self.write_progress_timeout, timeout)
+    pub(crate) fn set_incoming_framing_limits(&mut self, chunk_line: usize, trailer_bytes: usize, trailers: usize) {
+        self.decode = self.decode.with_framing_limits(chunk_line, trailer_bytes, trailers);
     }
 
-    pub(crate) fn set_drain_timeout(&mut self, timeout: Duration) -> Result<(), Error> {
-        crate::io::deadline::configured_after(Some(timeout))?;
-        self.drain.timeout = timeout;
-        Ok(())
+    pub(crate) fn set_incoming_chunk_extension_limit(&mut self, bytes: usize) {
+        self.decode = self.decode.with_chunk_extension_limit(bytes);
     }
 
-    pub(crate) fn set_read_buffer_limits(&mut self, preferred: usize, retained: usize) -> Result<(), Error> {
-        if preferred == 0 || preferred > retained {
-            return Err(Error::new(
-                ErrorKind::LocalMessage,
-                "receive limits must be nonzero and ordered",
-            ));
-        }
+    pub(crate) fn set_outgoing_trailer_limit(&mut self, bytes: usize) {
+        assert!(bytes > 0, "outgoing trailer limit must be nonzero");
+        self.encode.max_trailer_bytes = bytes;
+    }
+
+    pub(crate) fn set_title_case_headers(&mut self, enabled: bool) {
+        self.encode.title_case_headers = enabled;
+    }
+
+    pub(crate) fn set_read_buffer_limits(&mut self, preferred: usize, retained: usize) {
+        assert!(
+            preferred > 0 && preferred <= retained,
+            "receive limits must be nonzero and ordered"
+        );
         self.preferred_read = preferred;
         self.max_retained = retained;
-        Ok(())
     }
 }
 
-pub(crate) fn assign_deadline(slot: &mut Option<Duration>, timeout: Option<Duration>) -> Result<(), Error> {
-    crate::io::deadline::configured_after(timeout)?;
-    *slot = timeout;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn directional_limits_are_independent_and_rejection_is_atomic() {
-        let mut config = Config::default();
-        config.outgoing_head_limit(400).unwrap();
-        config.outgoing_trailer_limit(200).unwrap();
-        config.incoming_head_limits(40, 2).unwrap();
-        config.incoming_framing_limits(10, 20, 1).unwrap();
-        assert_eq!(config.encode.max_head_bytes, 400);
-        assert_eq!(config.encode.max_trailer_bytes, 200);
-        config.outgoing_head_limit(800).unwrap();
-        config.outgoing_trailer_limit(600).unwrap();
-        assert_eq!(config.head, HeadLimits::new(40, 2));
-        assert_eq!(config.decode, DecodeLimits::new(10, 20, 1));
-        assert!(config.incoming_head_limits(900, 0).is_err());
-        assert!(config.incoming_framing_limits(1, 900, 0).is_err());
-        assert!(config.outgoing_head_limit(0).is_err());
-        assert!(config.outgoing_trailer_limit(0).is_err());
-        assert_eq!(config.head, HeadLimits::new(40, 2));
-        assert_eq!(config.decode, DecodeLimits::new(10, 20, 1));
-        assert_eq!(config.encode.max_head_bytes, 800);
-        assert_eq!(config.encode.max_trailer_bytes, 600);
-    }
-
-    #[test]
-    fn framing_updates_preserve_independent_extension_budget_including_zero() {
-        for bytes in [0, 1, usize::MAX] {
-            let mut config = Config::default();
-            config.incoming_chunk_extension_limit(bytes);
-            config.incoming_framing_limits(50, 300, 3).unwrap();
-            let expected = DecodeLimits::new(50, 300, 3).with_chunk_extension_limit(bytes);
-            assert_eq!(config.decode, expected);
-            for limits in [(0, 900, 8), (1, 0, 8), (1, 900, 0)] {
-                assert!(config.incoming_framing_limits(limits.0, limits.1, limits.2).is_err());
-                assert_eq!(config.decode, expected);
-            }
-            config.incoming_head_limits(50, 3).unwrap();
-            config.outgoing_head_limit(50).unwrap();
-            config.outgoing_trailer_limit(50).unwrap();
-            assert_eq!(config.decode, expected);
+/// Generates the builder setters shared by the HTTP/1 client and server.
+///
+/// The invoking builder must store its role configuration in `self.config`,
+/// with the shared [`Config`] in its `h1` field.
+macro_rules! shared_builder_setters {
+    () => {
+        /// Set incoming head bytes and field count without changing outgoing limits.
+        ///
+        /// # Panics
+        /// Panics if either limit is zero.
+        pub fn incoming_head_limits(&mut self, bytes: usize, fields: usize) -> &mut Self {
+            self.config.h1.set_incoming_head_limits(bytes, fields);
+            self
         }
-    }
 
-    #[test]
-    fn timeout_validation_preserves_configuration_on_rejection() {
-        let mut settings = ConnectionSettings::default();
-        macro_rules! check {
-            ($method:ident, $field:ident) => {{
-                let previous = settings.$field;
-                assert_eq!(
-                    settings.$method(Some(Duration::MAX)).unwrap_err().kind(),
-                    ErrorKind::LocalMessage
-                );
-                assert_eq!(settings.$field, previous);
-                for timeout in [None, Some(Duration::ZERO), Some(Duration::from_secs(1))] {
-                    settings.$method(timeout).unwrap();
-                    assert_eq!(settings.$field, timeout);
-                }
-            }};
+        /// Set encoded head bytes without changing incoming limits.
+        ///
+        /// # Panics
+        /// Panics if `bytes` is zero.
+        pub fn outgoing_head_limit(&mut self, bytes: usize) -> &mut Self {
+            self.config.h1.set_outgoing_head_limit(bytes);
+            self
         }
-        let previous = settings.drain.timeout;
-        assert_eq!(
-            settings.set_drain_timeout(Duration::MAX).unwrap_err().kind(),
-            ErrorKind::LocalMessage
-        );
-        assert_eq!(settings.drain.timeout, previous);
-        settings.set_drain_timeout(Duration::ZERO).unwrap();
-        assert_eq!(settings.drain.timeout, Duration::ZERO);
-        check!(set_head_timeout, head_timeout);
-        check!(set_body_progress_timeout, body_progress_timeout);
-        check!(set_write_progress_timeout, write_progress_timeout);
-    }
+
+        /// Set incoming chunk-line, trailer-byte, and trailer-field limits independently.
+        /// The total chunk-extension budget is preserved; configure it separately
+        /// with [`Self::incoming_chunk_extension_limit`].
+        ///
+        /// # Panics
+        /// Panics if any limit is zero.
+        pub fn incoming_framing_limits(
+            &mut self,
+            chunk_line: usize,
+            trailer_bytes: usize,
+            trailer_fields: usize,
+        ) -> &mut Self {
+            self.config
+                .h1
+                .set_incoming_framing_limits(chunk_line, trailer_bytes, trailer_fields);
+            self
+        }
+
+        /// Set the total incoming chunk-extension bytes allowed per message body.
+        /// Defaults to 16 KiB; zero forbids extensions. The budget includes the
+        /// semicolon and extension syntax on every chunk, including the last chunk.
+        /// Other framing-limit setters preserve this setting. Payload bytes are
+        /// unaffected; use [`crate::body::BodyExt::limit`] to bound consumption.
+        pub fn incoming_chunk_extension_limit(&mut self, bytes: usize) -> &mut Self {
+            self.config.h1.set_incoming_chunk_extension_limit(bytes);
+            self
+        }
+
+        /// Set encoded trailer bytes without changing incoming limits.
+        ///
+        /// # Panics
+        /// Panics if `bytes` is zero.
+        pub fn outgoing_trailer_limit(&mut self, bytes: usize) -> &mut Self {
+            self.config.h1.set_outgoing_trailer_limit(bytes);
+            self
+        }
+
+        /// Set the maximum informational heads per exchange, including automatic
+        /// 100 Continue. Defaults to 16; zero disables informational responses.
+        pub fn max_informational(&mut self, count: usize) -> &mut Self {
+            self.config.h1.max_informational = count;
+            self
+        }
+
+        /// Set the total budget for discarding an incoming body with `Incoming::drain`.
+        /// Defaults to five seconds. Progress does not reset this finite budget.
+        /// Zero permits only immediately ready completion. A duration too large
+        /// to represent as a deadline never elapses.
+        pub fn drain_timeout(&mut self, timeout: std::time::Duration) -> &mut Self {
+            self.config.h1.drain.timeout = timeout;
+            self
+        }
+
+        /// Set extra wire bytes allowed above the payload limit passed to `Incoming::drain`.
+        /// Defaults to 64 KiB. Zero is allowed; the combined wire budget saturates at `u64::MAX`.
+        /// This bounds framing overhead without changing ordinary body decoding limits.
+        pub fn drain_wire_allowance(&mut self, bytes: u64) -> &mut Self {
+            self.config.h1.drain.wire_allowance = bytes;
+            self
+        }
+
+        /// Set the maximum wait for each demanded body read to make peer progress.
+        /// Disabled by default. Application pauses without demand are excluded.
+        /// Zero is an immediately expired budget; a duration too large to
+        /// represent as a deadline never elapses.
+        pub fn body_progress_timeout(&mut self, timeout: Option<std::time::Duration>) -> &mut Self {
+            self.config.h1.body_progress_timeout = timeout;
+            self
+        }
+
+        /// Set the maximum wait for each write, flush, or shutdown completion.
+        /// Disabled by default. Waiting for the application to produce a body frame
+        /// is excluded. Submitted operations are canceled and settled on timeout.
+        /// Zero is an immediately expired budget; a duration too large to
+        /// represent as a deadline never elapses.
+        pub fn write_progress_timeout(&mut self, timeout: Option<std::time::Duration>) -> &mut Self {
+            self.config.h1.write_progress_timeout = timeout;
+            self
+        }
+
+        /// Set preferred read size and the maximum initialized input retained by
+        /// the parser. Body data is delivered on demand; application-retained data
+        /// is outside this limit.
+        ///
+        /// # Panics
+        /// Panics if `preferred` is zero or greater than `retained`.
+        pub fn read_buffer_limits(&mut self, preferred: usize, retained: usize) -> &mut Self {
+            self.config.h1.set_read_buffer_limits(preferred, retained);
+            self
+        }
+    };
 }
+
+pub(crate) use shared_builder_setters;

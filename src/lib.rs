@@ -6,11 +6,12 @@
 //!
 //! # Features
 //!
-//! No features are enabled by default. `client` and `server` each enable
-//! `http1`. `tls` adds supplied-TLS-stream integration without selecting a role,
+//! No features are enabled by default. Protocol features (`http1`) and role
+//! features (`client`, `server`) are independent: enable at least one of each
+//! to get connection drivers, for example `features = ["http1", "server"]`.
+//! `tls` adds supplied-TLS-stream integration without selecting a role,
 //! crypto provider, or trust store. `fs` adds supplied-file streaming bodies.
-//! `tracing` observes lifecycle events, and
-//! `full` enables both roles, TLS, tracing, and file bodies.
+//! `tracing` observes lifecycle events, and `full` enables everything.
 //!
 //! # Execution and ownership
 //!
@@ -40,39 +41,51 @@ pub mod service;
 
 mod future;
 
-#[cfg(feature = "http1")]
-#[cfg_attr(not(any(feature = "client", feature = "server")), allow(dead_code))]
-mod trace;
+#[cfg(all(any(feature = "client", feature = "server"), not(feature = "http1")))]
+compile_error!("the `client` and `server` features require a protocol feature: enable `http1`");
+
+// A protocol feature without a role compiles no protocol code; keep its
+// dependency referenced so that configuration builds without warnings.
+#[cfg(all(feature = "http1", not(any(feature = "client", feature = "server"))))]
+use httparse as _;
+
+/// Declares items that exist only when a protocol and at least one role are enabled.
+macro_rules! cfg_proto {
+    ($($item:item)*) => {
+        $(
+            #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
+            $item
+        )*
+    };
+}
 
 #[doc(no_inline)]
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version};
 
-#[cfg(feature = "http1")]
-mod proto;
+cfg_proto! {
+    mod trace;
+    mod proto;
+    mod io;
 
-#[cfg(feature = "http1")]
-mod io;
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "http1", any(feature = "client", feature = "server")))))]
+    pub mod connection;
+
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "http1", any(feature = "client", feature = "server")))))]
+    pub mod upgrade;
+}
 
 #[cfg(test)]
 #[allow(dead_code)] // Unit-test feature sets use different transport helpers.
 #[path = "../tests/support/transport.rs"]
 mod test_transport;
 
-#[cfg(feature = "server")]
-#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
+#[cfg(all(feature = "server", feature = "http1"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "server", feature = "http1"))))]
 pub mod server;
 
-#[cfg(feature = "client")]
-#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+#[cfg(all(feature = "client", feature = "http1"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "client", feature = "http1"))))]
 pub mod client;
-
-#[cfg(feature = "http1")]
-#[cfg_attr(docsrs, doc(cfg(feature = "http1")))]
-pub mod connection;
-#[cfg(feature = "http1")]
-#[cfg_attr(docsrs, doc(cfg(feature = "http1")))]
-#[cfg_attr(not(any(feature = "client", feature = "server")), allow(dead_code))]
-pub mod upgrade;
 
 #[cfg(feature = "tls")]
 #[cfg_attr(docsrs, doc(cfg(feature = "tls")))]

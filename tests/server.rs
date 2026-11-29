@@ -551,7 +551,7 @@ fn illegal_request_heads_reject_admission_and_send_errors_unless_disabled() {
             let (writer, bytes) = ObservedWriter::new();
             let mut builder = Builder::new();
             if limit_headers {
-                builder.incoming_head_limits(128, 1).unwrap();
+                builder.incoming_head_limits(128, 1);
             }
             let error = builder
                 .auto_date(false)

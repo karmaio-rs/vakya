@@ -1,6 +1,6 @@
 //! Public error categories for HTTP and connection operations.
 
-#[cfg(feature = "http1")]
+#[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
 use std::rc::Rc;
 use std::{error::Error as StdError, fmt, io};
 
@@ -146,16 +146,16 @@ pub enum TimeoutPhase {
     Shutdown,
 }
 
-#[cfg(feature = "http1")]
+#[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
 #[derive(Debug)]
 pub(crate) struct DeadlineElapsed(pub(crate) TimeoutPhase);
-#[cfg(feature = "http1")]
+#[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
 impl fmt::Display for DeadlineElapsed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("HTTP transport progress deadline exceeded")
     }
 }
-#[cfg(feature = "http1")]
+#[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
 impl StdError for DeadlineElapsed {}
 
 /// An error returned by a Vakya HTTP or connection operation.
@@ -173,7 +173,7 @@ pub struct Error {
 
 enum Source {
     Owned(Box<dyn StdError + 'static>),
-    #[cfg(feature = "http1")]
+    #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
     Shared(Rc<dyn StdError + 'static>),
 }
 
@@ -233,7 +233,7 @@ impl Error {
 
     /// Share a source only when both a body and its driver must report it.
     /// The public error remains non-Clone and source downcasts stay unchanged.
-    #[cfg(feature = "http1")]
+    #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
     pub(crate) fn split(self) -> (Self, Self) {
         let source = self.source.map(|source| match source {
             Source::Owned(source) => Rc::from(source),
@@ -274,13 +274,13 @@ impl Error {
         };
 
         let detail = if kind == ErrorKind::Timeout {
-            #[cfg(feature = "http1")]
+            #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
             let phase = source
                 .get_ref()
                 .and_then(|error| error.downcast_ref::<DeadlineElapsed>())
                 .map(|elapsed| elapsed.0)
                 .unwrap_or(TimeoutPhase::Transport);
-            #[cfg(not(feature = "http1"))]
+            #[cfg(not(all(feature = "http1", any(feature = "client", feature = "server"))))]
             let phase = TimeoutPhase::Transport;
             Some(ErrorDetail::Timeout(phase))
         } else if source.kind() == io::ErrorKind::OutOfMemory {
@@ -326,7 +326,7 @@ impl StdError for Error {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         self.source.as_ref().map(|source| match source {
             Source::Owned(source) => source.as_ref(),
-            #[cfg(feature = "http1")]
+            #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
             Source::Shared(source) => source.as_ref(),
         })
     }
@@ -392,7 +392,7 @@ mod tests {
         assert_eq!(error.detail(), Some(ErrorDetail::Allocation));
     }
 
-    #[cfg(feature = "http1")]
+    #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
     #[test]
     fn split_preserves_details_and_original_source_identity() {
         let error =

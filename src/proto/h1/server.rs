@@ -85,11 +85,11 @@ where
     let (mut reader, writer) = io.into_split();
     let mut writer = crate::io::deadline::Write {
         inner: writer,
-        timeout: config.settings.write_progress_timeout,
+        timeout: config.h1.write_progress_timeout,
     };
-    let mut buffer = RecvBuffer::new(config.settings.preferred_read, config.settings.max_retained)?;
-    let mut parser = HeadParser::<RequestRole>::request(config.settings.protocol.head)
-        .with_preserved_header_case(config.settings.protocol.preserve_header_case);
+    let mut buffer = RecvBuffer::new(config.h1.preferred_read, config.h1.max_retained)?;
+    let mut parser = HeadParser::<RequestRole>::request(config.h1.head)
+        .with_preserved_header_case(config.h1.preserve_header_case);
     let mut date = DateCache::default();
     let mut budget = WorkBudget::new();
     // Graceful idle-read cancellation must leave transport shutdown usable.
@@ -104,7 +104,7 @@ where
             break;
         }
 
-        let deadline = crate::io::deadline::configured_after(config.settings.head_timeout)?;
+        let deadline = crate::io::deadline::after(config.h1.head_timeout);
 
         let head = loop {
             if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
@@ -169,11 +169,11 @@ where
                     reader: &mut reader,
                     strategy: &mut strategy,
                     buffer,
-                    parser: BodyDecoder::with_limits(head.body, config.settings.protocol.decode),
+                    parser: BodyDecoder::with_limits(head.body, config.h1.decode),
                 },
                 TransmitResources {
                     writer: &mut writer,
-                    encoding: config.settings.protocol.encode,
+                    encoding: config.h1.encode,
                 },
                 head,
                 &service,
@@ -249,7 +249,7 @@ where
     B: Body,
     B::Error: std::error::Error + 'static,
 {
-    let mut state = ExchangePolicy::new(&head, config.settings.protocol.max_informational);
+    let mut state = ExchangePolicy::new(&head, config.h1.max_informational);
     let method = head.head.method.clone();
     let version = head.head.version;
     let expect_continue = head.expectation == Expectation::Continue && version == Version::HTTP_11;
@@ -359,9 +359,9 @@ where
 }
 
 fn request_message(head: RequestHead, body: Incoming, config: &ServerConfig) -> Request<Incoming> {
-    let mut request = Request::new(body.with_drain_config(config.settings.drain));
+    let mut request = Request::new(body.with_drain_config(config.h1.drain));
     #[cfg(feature = "tls")]
-    if let Some(info) = &config.settings.tls_info {
+    if let Some(info) = &config.h1.tls_info {
         request.extensions_mut().insert(info.clone());
     }
     if let Some(header_case) = head.header_case {
@@ -421,7 +421,7 @@ async fn receive_request<R, T: Receive<R>>(
         parser,
         producer,
         Some(source.token()),
-        config.settings.body_progress_timeout,
+        config.h1.body_progress_timeout,
     )
     .await
 }
@@ -526,7 +526,7 @@ async fn write_informationals<W: AsyncWrite>(
                     "informational responses require HTTP/1.1",
                 ));
             }
-            if count == config.settings.protocol.max_informational {
+            if count == config.h1.max_informational {
                 return Err(Error::new(ErrorKind::Limit, "too many informational responses")
                     .with_detail(ErrorDetail::OutgoingLimit(LimitKind::InformationalResponses)));
             }
@@ -687,7 +687,7 @@ async fn reply_illegal_head<W: AsyncWrite>(
             trailers: TrailerHint::None,
         },
         &Method::GET,
-        config.settings.protocol.encode,
+        config.h1.encode,
     ) else {
         return failure;
     };

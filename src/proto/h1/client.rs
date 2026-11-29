@@ -103,12 +103,12 @@ where
     let (mut reader, writer) = io.into_split();
     let mut writer = crate::io::deadline::Write {
         inner: writer,
-        timeout: config.settings.write_progress_timeout,
+        timeout: config.h1.write_progress_timeout,
     };
-    let mut buffer = RecvBuffer::new(config.settings.preferred_read, config.settings.max_retained)?;
+    let mut buffer = RecvBuffer::new(config.h1.preferred_read, config.h1.max_retained)?;
     let mut budget = WorkBudget::new();
-    let mut parser = HeadParser::<ResponseRole>::response(config.settings.protocol.head)
-        .with_preserved_header_case(config.settings.protocol.preserve_header_case);
+    let mut parser = HeadParser::<ResponseRole>::response(config.h1.head)
+        .with_preserved_header_case(config.h1.preserve_header_case);
 
     let mut can_recover = true;
     let mut exchanges = crate::trace::Exchanges::default();
@@ -133,7 +133,7 @@ where
                 },
                 TransmitResources {
                     writer: &mut writer,
-                    encoding: config.settings.protocol.encode,
+                    encoding: config.h1.encode,
                 },
                 request,
                 response,
@@ -291,14 +291,16 @@ where
 
         // Receive releases permission before offering a 100 or final event;
         // an application pause cannot hold the upload's permission.
-        let waited = cancellable_wait(
-            karmaio::time::timeout_at(
-                crate::io::deadline::configured_after(Some(timeout))?.expect("configured Continue duration"),
-                control.wait_continue(),
-            ),
-            Some(control.upload.token()),
-        )
-        .await;
+        // Either outcome of the bounded wait permits the upload.
+        let wait = async {
+            match crate::io::deadline::after(Some(timeout)) {
+                Some(deadline) => {
+                    let _ = karmaio::time::timeout_at(deadline, control.wait_continue()).await;
+                }
+                None => control.wait_continue().await,
+            }
+        };
+        let waited = cancellable_wait(wait, Some(control.upload.token())).await;
         if waited.is_none() {
             return Err(Error::new(ErrorKind::Canceled, "Continue wait canceled"));
         }
@@ -376,7 +378,7 @@ where
     T: Receive<R>,
 {
     let TransmitResources { writer, encoding } = transmit;
-    let (upload, policy) = RequestUpload::prepare(request, encoding, config.settings.protocol.max_informational)?;
+    let (upload, policy) = RequestUpload::prepare(request, encoding, config.h1.max_informational)?;
     // Keep request-owned resources in their original scope and drop order.
     let _extensions = upload.extensions;
     let mut body = upload.body;
@@ -496,7 +498,7 @@ async fn receive<R, T: Receive<R>>(
         parser,
         mut buffer,
     } = resources;
-    let deadline = crate::io::deadline::configured_after(config.settings.head_timeout)?;
+    let deadline = crate::io::deadline::after(config.h1.head_timeout);
     let head = loop {
         if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
             return Err(Error::new(ErrorKind::Timeout, "HTTP head deadline exceeded")
@@ -521,7 +523,7 @@ async fn receive<R, T: Receive<R>>(
 
                         let mut message = Response::new(());
                         #[cfg(feature = "tls")]
-                        if let Some(info) = &config.settings.tls_info {
+                        if let Some(info) = &config.h1.tls_info {
                             message.extensions_mut().insert(info.clone());
                         }
                         if let Some(header_case) = head.head.header_case {
@@ -569,11 +571,11 @@ async fn receive<R, T: Receive<R>>(
     };
 
     let (producer, incoming) = incoming(head.body);
-    let incoming = incoming.with_drain_config(config.settings.drain);
+    let incoming = incoming.with_drain_config(config.h1.drain);
 
     let mut message = Response::new(incoming);
     #[cfg(feature = "tls")]
-    if let Some(info) = &config.settings.tls_info {
+    if let Some(info) = &config.h1.tls_info {
         message.extensions_mut().insert(info.clone());
     }
     if let Some(header_case) = head.head.header_case {
@@ -592,10 +594,10 @@ async fn receive<R, T: Receive<R>>(
                 reader,
                 strategy,
                 buffer,
-                BodyDecoder::with_limits(head.body, config.settings.protocol.decode),
+                BodyDecoder::with_limits(head.body, config.h1.decode),
                 producer,
                 Some(control.exchange.token()),
-                config.settings.body_progress_timeout,
+                config.h1.body_progress_timeout,
             )
             .await
         }

@@ -24,7 +24,7 @@ Rust **1.95** or newer is required.
 
 ```toml
 [dependencies]
-vakya = { version = "0.1.0-alpha.1", features = ["client", "server"] }
+vakya = { version = "0.1.0-alpha.1", features = ["http1", "client", "server"] }
 karmaio = { version = "0.1.0", default-features = false, features = ["bytes", "net"] }
 ```
 
@@ -33,12 +33,12 @@ No Vakya features are enabled by default:
 | Feature | Enables |
 | --- | --- |
 | `http1` | HTTP/1 protocol implementation and connection types |
-| `client` | HTTP/1 client APIs; implies `http1` |
-| `server` | HTTP/1 server APIs; implies `http1` |
+| `client` | Client APIs for each enabled protocol |
+| `server` | Server APIs for each enabled protocol |
 | `tls` | Integration with established Karmaio Rustls streams |
 | `tracing` | Connection and exchange instrumentation |
 | `fs` | Streaming bodies over supplied Karmaio files |
-| `full` | `client`, `server`, `tls`, `tracing`, and `fs` |
+| `full` | `http1`, `client`, `server`, `tls`, `tracing`, and `fs` |
 
 See the [API documentation](https://docs.rs/vakya) for the complete public surface.
 
@@ -55,8 +55,8 @@ Browse the [examples catalog](https://github.com/karmaio-rs/vakya/tree/main/exam
 From a checkout, run a plain HTTP server and client with:
 
 ```sh
-cargo run --example hello --features server
-cargo run --example client --features client -- http://127.0.0.1:3000/
+cargo run --example hello --features http1,server
+cargo run --example client --features http1,client -- http://127.0.0.1:3000/
 ```
 
 ## License

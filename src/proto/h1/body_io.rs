@@ -189,10 +189,7 @@ async fn read_or_abandoned<R, S: Receive<R>>(
 ) -> (Result<ReadStatus, Error>, RecvBuffer) {
     // Both scopes must be installed before the first poll/submission. Retain
     // the read even when the abandonment wait wins; cancellation is fail-slow.
-    let deadline = match crate::io::deadline::configured_after(progress_timeout) {
-        Ok(deadline) => deadline,
-        Err(error) => return (Err(error), buffer),
-    };
+    let deadline = crate::io::deadline::after(progress_timeout);
     let read = async {
         let read = strategy.read_until(reader, buffer, Some(abandonment.token()), deadline);
 
