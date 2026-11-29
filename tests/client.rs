@@ -159,41 +159,23 @@ fn reservations_are_bounded_cancel_safe_and_recover_unsubmitted_requests() {
         assert!(sender.is_ready());
         let permit = sender.try_reserve().unwrap();
         {
-            let mut waiting = pin!(sender.reserve());
-            assert!(poll(waiting.as_mut()).is_pending());
-            let error = sender
-                .start_request(request(Full::new(Bytes::from_static(b"unchanged"))))
-                .await
-                .err()
-                .unwrap();
-            let (request, error) = error.into_parts();
-            assert_eq!(error.kind(), ErrorKind::Busy);
-            assert_eq!(
-                error.detail(),
-                Some(vakya::error::ErrorDetail::Busy(
-                    vakya::error::BusyReason::ReservationWaiter
-                ))
-            );
-            assert_eq!(
-                request.into_body().collect(20).await.unwrap().bytes().as_ref(),
-                b"unchanged"
-            );
+            // A canceled waiter leaves the queue without taking admission.
+            let mut canceled = pin!(sender.reserve());
+            assert!(poll(canceled.as_mut()).is_pending());
         }
-        let mut waiting = pin!(sender.reserve());
-        assert!(poll(waiting.as_mut()).is_pending());
+        let mut first = pin!(sender.reserve());
+        let mut second = pin!(sender.reserve());
+        assert!(poll(first.as_mut()).is_pending());
+        assert!(poll(second.as_mut()).is_pending());
         drop(permit);
-        // Releasing admission wakes and reserves priority for the registered
-        // waiter, even before that future is polled again.
+        // Releasing admission reserves it for the oldest waiter, even before
+        // that future is polled again, and later waiters keep waiting.
         assert!(!sender.is_ready());
         assert_eq!(sender.try_reserve().err().unwrap().kind(), ErrorKind::Busy);
-        let error = sender.reserve().await.err().unwrap();
-        assert_eq!(error.kind(), ErrorKind::Busy);
-        assert_eq!(
-            error.detail(),
-            Some(vakya::error::ErrorDetail::Busy(
-                vakya::error::BusyReason::ReservationWaiter
-            ))
-        );
+        assert!(poll(second.as_mut()).is_pending());
+        let permit = first.await.unwrap();
+        drop(permit);
+        let waiting = second;
         let permit = waiting.await.unwrap();
         drop(driver);
         assert!(sender.is_closed());

@@ -9,6 +9,8 @@ The project follows [Semantic Versioning](https://semver.org/). During the `0.1.
 ### Changed
 
 - **Breaking:** `client` and `server` no longer enable `http1`. Enable a protocol and a role together, for example `features = ["http1", "server"]`; a role without a protocol is a compile error.
+- **Breaking:** concurrent `SendRequest::reserve` calls now wait in arrival order instead of failing with `Busy`.
+- **Breaking:** removed `SendRequest::send_request_with_upgrade`, `SendRequest::send_request_with_typed_upgrade`, `PendingResponse::response_with_upgrade`, and `PendingResponse::response_with_typed_upgrade`. Claim with `PendingResponse::on_upgrade` before awaiting `PendingResponse::response`.
 - **Breaking:** HTTP/1 builder setters are infallible and return `&mut Self`. Zero limits and reversed read-buffer limits panic; timeouts too large to represent as a deadline never elapse.
 
 ## [0.1.0-alpha.1] - 2026-09-18

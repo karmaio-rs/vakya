@@ -192,38 +192,6 @@ impl PendingResponse {
 
         Err(Error::new(ErrorKind::Closed, "final response already consumed"))
     }
-
-    /// Wait for the final response and return its local boxed upgrade claim.
-    /// Await the claim only when the response accepts an upgrade or tunnel.
-    ///
-    /// # Errors
-    /// Returns an exchange failure, or `Closed` if no final response remains.
-    pub async fn response_with_upgrade(mut self) -> Result<(Response<Incoming>, BoxedOnUpgrade), Error> {
-        let upgrade = self.on_upgrade();
-        let response = self.response().await?;
-        Ok((response, upgrade))
-    }
-
-    /// Wait for the final response and return its correlated upgrade future.
-    ///
-    /// Await the second value only when the final response accepts an upgrade or CONNECT tunnel.
-    /// `R` and `W` must match the supplied
-    /// transport's concrete halves.
-    ///
-    /// # Errors
-    /// Returns an exchange failure, or `Closed` if no final response remains.
-    pub async fn response_with_typed_upgrade<R: 'static, W: 'static>(
-        mut self,
-    ) -> Result<(Response<Incoming>, OnUpgrade<R, W>), Error> {
-        let upgrade = self.on_upgrade_typed();
-        while let Some(event) = self.next_event().await? {
-            if let ResponseEvent::Final(response) = event {
-                return Ok((response, upgrade));
-            }
-        }
-
-        Err(Error::new(ErrorKind::Closed, "final response already consumed"))
-    }
 }
 
 impl Drop for PendingResponse {

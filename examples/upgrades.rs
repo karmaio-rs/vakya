@@ -95,7 +95,9 @@ async fn client_upgrade_request(addr: SocketAddr) -> Result<()> {
         }
     });
 
-    let (res, upgrade) = sender.send_request_with_upgrade(req).await?;
+    let mut pending = sender.start_request(req).await?;
+    let upgrade = pending.on_upgrade();
+    let res = pending.response().await?;
     if res.status() != StatusCode::SWITCHING_PROTOCOLS {
         panic!("Our server didn't upgrade: {}", res.status());
     }

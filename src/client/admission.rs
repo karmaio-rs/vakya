@@ -9,6 +9,7 @@ use crate::{
 };
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     fmt,
     future::poll_fn,
     rc::Rc,
@@ -20,20 +21,12 @@ use std::{
 #[allow(clippy::large_enum_variant)]
 enum Admission<B> {
     Ready,
-    Reserved {
-        waiter: Option<Waker>,
-    },
-    Queued {
-        job: Job<B>,
-        waiter: Option<Waker>,
-    },
-    Active {
-        waiter: Option<Waker>,
-    },
-    /// The active owner released admission and woke the registered waiter, but
-    /// that waiter has not yet claimed its permit. New reservations must not
-    /// overtake it.
-    ReadyForWaiter,
+    Reserved,
+    Queued(Job<B>),
+    Active,
+    /// The active owner released admission to the front waiter, which has not
+    /// yet claimed its permit. New reservations must not overtake it.
+    Granted(u64),
     Closed,
 }
 
@@ -43,21 +36,13 @@ impl<B> Admission<B> {
     }
 
     fn is_busy(&self) -> bool {
-        matches!(self, Self::Reserved { .. } | Self::Queued { .. } | Self::Active { .. })
-    }
-
-    fn waiter_mut(&mut self) -> Option<&mut Option<Waker>> {
-        match self {
-            Self::Reserved { waiter } | Self::Queued { waiter, .. } | Self::Active { waiter } => Some(waiter),
-            Self::Ready | Self::ReadyForWaiter | Self::Closed => None,
-        }
+        matches!(self, Self::Reserved | Self::Queued(_) | Self::Active | Self::Granted(_))
     }
 
     fn take_job(&mut self) -> Option<Job<B>> {
-        let current = std::mem::replace(self, Self::Closed);
-        match current {
-            Self::Queued { job, waiter } => {
-                *self = Self::Active { waiter };
+        match std::mem::replace(self, Self::Closed) {
+            Self::Queued(job) => {
+                *self = Self::Active;
                 Some(job)
             }
             current => {
@@ -66,21 +51,48 @@ impl<B> Admission<B> {
             }
         }
     }
+}
 
-    fn close(&mut self) -> (Option<Waker>, Option<Job<B>>) {
-        match std::mem::replace(self, Self::Closed) {
-            Self::Reserved { waiter } | Self::Active { waiter } => (waiter, None),
-            Self::Queued { job, waiter } => (waiter, Some(job)),
-            Self::Ready | Self::ReadyForWaiter | Self::Closed => (None, None),
-        }
-    }
+/// A registered reservation, served in arrival order.
+struct Waiter {
+    id: u64,
+    waker: Option<Waker>,
 }
 
 struct State<B> {
     control: crate::connection::ConnectionControl,
     admission: Admission<B>,
+    waiters: VecDeque<Waiter>,
+    next_waiter: u64,
     senders: usize,
     driver: Option<Waker>,
+}
+
+impl<B> State<B> {
+    fn stopped(&self) -> bool {
+        self.admission.is_closed() || self.control.stopping()
+    }
+
+    /// Releases admission to the oldest waiter, or reopens it when none waits.
+    fn grant_next(&mut self) -> Option<Waker> {
+        match self.waiters.front_mut() {
+            Some(waiter) => {
+                self.admission = Admission::Granted(waiter.id);
+                waiter.waker.take()
+            }
+            None => {
+                self.admission = Admission::Ready;
+                None
+            }
+        }
+    }
+
+    fn take_waiter_wakers(&mut self) -> Vec<Waker> {
+        self.waiters
+            .iter_mut()
+            .filter_map(|waiter| waiter.waker.take())
+            .collect()
+    }
 }
 
 pub(crate) struct Job<B> {
@@ -93,9 +105,10 @@ pub(crate) struct Job<B> {
 
 /// A cloneable, local request sender for one connection and outgoing body type.
 ///
-/// One exchange (or unsubmitted permit) may own admission, with at most one
-/// waiting reservation. There is no unbounded request queue. No `Send` or
-/// `'static` bound is imposed; spawning the driver may impose its own lifetime.
+/// One exchange (or unsubmitted permit) owns admission at a time. Concurrent
+/// reservations wait in arrival order; the queue holds waiters, never requests.
+/// No `Send` or `'static` bound is imposed; spawning the driver may impose its
+/// own lifetime.
 pub struct SendRequest<B> {
     shared: Rc<RefCell<State<B>>>,
 }
@@ -124,7 +137,7 @@ impl<B> SendRequest<B> {
     /// Return whether a request permit can be acquired immediately.
     ///
     /// This is only a snapshot. A cloned sender may acquire admission before a later call to [`Self::try_reserve`].
-    /// A registered asynchronous waiter retains priority and reports not ready.
+    /// Registered asynchronous waiters retain priority and report not ready.
     pub fn is_ready(&self) -> bool {
         let state = self.shared.borrow();
         !state.control.stopping() && matches!(state.admission, Admission::Ready)
@@ -147,14 +160,14 @@ impl<B> SendRequest<B> {
     /// waiter, and `Closed` after the driver closes or stops admission.
     pub fn try_reserve(&self) -> Result<RequestPermit<B>, Error> {
         let mut state = self.shared.borrow_mut();
-        if state.admission.is_closed() || state.control.stopping() {
+        if state.stopped() {
             return Err(closed());
         }
         if !matches!(state.admission, Admission::Ready) {
             return Err(Error::new(ErrorKind::Busy, "request admission is not ready")
                 .with_detail(ErrorDetail::Busy(BusyReason::RequestAdmission)));
         }
-        state.admission = Admission::Reserved { waiter: None };
+        state.admission = Admission::Reserved;
         Ok(RequestPermit {
             shared: self.shared.clone(),
             active: true,
@@ -162,54 +175,57 @@ impl<B> SendRequest<B> {
     }
 
     /// Reserve exclusive admission, waiting for the current exchange to settle.
-    /// Dropping this wait unregisters it; dropping its permit releases admission.
+    /// Concurrent reservations are served in arrival order. Dropping this wait
+    /// unregisters it; dropping its permit releases admission.
     ///
     /// # Errors
-    /// Returns `Busy` if another reservation already waits, or `Closed` when
-    /// the driver has closed. A waiting reservation has priority over newcomers.
+    /// Returns `Closed` when the driver has closed or stopped admission.
     pub async fn reserve(&self) -> Result<RequestPermit<B>, Error> {
         let mut wait = Reservation {
             shared: &self.shared,
-            registered: false,
+            id: None,
         };
 
         poll_fn(|cx| {
             let mut state = wait.shared.borrow_mut();
-            if state.admission.is_closed() || state.control.stopping() {
+            if state.stopped() {
+                // One waiter may hold the control wake-up; pass closure on to the rest.
+                let wakers = state.take_waiter_wakers();
+                drop(state);
+                wakers.into_iter().for_each(Waker::wake);
                 return Poll::Ready(Err(closed()));
             }
 
-            if wait.registered && matches!(state.admission, Admission::ReadyForWaiter) {
-                state.admission = Admission::Reserved { waiter: None };
-                wait.registered = false;
+            let granted = match (wait.id, &state.admission) {
+                (Some(id), Admission::Granted(granted)) => id == *granted,
+                (None, Admission::Ready) => true,
+                _ => false,
+            };
+            if granted {
+                if let Some(id) = wait.id.take() {
+                    state.waiters.retain(|waiter| waiter.id != id);
+                }
+                state.admission = Admission::Reserved;
                 return Poll::Ready(Ok(RequestPermit {
                     shared: self.shared.clone(),
                     active: true,
                 }));
             }
 
-            if matches!(state.admission, Admission::Ready) {
-                debug_assert!(!wait.registered, "registered waiter lost its admission priority");
-                state.admission = Admission::Reserved { waiter: None };
-                return Poll::Ready(Ok(RequestPermit {
-                    shared: self.shared.clone(),
-                    active: true,
-                }));
+            let id = match wait.id {
+                Some(id) => id,
+                None => {
+                    let id = state.next_waiter;
+                    state.next_waiter += 1;
+                    state.waiters.push_back(Waiter { id, waker: None });
+                    wait.id = Some(id);
+                    id
+                }
+            };
+            if let Some(waiter) = state.waiters.iter_mut().find(|waiter| waiter.id == id) {
+                waiter.waker = Some(cx.waker().clone());
             }
-
-            let occupied = state.admission.waiter_mut().is_none_or(|waiter| waiter.is_some());
-            if !wait.registered && occupied {
-                return Poll::Ready(Err(Error::new(ErrorKind::Busy, "request reservation already occupied")
-                    .with_detail(ErrorDetail::Busy(BusyReason::ReservationWaiter))));
-            }
-
             state.control.admission_waker(cx.waker());
-            state
-                .admission
-                .waiter_mut()
-                .expect("only busy admission accepts a waiter")
-                .replace(cx.waker().clone());
-            wait.registered = true;
             Poll::Pending
         })
         .await
@@ -249,70 +265,27 @@ impl<B> SendRequest<B> {
             .await
             .map_err(SendError::Exchange)
     }
-
-    /// Submit a request and return its final response with a local boxed upgrade claim.
-    /// Await the claim only when the response accepts an upgrade or tunnel.
-    /// Drive the connection concurrently through its settled handoff.
-    ///
-    /// # Errors
-    /// Admission failures retain the unchanged request in [`SendError::Submission`].
-    /// Accepted exchange failures are returned as [`SendError::Exchange`].
-    ///
-    /// # Panics
-    /// Panics when submitting outside an active Karmaio runtime.
-    pub async fn send_request_with_upgrade(
-        &self,
-        request: Request<B>,
-    ) -> Result<(Response<Incoming>, crate::upgrade::BoxedOnUpgrade), SendError<B>> {
-        self.start_request(request)
-            .await
-            .map_err(SendError::Submission)?
-            .response_with_upgrade()
-            .await
-            .map_err(SendError::Exchange)
-    }
-
-    /// Submit a request and return its final response with a correlated upgrade future.
-    ///
-    /// Await the future only when the response accepts an HTTP upgrade or
-    /// CONNECT tunnel. The connection must continue to be driven until it
-    /// reports [`crate::connection::ConnectionOutcome::UpgradeClaimed`].
-    /// `R` and `W` must match the supplied transport's concrete halves.
-    ///
-    /// # Errors
-    /// Admission failures retain the unchanged request in [`SendError::Submission`].
-    /// Failures after transfer are returned as [`SendError::Exchange`].
-    ///
-    /// # Panics
-    /// Panics when submitting outside an active Karmaio runtime.
-    pub async fn send_request_with_typed_upgrade<R: 'static, W: 'static>(
-        &self,
-        request: Request<B>,
-    ) -> Result<(Response<Incoming>, crate::upgrade::OnUpgrade<R, W>), SendError<B>> {
-        self.start_request(request)
-            .await
-            .map_err(SendError::Submission)?
-            .response_with_typed_upgrade()
-            .await
-            .map_err(SendError::Exchange)
-    }
 }
 
 struct Reservation<'a, B> {
     shared: &'a Rc<RefCell<State<B>>>,
-    registered: bool,
+    id: Option<u64>,
 }
 
 impl<B> Drop for Reservation<'_, B> {
     fn drop(&mut self) {
-        if self.registered {
+        let Some(id) = self.id else { return };
+        let wake = {
             let mut state = self.shared.borrow_mut();
-            if matches!(state.admission, Admission::ReadyForWaiter) {
-                state.admission = Admission::Ready;
-            } else if let Some(waiter) = state.admission.waiter_mut() {
-                waiter.take();
+            state.waiters.retain(|waiter| waiter.id != id);
+            // A canceled grantee passes admission on instead of stranding it.
+            if matches!(state.admission, Admission::Granted(granted) if granted == id) {
+                state.grant_next()
+            } else {
+                None
             }
-        }
+        };
+        wake_one(wake);
     }
 }
 
@@ -335,7 +308,7 @@ impl<B> RequestPermit<B> {
     pub fn send(mut self, request: Request<B>) -> Result<PendingResponse, SubmitError<B>> {
         let mut state = self.shared.borrow_mut();
 
-        if state.admission.is_closed() || state.control.stopping() {
+        if state.stopped() {
             return Err(SubmitError {
                 request: Box::new(request),
                 error: closed(),
@@ -351,14 +324,11 @@ impl<B> RequestPermit<B> {
             control,
             upgrade,
         };
-        let previous = std::mem::replace(&mut state.admission, Admission::Closed);
-        state.admission = match previous {
-            Admission::Reserved { waiter } => Admission::Queued { job, waiter },
-            previous => {
-                state.admission = previous;
-                unreachable!("request permit does not own admission")
-            }
-        };
+        assert!(
+            matches!(state.admission, Admission::Reserved),
+            "request permit does not own admission"
+        );
+        state.admission = Admission::Queued(job);
 
         self.active = false;
 
@@ -463,6 +433,8 @@ pub(crate) fn channel<B>(control: crate::connection::ConnectionControl) -> (Send
     let shared = Rc::new(RefCell::new(State {
         control,
         admission: Admission::Ready,
+        waiters: VecDeque::new(),
+        next_waiter: 0,
         senders: 1,
         driver: None,
     }));
@@ -478,10 +450,7 @@ impl<B> Receiver<B> {
                 return Poll::Ready(Some(job));
             }
 
-            if state.admission.is_closed()
-                || state.control.stopping()
-                || (state.senders == 0 && !state.admission.is_busy())
-            {
+            if state.stopped() || (state.senders == 0 && !state.admission.is_busy()) {
                 return Poll::Ready(None);
             }
 
@@ -507,32 +476,28 @@ impl<B> Receiver<B> {
 
 impl<B> Drop for Receiver<B> {
     fn drop(&mut self) {
-        let (wake, queued) = {
+        let (wakers, queued) = {
             let mut state = self.shared.borrow_mut();
             state.driver = None;
-            state.admission.close()
+            let queued = match std::mem::replace(&mut state.admission, Admission::Closed) {
+                Admission::Queued(job) => Some(job),
+                _ => None,
+            };
+            (state.take_waiter_wakers(), queued)
         };
         drop(queued);
-        wake_one(wake);
+        wakers.into_iter().for_each(Waker::wake);
     }
 }
 
 fn release<B>(shared: &RefCell<State<B>>) {
     let (waiter, driver) = {
         let mut state = shared.borrow_mut();
-        let previous = std::mem::replace(&mut state.admission, Admission::Closed);
-        let (admission, waiter) = match previous {
-            Admission::Reserved { waiter } | Admission::Active { waiter } => match waiter {
-                Some(waiter) => (Admission::ReadyForWaiter, Some(waiter)),
-                None => (Admission::Ready, None),
-            },
-            Admission::Closed => (Admission::Closed, None),
-            previous => {
-                state.admission = previous;
-                unreachable!("only an admission owner may release it")
-            }
+        let waiter = match state.admission {
+            Admission::Reserved | Admission::Active => state.grant_next(),
+            Admission::Closed => None,
+            _ => unreachable!("only an admission owner may release it"),
         };
-        state.admission = admission;
         (waiter, state.driver.take())
     };
     wake_one(waiter);
@@ -547,4 +512,57 @@ fn wake_one(waker: Option<Waker>) {
 
 fn closed() -> Error {
     Error::new(ErrorKind::Closed, "request driver closed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Context, Wake},
+    };
+
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn shutdown_wakes_every_queued_reservation() {
+        karmaio::Runtime::new().unwrap().block_on(async {
+            let control = crate::connection::ConnectionControl::new("test");
+            let (sender, _receiver) = channel::<()>(control.clone());
+            let _permit = sender.try_reserve().unwrap();
+            let counts = [
+                Arc::new(Count(AtomicUsize::new(0))),
+                Arc::new(Count(AtomicUsize::new(0))),
+            ];
+            let wakers = counts.clone().map(Waker::from);
+            let mut first = pin!(sender.reserve());
+            let mut second = pin!(sender.reserve());
+            assert!(first.as_mut().poll(&mut Context::from_waker(&wakers[0])).is_pending());
+            assert!(second.as_mut().poll(&mut Context::from_waker(&wakers[1])).is_pending());
+
+            // The control handle holds only the latest registration.
+            control.graceful_shutdown();
+            assert_eq!(counts[0].0.load(Ordering::Relaxed), 0);
+            assert_eq!(counts[1].0.load(Ordering::Relaxed), 1);
+            let Poll::Ready(Err(error)) = second.as_mut().poll(&mut Context::from_waker(&wakers[1])) else {
+                panic!("stopped admission must fail the reservation");
+            };
+            assert_eq!(error.kind(), ErrorKind::Closed);
+            assert_eq!(counts[0].0.load(Ordering::Relaxed), 1);
+            assert!(matches!(
+                first.as_mut().poll(&mut Context::from_waker(&wakers[0])),
+                Poll::Ready(Err(_))
+            ));
+        });
+    }
 }

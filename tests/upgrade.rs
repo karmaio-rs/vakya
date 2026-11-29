@@ -248,19 +248,21 @@ fn client_pending_and_sender_claims_preserve_typed_and_boxed_transport() {
             let (sender, driver) = Client::new().handshake((reader(response_wire(false)), Writer::limited(128)));
             let (outcome, response, claim) = match claim_source {
                 ClaimSource::BoxedSender => {
-                    let (outcome, result) = pair(
-                        driver.run(),
-                        sender.send_request_with_upgrade(request(Empty::new(), false)),
-                    )
+                    let (outcome, result) = pair(driver.run(), async {
+                        let mut pending = sender.start_request(request(Empty::new(), false)).await?;
+                        let claim = pending.on_upgrade();
+                        Ok::<_, Box<dyn std::error::Error>>((pending.response().await?, claim))
+                    })
                     .await;
                     let (response, claim) = result.unwrap();
                     (outcome, response, UpgradeClaim::Boxed(claim))
                 }
                 ClaimSource::TypedSender => {
-                    let (outcome, result) = pair(
-                        driver.run(),
-                        sender.send_request_with_typed_upgrade::<Reader, Writer>(request(Empty::new(), false)),
-                    )
+                    let (outcome, result) = pair(driver.run(), async {
+                        let mut pending = sender.start_request(request(Empty::new(), false)).await?;
+                        let claim = pending.on_upgrade_typed::<Reader, Writer>();
+                        Ok::<_, Box<dyn std::error::Error>>((pending.response().await?, claim))
+                    })
                     .await;
                     let (response, claim) = result.unwrap();
                     (outcome, response, UpgradeClaim::Typed(claim))
@@ -329,10 +331,11 @@ fn upgrade_future_fails_when_the_response_does_not_upgrade() {
             ),
         ] {
             let (sender, driver) = Client::new().handshake((reader(wire), Writer::limited(128)));
-            let (outcome, response) = pair(
-                driver.run(),
-                sender.send_request_with_typed_upgrade::<Reader, Writer>(request(Empty::new(), false)),
-            )
+            let (outcome, response) = pair(driver.run(), async {
+                let mut pending = sender.start_request(request(Empty::new(), false)).await?;
+                let claim = pending.on_upgrade_typed::<Reader, Writer>();
+                Ok::<_, Box<dyn std::error::Error>>((pending.response().await?, claim))
+            })
             .await;
             assert!(matches!(outcome.unwrap(), ConnectionOutcome::Closed));
             let (response, claim) = response.unwrap();
