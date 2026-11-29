@@ -84,7 +84,6 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Terminal receipt follows outer shutdown composition.
 async fn run_inner<I, B, T>(
     io: I,
     mut requests: Receiver<B>,
@@ -320,7 +319,6 @@ where
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)] // Disjoint exchange resources and connection cancellation.
 async fn exchange<R, W, B, T>(
     receive_resources: ReceiveResources<'_, R, T, &mut HeadParser<ResponseRole>>,
     transmit: TransmitResources<'_, W>,
@@ -366,7 +364,6 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Disjoint scoped halves and observation ownership.
 async fn exchange_inner<R, W, B, T>(
     receive_resources: ReceiveResources<'_, R, T, &mut HeadParser<ResponseRole>>,
     transmit: TransmitResources<'_, W>,
@@ -488,7 +485,6 @@ fn explicit_abort(control: &Control) -> bool {
     control.aborted.get()
 }
 
-#[allow(clippy::too_many_arguments)] // Reuse the connection parser workspace across exchanges.
 async fn receive<R, T: Receive<R>>(
     resources: ReceiveResources<'_, R, T, &mut HeadParser<ResponseRole>>,
     mut state: ExchangePolicy,

@@ -20,15 +20,22 @@
 //! spawn a driver, establish TLS, resolve names, pool connections, or retry
 //! accepted requests. See the `client` and `server` modules for role entry points.
 //!
-//! [`body::Body`] uses native async methods and Karmaio-owned buffers. [`body::Incoming`]
-//! applies bounded demand; dropping it abandons unfinished receiving. Explicit
-//! shutdown and timeout paths settle retained I/O. Dropping a driver preserves
-//! runtime buffer safety without promising graceful flush or recycling callbacks.
+//! A connection makes progress only while it is driven: await it, spawn it on
+//! the local runtime, or poll it alongside the code that sends requests or
+//! consumes bodies. Waiting on a response, a completion receipt, or an
+//! incoming-body drain does not drive the connection by itself.
 //!
-//! A final response head can arrive before upload completion. Client receipts
-//! observe settled exchange disposition; transport recovery is an explicit
-//! driving mode. Neither receipt waits nor incoming-body drains replace driving
-//! the parent connection.
+//! [`body::Body`] uses native async methods and Karmaio-owned buffers.
+//! [`body::Incoming`] applies bounded demand; dropping it abandons unfinished
+//! receiving. A final response head can arrive before its request's upload
+//! completes.
+//!
+//! Every explicit ending — graceful shutdown, abort, and timeouts — cancels
+//! and then awaits retained transport operations before returning, so their
+//! buffers are recovered. Dropping a connection instead is always memory-safe
+//! for Karmaio buffers, but it does not flush pending output, shut down the
+//! transport, or return recovered buffers to body producers through
+//! [`body::Body::recycle`].
 //!
 //! HTTP/1 is implemented; HTTP/2 and HTTP/3 are outside the current API.
 

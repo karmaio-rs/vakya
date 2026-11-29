@@ -7,8 +7,8 @@ pub use builder::Builder;
 ///
 /// The builder retains concrete I/O and outgoing body types in this driver.
 /// No task is spawned. Bodies may borrow local state and need not be `Send`.
-/// Dropping the connection preserves Karmaio buffer safety but does not promise
-/// graceful flushing or producer recycling.
+/// See [the crate documentation](crate#execution-and-ownership) for what
+/// dropping an unfinished connection does and does not guarantee.
 pub use crate::connection::Connection;
 
 /// A nameable local client connection with one boxed driver future.

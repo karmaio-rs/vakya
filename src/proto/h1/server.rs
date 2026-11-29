@@ -229,7 +229,6 @@ struct ExchangeResult {
     recoverable: bool,
 }
 
-#[allow(clippy::too_many_arguments)] // Explicit disjoint connection resources; no shared driver allocation.
 async fn exchange<R, W, S, B, T>(
     resources: ReceiveResources<'_, R, T, BodyDecoder>,
     mut transmit: TransmitResources<'_, W>,
@@ -574,7 +573,6 @@ async fn write_informationals<W: AsyncWrite>(
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Scoped writer state, all borrowed rather than cloned or shared.
 async fn write_response<W: AsyncWrite, B: Body>(
     transmit: &mut TransmitResources<'_, W>,
     response: Response<B>,

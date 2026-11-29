@@ -20,6 +20,7 @@ The project follows [Semantic Versioning](https://semver.org/). During the `0.1.
 - **Breaking:** upgrade claims are a single `OnUpgrade` that resolves to `BoxedUpgraded`. Removed `on_upgrade_typed` and `BoxedOnUpgrade`; recover concrete halves with `BoxedUpgraded::downcast`, or leave the upgrade unclaimed to receive them from `ConnectionOutcome::Upgraded`.
 - **Breaking:** `SizeHint::with_bounds` returns `Option<SizeHint>` instead of a `LocalMessage` error.
 - **Breaking:** removed `BusyReason::ReservationWaiter`; reservations no longer fail while another waits.
+- **Breaking:** `TlsInfo::alpn_protocol` returns the negotiated identifier borrowed from the value (`Option<&[u8]>`) rather than a `'static` slice.
 - **Breaking:** HTTP/1 builder setters are infallible and return `&mut Self`. Zero limits and reversed read-buffer limits panic; timeouts too large to represent as a deadline never elapse.
 
 ## [0.1.0-alpha.1] - 2026-09-18

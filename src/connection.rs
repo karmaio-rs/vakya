@@ -53,8 +53,8 @@ impl<R, W> fmt::Debug for ConnectionOutcome<R, W> {
 /// progress only while driven. Role builders retain concrete I/O and
 /// application futures in this driver.
 /// No task is spawned. Bodies and services may borrow local state and need not
-/// be `Send`. Dropping the connection preserves Karmaio buffer safety but does
-/// not promise graceful flushing or producer recycling.
+/// be `Send`. See [the crate documentation](crate#execution-and-ownership) for
+/// what dropping an unfinished connection does and does not guarantee.
 #[must_use = "the connection makes progress only while it is awaited or run"]
 pub struct Connection<F> {
     future: F,

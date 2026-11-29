@@ -47,7 +47,8 @@ pub const HTTP_11_ALPN: &[u8] = b"http/1.1";
 /// compact snapshot and does not retain the TLS session or certificate chain.
 #[derive(Clone, Debug)]
 pub struct TlsInfo {
-    alpn_http_11: bool,
+    // Owned rather than a flag so protocols beyond HTTP/1.1 can be reported.
+    alpn_protocol: Option<std::sync::Arc<[u8]>>,
     protocol_version: Option<rustls::ProtocolVersion>,
     cipher_suite: Option<rustls::CipherSuite>,
     handshake_kind: Option<rustls::HandshakeKind>,
@@ -65,7 +66,7 @@ impl TlsInfo {
         server_name: Option<&str>,
     ) -> Self {
         Self {
-            alpn_http_11: alpn_protocol == Some(HTTP_11_ALPN),
+            alpn_protocol: alpn_protocol.map(Into::into),
             protocol_version,
             cipher_suite: cipher_suite.map(|suite| suite.suite()),
             handshake_kind,
@@ -78,8 +79,8 @@ impl TlsInfo {
     /// Vakya accepts only `http/1.1`, so this is either that identifier or
     /// `None` when the handshake completed without ALPN negotiation.
     #[inline]
-    pub fn alpn_protocol(&self) -> Option<&'static [u8]> {
-        self.alpn_http_11.then_some(HTTP_11_ALPN)
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.alpn_protocol.as_deref()
     }
 
     /// Returns the negotiated TLS protocol version.

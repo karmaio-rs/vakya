@@ -3,15 +3,16 @@ use crate::error::ErrorKind;
 use std::future::Future;
 
 #[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "tracing"), derive(Default))]
 pub(crate) struct Scope {
     #[cfg(feature = "tracing")]
     span: tracing::Span,
 }
 
+#[cfg(feature = "tracing")]
 impl Default for Scope {
     fn default() -> Self {
         Self {
-            #[cfg(feature = "tracing")]
             span: tracing::Span::none(),
         }
     }
