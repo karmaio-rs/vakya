@@ -64,17 +64,11 @@ fn response_wire(tunnel: bool) -> &'static [u8] {
     }
 }
 
-// Preserve the public typed and erased claim paths in the same wire scenario.
-enum UpgradeClaim {
-    Typed(vakya::upgrade::OnUpgrade<Reader, Writer>),
-    Boxed(vakya::upgrade::BoxedOnUpgrade),
-}
+// Claims deliver erased halves; downcasting recovers the supplied transport.
+struct UpgradeClaim(vakya::upgrade::OnUpgrade);
 impl UpgradeClaim {
     async fn receive(self) -> vakya::upgrade::Upgraded<Reader, Writer> {
-        match self {
-            Self::Typed(claim) => claim.await.unwrap(),
-            Self::Boxed(claim) => claim.await.unwrap().downcast::<Reader, Writer>().unwrap(),
-        }
+        self.0.await.unwrap().downcast::<Reader, Writer>().unwrap()
     }
 }
 
@@ -173,10 +167,7 @@ fn retained_context_cannot_claim_an_already_returned_transport() {
             };
             let mut context = retained.into_inner().unwrap();
             assert_eq!(context.on_upgrade().await.unwrap_err().kind(), ErrorKind::Upgrade);
-            assert_eq!(
-                context.on_upgrade_typed::<Reader, Writer>().await.unwrap_err().kind(),
-                ErrorKind::Upgrade
-            );
+            assert_eq!(context.on_upgrade().await.unwrap_err().kind(), ErrorKind::Upgrade);
             assert_eq!(upgraded.read_ahead(), b"raw");
         }
     });
@@ -198,16 +189,12 @@ fn retained_pending_response_cannot_claim_after_transport_transfer() {
 }
 
 #[test]
-fn server_typed_and_boxed_claims_preserve_transport() {
+fn server_claims_preserve_transport() {
     karmaio::Runtime::new().unwrap().block_on(async {
-        for boxed in [false, true] {
+        {
             let claimed = RefCell::new(None);
             let service = service_fn(async |(_, mut context): (Request<Incoming>, RequestContext)| {
-                let claim = if boxed {
-                    UpgradeClaim::Boxed(context.on_upgrade())
-                } else {
-                    UpgradeClaim::Typed(context.on_upgrade_typed::<Reader, Writer>())
-                };
+                let claim = UpgradeClaim(context.on_upgrade());
                 claimed.replace(Some(claim));
                 Ok::<_, Infallible>(response(false))
             });
@@ -237,17 +224,16 @@ fn server_typed_and_boxed_claims_preserve_transport() {
 }
 
 #[test]
-fn client_pending_and_sender_claims_preserve_typed_and_boxed_transport() {
+fn client_claims_preserve_transport() {
     karmaio::Runtime::new().unwrap().block_on(async {
         enum ClaimSource {
             Pending,
-            BoxedSender,
-            TypedSender,
+            BeforeResponse,
         }
-        for claim_source in [ClaimSource::Pending, ClaimSource::BoxedSender, ClaimSource::TypedSender] {
+        for claim_source in [ClaimSource::Pending, ClaimSource::BeforeResponse] {
             let (sender, driver) = Client::new().handshake((reader(response_wire(false)), Writer::limited(128)));
             let (outcome, response, claim) = match claim_source {
-                ClaimSource::BoxedSender => {
+                ClaimSource::BeforeResponse => {
                     let (outcome, result) = pair(driver.run(), async {
                         let mut pending = sender.start_request(request(Empty::new(), false)).await?;
                         let claim = pending.on_upgrade();
@@ -255,27 +241,14 @@ fn client_pending_and_sender_claims_preserve_typed_and_boxed_transport() {
                     })
                     .await;
                     let (response, claim) = result.unwrap();
-                    (outcome, response, UpgradeClaim::Boxed(claim))
-                }
-                ClaimSource::TypedSender => {
-                    let (outcome, result) = pair(driver.run(), async {
-                        let mut pending = sender.start_request(request(Empty::new(), false)).await?;
-                        let claim = pending.on_upgrade_typed::<Reader, Writer>();
-                        Ok::<_, Box<dyn std::error::Error>>((pending.response().await?, claim))
-                    })
-                    .await;
-                    let (response, claim) = result.unwrap();
-                    (outcome, response, UpgradeClaim::Typed(claim))
+                    (outcome, response, UpgradeClaim(claim))
                 }
                 ClaimSource::Pending => {
                     let mut pending = sender.start_request(request(Empty::new(), false)).await.unwrap();
                     let claim = pending.on_upgrade();
-                    assert_eq!(
-                        pending.on_upgrade_typed::<Reader, Writer>().await.unwrap_err().kind(),
-                        ErrorKind::Upgrade
-                    );
+                    assert_eq!(pending.on_upgrade().await.unwrap_err().kind(), ErrorKind::Upgrade);
                     let (outcome, response) = pair(driver.run(), pending.response()).await;
-                    (outcome, response.unwrap(), UpgradeClaim::Boxed(claim))
+                    (outcome, response.unwrap(), UpgradeClaim(claim))
                 }
             };
             assert_eq!(response.status(), 101);
@@ -333,7 +306,7 @@ fn upgrade_future_fails_when_the_response_does_not_upgrade() {
             let (sender, driver) = Client::new().handshake((reader(wire), Writer::limited(128)));
             let (outcome, response) = pair(driver.run(), async {
                 let mut pending = sender.start_request(request(Empty::new(), false)).await?;
-                let claim = pending.on_upgrade_typed::<Reader, Writer>();
+                let claim = pending.on_upgrade();
                 Ok::<_, Box<dyn std::error::Error>>((pending.response().await?, claim))
             })
             .await;

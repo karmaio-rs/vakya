@@ -40,15 +40,18 @@ async fn proxy(
             return Ok(resp);
         };
 
-        let upgrade = context.on_upgrade_typed::<OwnedReadHalf<TcpStream>, OwnedWriteHalf<TcpStream>>();
+        let upgrade = context.on_upgrade();
         karmaio::runtime::spawn_local(async move {
-            match upgrade.await {
-                Ok(upgraded) => {
-                    if let Err(error) = tunnel(upgraded, addr).await {
-                        eprintln!("server io error: {error}");
-                    }
-                }
-                Err(error) => eprintln!("upgrade error: {error}"),
+            let upgraded = match upgrade.await {
+                Ok(upgraded) => upgraded,
+                Err(error) => return eprintln!("upgrade error: {error}"),
+            };
+            // `serve_tcp` hands off the original TCP halves; recover them unboxed.
+            let Ok(upgraded) = upgraded.downcast::<OwnedReadHalf<TcpStream>, OwnedWriteHalf<TcpStream>>() else {
+                return eprintln!("upgrade used an unexpected transport");
+            };
+            if let Err(error) = tunnel(upgraded, addr).await {
+                eprintln!("server io error: {error}");
             }
         });
 

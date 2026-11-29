@@ -69,7 +69,7 @@ fn keep_alive_preserves_buffered_requests_and_borrowed_local_service() {
             Ok::<_, Infallible>(Response::new(Full::new(Bytes::copy_from_slice(local.as_bytes()))))
         });
         let (writer, bytes) = ObservedWriter::new();
-        Builder::new().auto_date(false).serve_connection((reader(b"GET /one HTTP/1.1\r\nHost: test\r\n\r\nGET /two HTTP/1.1\r\nHost: test\r\n\r\nGET /ignored HTTP/1.1\r\nHost: test\r\n\r\n"), writer), service).run().await.unwrap();
+        Builder::new().auto_date(false).serve_connection((reader(b"GET /one HTTP/1.1\r\nHost: test\r\n\r\nGET /two HTTP/1.1\r\nHost: test\r\n\r\nGET /ignored HTTP/1.1\r\nHost: test\r\n\r\n"), writer), service).await.unwrap();
         assert_eq!(calls.get(), 2);
         let wire = output(&bytes);
         assert_eq!(wire.matches("HTTP/1.1 200 OK").count(), 2);

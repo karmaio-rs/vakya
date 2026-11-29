@@ -7,7 +7,7 @@ use crate::{
         pipe::{self, Consumer, Producer, TakeError},
     },
     error::{Error, ErrorDetail, ErrorKind},
-    upgrade::{self, BoxedOnUpgrade, OnUpgrade, PendingUpgrade, UpgradeSlot, UpgradeState, UpgradeStorage},
+    upgrade::{self, OnUpgrade, PendingUpgrade, UpgradeSlot, UpgradeState, UpgradeStorage},
 };
 use karmaio::runtime::CancellationSource;
 use std::{
@@ -127,22 +127,17 @@ impl PendingResponse {
         self.control.clone()
     }
 
-    /// Claim local upgraded I/O without naming the transport's concrete halves.
+    /// Claim upgraded I/O, delivered after HTTP hands off the transport.
     ///
-    /// Claim before HTTP hands off ownership. The future resolves only after
-    /// retained HTTP operations settle. A duplicate claim fails with `Upgrade`;
-    /// dropping the claim before delivery preserves the concrete driver outcome.
-    /// Claims after driver retirement or transport transfer fail with `Upgrade`.
+    /// Claim before handoff. The future resolves only after retained HTTP
+    /// operations settle, with the halves erased as a
+    /// [`crate::upgrade::BoxedUpgraded`]; recover concrete types with
+    /// [`crate::upgrade::BoxedUpgraded::downcast`]. A duplicate claim fails
+    /// with `Upgrade`, as do claims after driver retirement or transfer.
+    /// Dropping the claim before delivery returns the transport through the
+    /// driver's `ConnectionOutcome::Upgraded` instead.
     #[inline]
-    pub fn on_upgrade(&mut self) -> BoxedOnUpgrade {
-        self.upgrade.claim_boxed()
-    }
-
-    /// Claim the original concrete transport halves after HTTP settlement.
-    /// `R` and `W` must match the supplied transport's owned halves. A mismatch
-    /// or duplicate claim fails with `Upgrade` and preserves driver ownership.
-    #[inline]
-    pub fn on_upgrade_typed<R: 'static, W: 'static>(&mut self) -> OnUpgrade<R, W> {
+    pub fn on_upgrade(&mut self) -> OnUpgrade {
         self.upgrade.claim()
     }
 

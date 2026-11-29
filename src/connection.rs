@@ -32,7 +32,7 @@ pub enum ConnectionOutcome<R, W> {
     Recovered(ConnectionParts<R, W>),
     /// HTTP transferred the transport and preserved unread protocol bytes.
     Upgraded(Upgraded<R, W>),
-    /// HTTP transferred the transport to a claimed [`crate::upgrade::OnUpgrade`].
+    /// HTTP transferred the transport, boxed, to a claimed [`crate::upgrade::OnUpgrade`].
     UpgradeClaimed(UpgradeKind),
 }
 
@@ -49,11 +49,13 @@ impl<R, W> fmt::Debug for ConnectionOutcome<R, W> {
 
 /// An unboxed, caller-driven HTTP connection.
 ///
-/// Role builders retain concrete I/O and application futures in this driver.
+/// Await it, spawn it, or call [`Self::run`] to drive it; the connection makes
+/// progress only while driven. Role builders retain concrete I/O and
+/// application futures in this driver.
 /// No task is spawned. Bodies and services may borrow local state and need not
 /// be `Send`. Dropping the connection preserves Karmaio buffer safety but does
 /// not promise graceful flushing or producer recycling.
-#[must_use = "the connection makes progress only while run is driven"]
+#[must_use = "the connection makes progress only while it is awaited or run"]
 pub struct Connection<F> {
     future: F,
     control: ConnectionControl,
@@ -121,6 +123,20 @@ where
     // Return the already constructed future directly: an extra async wrapper
     // duplicates the entire concrete driver state in unoptimized builds.
     pub fn run(self) -> F {
+        self.future
+    }
+}
+
+/// Awaiting a connection drives it exactly like [`Connection::run`].
+impl<R, W, F> std::future::IntoFuture for Connection<F>
+where
+    F: Future<Output = Result<ConnectionOutcome<R, W>, Error>>,
+{
+    type Output = F::Output;
+    type IntoFuture = F;
+
+    #[inline]
+    fn into_future(self) -> F {
         self.future
     }
 }

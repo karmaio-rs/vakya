@@ -265,7 +265,7 @@ fn upgrade_receipts_follow_claimed_and_unclaimed_transport_delivery() {
                 let mut pending = sender.start_request(request).await.unwrap();
                 let completion = pending.take_completion().unwrap();
                 let boxed = (claim == "boxed").then(|| pending.on_upgrade());
-                let typed = (claim == "typed").then(|| pending.on_upgrade_typed::<Reader, Writer>());
+                let typed = (claim == "typed").then(|| pending.on_upgrade());
                 if claim == "abandoned" {
                     drop(pending.on_upgrade());
                 }

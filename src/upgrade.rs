@@ -6,12 +6,10 @@ use karmaio::{
     io::{AsyncRead, AsyncWrite, IntoOwnedSplit},
 };
 use std::{
-    any::{Any, TypeId},
     cell::RefCell,
     fmt,
     future::Future,
     io,
-    marker::PhantomData,
     pin::Pin,
     rc::Rc,
     task::{Context, Poll, Waker},
@@ -22,8 +20,6 @@ pub use boxed::{BoxedReadHalf, BoxedWriteHalf};
 
 /// A transport-independent local upgraded connection.
 pub type BoxedUpgraded = Upgraded<BoxedReadHalf, BoxedWriteHalf>;
-/// A claim for transport-independent local upgraded I/O.
-pub type BoxedOnUpgrade = OnUpgrade<BoxedReadHalf, BoxedWriteHalf>;
 
 /// The HTTP transition that transferred transport ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,34 +34,34 @@ pub enum UpgradeKind {
 ///
 /// The future is obtained from the request-local server context or an accepted
 /// client's pending response. It resolves only after the HTTP driver has
-/// settled retained operations and transferred the concrete transport halves.
-/// It does not require `Send` or `Sync`. Typed claims return concrete halves;
-/// [`BoxedOnUpgrade`] provides transport-independent local I/O.
+/// settled retained operations and transferred the transport halves, erased
+/// as a [`BoxedUpgraded`]. Use [`BoxedUpgraded::downcast`] to recover the
+/// concrete halves, or leave the upgrade unclaimed to receive them unboxed in
+/// [`crate::connection::ConnectionOutcome::Upgraded`]. It does not require
+/// `Send` or `Sync`.
 #[must_use = "an upgrade future must be awaited to receive the transport"]
-pub struct OnUpgrade<R, W> {
+pub struct OnUpgrade {
     shared: Option<Rc<dyn UpgradeStorage>>,
     immediate: Option<Error>,
-    marker: PhantomData<fn() -> (R, W)>,
 }
 
-impl<R, W> OnUpgrade<R, W> {
-    pub(crate) fn failed(error: Error) -> Self {
+impl OnUpgrade {
+    fn failed(error: Error) -> Self {
         Self {
             shared: None,
             immediate: Some(error),
-            marker: PhantomData,
         }
     }
 }
 
-impl<R, W> fmt::Debug for OnUpgrade<R, W> {
+impl fmt::Debug for OnUpgrade {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OnUpgrade").finish_non_exhaustive()
     }
 }
 
-impl<R: 'static, W: 'static> Future for OnUpgrade<R, W> {
-    type Output = Result<Upgraded<R, W>, Error>;
+impl Future for OnUpgrade {
+    type Output = Result<BoxedUpgraded, Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.as_mut().get_mut();
@@ -90,32 +86,21 @@ impl<R: 'static, W: 'static> Future for OnUpgrade<R, W> {
             }
         };
         match result {
-            Some(Ok(upgraded)) => {
+            Some(result) => {
                 this.shared = None;
-                Poll::Ready(
-                    upgraded
-                        .downcast::<Upgraded<R, W>>()
-                        .map(|upgraded| *upgraded)
-                        .map_err(|_| {
-                            Error::new(ErrorKind::Upgrade, "upgrade transport types do not match this future")
-                        }),
-                )
-            }
-            Some(Err(error)) => {
-                this.shared = None;
-                Poll::Ready(Err(error))
+                Poll::Ready(result)
             }
             None => Poll::Pending,
         }
     }
 }
 
-impl<R, W> Drop for OnUpgrade<R, W> {
+impl Drop for OnUpgrade {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.take() {
             let result = {
                 let mut state = shared.upgrade_state().borrow_mut();
-                if let ClaimPhase::Claimed { alive, .. } = &mut state.phase {
+                if let ClaimPhase::Claimed { alive } = &mut state.phase {
                     *alive = false;
                 }
                 state.waker = None;
@@ -127,18 +112,11 @@ impl<R, W> Drop for OnUpgrade<R, W> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ClaimTarget {
-    Typed(TypeId, TypeId),
-    Boxed,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 enum ClaimPhase {
     #[default]
     Unclaimed,
     Claimed {
-        target: ClaimTarget,
         alive: bool,
     },
     Closed,
@@ -149,7 +127,7 @@ enum ClaimPhase {
 #[derive(Default)]
 pub(crate) struct UpgradeState {
     phase: ClaimPhase,
-    result: Option<Result<Box<dyn Any>, Error>>,
+    result: Option<Result<BoxedUpgraded, Error>>,
     waker: Option<Waker>,
 }
 
@@ -179,18 +157,10 @@ impl fmt::Debug for UpgradeSlot {
 }
 
 impl UpgradeSlot {
-    pub(crate) fn claim<R: 'static, W: 'static>(&mut self) -> OnUpgrade<R, W> {
-        self.claim_target(ClaimTarget::Typed(TypeId::of::<R>(), TypeId::of::<W>()))
-    }
-
-    pub(crate) fn claim_boxed(&mut self) -> BoxedOnUpgrade {
-        self.claim_target(ClaimTarget::Boxed)
-    }
-
-    fn claim_target<R: 'static, W: 'static>(&mut self, target: ClaimTarget) -> OnUpgrade<R, W> {
+    pub(crate) fn claim(&mut self) -> OnUpgrade {
         let mut state = self.shared.upgrade_state().borrow_mut();
         match state.phase {
-            ClaimPhase::Unclaimed => state.phase = ClaimPhase::Claimed { target, alive: true },
+            ClaimPhase::Unclaimed => state.phase = ClaimPhase::Claimed { alive: true },
             ClaimPhase::Claimed { .. } => {
                 return OnUpgrade::failed(Error::new(ErrorKind::Upgrade, "upgrade was already claimed"));
             }
@@ -202,7 +172,6 @@ impl UpgradeSlot {
         OnUpgrade {
             shared: Some(self.shared.clone()),
             immediate: None,
-            marker: PhantomData,
         }
     }
 }
@@ -213,33 +182,21 @@ pub(crate) struct PendingUpgrade {
 }
 
 impl PendingUpgrade {
-    /// Deliver a settled handoff to a claimed future, or return it so the
-    /// connection outcome can retain the pre-existing ownership path.
+    /// Deliver a settled handoff to a live claim, or return it so the
+    /// connection outcome can retain the concrete ownership path.
     pub(crate) fn fulfill<R: AsyncRead + 'static, W: AsyncWrite + 'static>(
         mut self,
         upgraded: Upgraded<R, W>,
     ) -> Result<UpgradeKind, Upgraded<R, W>> {
         let kind = upgraded.kind();
         self.settled = true;
-        let actual = ClaimTarget::Typed(TypeId::of::<R>(), TypeId::of::<W>());
         let (result, wake) = {
             let mut state = self.shared.upgrade_state().borrow_mut();
             let phase = std::mem::replace(&mut state.phase, ClaimPhase::Closed);
             let result = match phase {
-                ClaimPhase::Claimed { target, alive: true } if target == actual || target == ClaimTarget::Boxed => {
-                    state.result = Some(Ok(if target == ClaimTarget::Boxed {
-                        Box::new(upgraded.boxed())
-                    } else {
-                        Box::new(upgraded)
-                    }));
+                ClaimPhase::Claimed { alive: true } => {
+                    state.result = Some(Ok(upgraded.boxed()));
                     Ok(kind)
-                }
-                ClaimPhase::Claimed { alive: true, .. } => {
-                    state.result = Some(Err(Error::new(
-                        ErrorKind::Upgrade,
-                        "upgrade transport types do not match this connection",
-                    )));
-                    Err(upgraded)
                 }
                 _ => Err(upgraded),
             };
@@ -265,7 +222,7 @@ impl Drop for PendingUpgrade {
         let wake = {
             let mut state = self.shared.upgrade_state().borrow_mut();
             let phase = std::mem::replace(&mut state.phase, ClaimPhase::Closed);
-            if matches!(phase, ClaimPhase::Claimed { alive: true, .. }) {
+            if matches!(phase, ClaimPhase::Claimed { alive: true }) {
                 state.result = Some(Err(Error::new(
                     ErrorKind::Upgrade,
                     "message did not complete an upgrade",
@@ -574,11 +531,8 @@ mod tests {
     fn boxed_claim_delivery_and_abandonment_preserve_ownership() {
         karmaio::Runtime::new().unwrap().block_on(async {
             let (pending, mut slot) = channel();
-            let claim = slot.claim_boxed();
-            assert_eq!(
-                slot.claim::<Reader, Writer>().await.unwrap_err().kind(),
-                ErrorKind::Upgrade
-            );
+            let claim = slot.claim();
+            assert_eq!(slot.claim().await.unwrap_err().kind(), ErrorKind::Upgrade);
             assert_eq!(
                 pending
                     .fulfill(Upgraded {
@@ -593,13 +547,9 @@ mod tests {
             let upgraded = claim.await.unwrap().downcast::<Reader, Writer>().unwrap();
             assert_eq!(upgraded.read_ahead(), b"raw");
 
-            for boxed in [false, true] {
+            {
                 let (pending, mut slot) = channel();
-                if boxed {
-                    drop(slot.claim_boxed());
-                } else {
-                    drop(slot.claim::<Reader, Writer>());
-                }
+                drop(slot.claim());
                 let returned = pending
                     .fulfill(Upgraded {
                         reader: Reader::new([]),
@@ -630,42 +580,12 @@ mod tests {
                 })
                 .unwrap_err();
             assert_eq!(returned.read_ahead(), b"returned");
-            assert_eq!(slot.claim_boxed().await.unwrap_err().kind(), ErrorKind::Upgrade);
-            assert_eq!(
-                slot.claim::<Reader, Writer>().await.unwrap_err().kind(),
-                ErrorKind::Upgrade
-            );
+            assert_eq!(slot.claim().await.unwrap_err().kind(), ErrorKind::Upgrade);
 
             let (pending, mut slot) = channel();
             drop(pending);
-            assert_eq!(slot.claim_boxed().await.unwrap_err().kind(), ErrorKind::Upgrade);
+            assert_eq!(slot.claim().await.unwrap_err().kind(), ErrorKind::Upgrade);
         });
-    }
-
-    #[test]
-    fn mismatched_claim_is_woken_when_transport_returns_to_the_driver() {
-        let count = Arc::new(WakeCount(AtomicUsize::new(0)));
-        let waker = Waker::from(count.clone());
-        let (pending, mut slot) = channel();
-        let mut claim = pin!(slot.claim::<(), ()>());
-        assert!(claim.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
-        let returned = pending
-            .fulfill(Upgraded {
-                reader: Reader::new([]),
-                writer: Writer::new([]),
-                read_ahead: Bytes::from_static(b"raw"),
-                kind: UpgradeKind::Protocol,
-            })
-            .unwrap_err();
-        let (reader, writer, prefix, kind) = returned.into_parts();
-        assert_eq!(reader.submissions, 0);
-        assert_eq!(writer.submissions, 0);
-        assert_eq!(prefix, b"raw"[..]);
-        assert_eq!(kind, UpgradeKind::Protocol);
-        assert!(count.0.load(Ordering::Relaxed) > 0);
-        assert!(
-            matches!(claim.as_mut().poll(&mut Context::from_waker(&waker)), Poll::Ready(Err(error)) if error.kind() == ErrorKind::Upgrade)
-        );
     }
 
     #[test]
@@ -674,9 +594,9 @@ mod tests {
             let (pending, mut slot) = channel();
             let count = Arc::new(WakeCount(AtomicUsize::new(0)));
             let waker = Waker::from(count.clone());
-            let mut upgrade = pin!(slot.claim::<(), ()>());
+            let mut upgrade = pin!(slot.claim());
             assert!(upgrade.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
-            let duplicate = slot.claim::<(), ()>();
+            let duplicate = slot.claim();
             assert_eq!(duplicate.await.unwrap_err().kind(), ErrorKind::Upgrade);
             drop(pending);
             assert!(count.0.load(Ordering::Relaxed) > 0);
