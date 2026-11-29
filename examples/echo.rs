@@ -6,7 +6,7 @@ use std::{convert::Infallible, io, net::SocketAddr};
 use bytes::Bytes;
 use vakya::{
     Method, Request, Response, StatusCode,
-    body::{Body, BodyExt, BoxBody, CollectError, Empty, Full, Incoming, IncomingData},
+    body::{Body, BodyExt, BoxBody, CollectError, Empty, Full, Incoming},
     error::Error,
     server::conn::http1::Builder,
     service::service_fn,
@@ -17,7 +17,7 @@ async fn echo(req: Request<Incoming>) -> Result<Response<BoxBody<'static, Bytes,
         (&Method::GET, "/") => Ok(Response::new(full(
             "Try POSTing data to /echo such as: `curl localhost:3000/echo -XPOST -d \"hello world\"`",
         ))),
-        (&Method::POST, "/echo") => Ok(Response::new(map_bytes(req.into_body()).boxed())),
+        (&Method::POST, "/echo") => Ok(Response::new(req.into_body().boxed())),
         (&Method::POST, "/echo/uppercase") => {
             let body = req.into_body().map_data(|data| {
                 Bytes::from(
@@ -57,10 +57,6 @@ async fn echo(req: Request<Incoming>) -> Result<Response<BoxBody<'static, Bytes,
             Ok(not_found)
         }
     }
-}
-
-fn map_bytes(body: Incoming) -> impl vakya::body::Body<Data = Bytes, Error = Error> {
-    body.map_data(IncomingData::into_bytes)
 }
 
 fn empty() -> BoxBody<'static, Bytes, Error> {

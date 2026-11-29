@@ -1,15 +1,7 @@
 use super::{Body, Frame, SizeHint, TrailerHint, frame::Kind, pipe};
 use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind, TimeoutPhase};
 use bytes::Bytes;
-use karmaio::buf::IoBuf;
-#[cfg(target_os = "linux")]
-use karmaio::buf::PooledBuf;
-#[cfg(target_os = "linux")]
-use std::{
-    cell::Cell,
-    ops::{Bound, Range},
-};
-use std::{fmt, marker::PhantomData, ops::RangeBounds, rc::Rc};
+use std::fmt;
 
 /// Incoming-only accounting, stored inline in the rendezvous allocation.
 #[derive(Default)]
@@ -17,8 +9,8 @@ pub(crate) struct DrainPolicy {
     remaining: std::cell::Cell<Option<(u64, u64)>>,
 }
 
-pub(crate) type IncomingProducer = pipe::Producer<Frame<IncomingData>, Error, DrainPolicy>;
-type IncomingConsumer = pipe::Consumer<Frame<IncomingData>, Error, DrainPolicy>;
+pub(crate) type IncomingProducer = pipe::Producer<Frame<Bytes>, Error, DrainPolicy>;
+type IncomingConsumer = pipe::Consumer<Frame<Bytes>, Error, DrainPolicy>;
 
 impl IncomingProducer {
     /// Charge consumed framing bytes only after a consumer opts into draining.
@@ -66,8 +58,9 @@ impl Default for DrainConfig {
 /// receive endpoint, not a task or transport. The caller must keep driving the
 /// connection while consuming it. Dropping an unfinished body abandons that
 /// direction; dropping a pending frame wait leaves its bounded demand intact.
-/// At most one frame awaits delivery. Retaining yielded data does not retain
-/// the body endpoint or prevent later portable reads.
+/// At most one frame awaits delivery. Yielded data is ordinary [`Bytes`]: it
+/// can be retained, sent to other threads, or kept past the connection and
+/// runtime without holding the body endpoint or any receive pool.
 pub struct Incoming {
     consumer: Option<IncomingConsumer>,
     size: SizeHint,
@@ -155,7 +148,7 @@ impl Incoming {
         self.trailers = TrailerHint::None;
     }
 
-    fn observe(&mut self, frame: &Frame<IncomingData>) -> Result<(), Error> {
+    fn observe(&mut self, frame: &Frame<Bytes>) -> Result<(), Error> {
         match &frame.kind {
             Kind::Data(data) => {
                 let length = data.len() as u64;
@@ -188,10 +181,10 @@ impl Incoming {
 }
 
 impl Body for Incoming {
-    type Data = IncomingData;
+    type Data = Bytes;
     type Error = Error;
 
-    async fn next_frame(&mut self) -> Result<Option<Frame<IncomingData>>, Error> {
+    async fn next_frame(&mut self) -> Result<Option<Frame<Bytes>>, Error> {
         let Some(consumer) = &mut self.consumer else {
             return Ok(None);
         };
@@ -237,253 +230,6 @@ impl fmt::Debug for Incoming {
     }
 }
 
-/// An immutable owned payload segment from a received HTTP body.
-///
-/// The private storage may be backed by ordinary [`Bytes`] or a Karmaio-managed receive buffer.
-/// Moving or dropping the value preserves or releases that storage correctly;
-/// callers do not return received data through [`crate::body::Body::recycle`].
-/// Clones and slices share storage without copying.
-/// Data remains valid after its body, connection, or runtime is dropped.
-/// This type is local to the Karmaio execution context and is not `Send` or `Sync`.
-/// Retaining a managed view makes that connection use portable reads until all views of the lease are dropped.
-///
-/// ```compile_fail
-/// use vakya::body::IncomingData;
-/// fn require_send<T: Send>() {}
-/// require_send::<IncomingData>();
-/// ```
-#[derive(Clone)]
-pub struct IncomingData {
-    storage: IncomingStorage,
-    _local: PhantomData<Rc<()>>,
-}
-
-#[derive(Clone)]
-enum IncomingStorage {
-    Bytes(Bytes),
-    #[cfg(target_os = "linux")]
-    Managed {
-        incoming: Rc<ManagedIncoming>,
-        range: Range<usize>,
-    },
-}
-
-#[cfg(target_os = "linux")]
-/// Limits one connection to one managed lease retained by application data.
-#[derive(Debug)]
-pub(crate) struct ManagedLeasePermit {
-    held: Cell<bool>,
-}
-
-#[cfg(target_os = "linux")]
-impl ManagedLeasePermit {
-    pub(crate) fn new() -> Self {
-        Self { held: Cell::new(false) }
-    }
-
-    pub(crate) fn is_held(&self) -> bool {
-        self.held.get()
-    }
-}
-
-#[cfg(target_os = "linux")]
-struct ManagedIncoming {
-    buffer: PooledBuf,
-    permit: Rc<ManagedLeasePermit>,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for ManagedIncoming {
-    fn drop(&mut self) {
-        let was_held = self.permit.held.replace(false);
-        debug_assert!(was_held, "managed lease permit was not held");
-    }
-}
-
-impl IncomingData {
-    /// Convert the remaining payload view into portable, `Send` and `Sync` bytes.
-    ///
-    /// Existing `Bytes` storage transfers directly, preserving slicing and
-    /// advancement without copying. A managed-buffer view copies only its
-    /// remaining range and releases this view's lease reference. The lease is
-    /// returned when its last view disappears. `IncomingData` itself remains
-    /// uniformly local on every platform.
-    #[inline]
-    pub fn into_bytes(self) -> Bytes {
-        match self.storage {
-            IncomingStorage::Bytes(bytes) => bytes,
-            #[cfg(target_os = "linux")]
-            IncomingStorage::Managed { incoming, range } => Bytes::copy_from_slice(&incoming.buffer[range]),
-        }
-    }
-
-    pub(crate) fn from_bytes(bytes: Bytes) -> Self {
-        Self {
-            storage: IncomingStorage::Bytes(bytes),
-            _local: PhantomData,
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn from_managed(
-        buffer: PooledBuf,
-        range: Range<usize>,
-        permit: Rc<ManagedLeasePermit>,
-    ) -> Result<Self, Error> {
-        if range.start > range.end || range.end > buffer.len() {
-            return Err(Error::new(
-                ErrorKind::Internal,
-                "managed incoming-data view lies outside initialized bytes",
-            ));
-        }
-
-        if permit.held.replace(true) {
-            return Err(Error::new(
-                ErrorKind::Internal,
-                "connection attempted to transfer multiple managed leases",
-            ));
-        }
-
-        Ok(Self {
-            storage: IncomingStorage::Managed {
-                incoming: Rc::new(ManagedIncoming { buffer, permit }),
-                range,
-            },
-            _local: PhantomData,
-        })
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn managed_strong_count(&self) -> Option<usize> {
-        match &self.storage {
-            IncomingStorage::Managed { incoming, .. } => Some(Rc::strong_count(incoming)),
-            IncomingStorage::Bytes(_) => None,
-        }
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn is_managed(&self) -> bool {
-        matches!(&self.storage, IncomingStorage::Managed { .. })
-    }
-
-    /// Returns the number of bytes remaining in this payload view.
-    #[inline]
-    pub const fn len(&self) -> usize {
-        match &self.storage {
-            IncomingStorage::Bytes(bytes) => bytes.len(),
-            #[cfg(target_os = "linux")]
-            IncomingStorage::Managed { range, .. } => range.end - range.start,
-        }
-    }
-
-    /// Returns `true` when this payload view contains no remaining bytes.
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Returns an owned view of a subrange without copying its payload bytes.
-    ///
-    /// Advancing either value changes only that value's local view.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the range is invalid or out of bounds.
-    #[inline]
-    pub fn slice(&self, range: impl RangeBounds<usize>) -> Self {
-        match &self.storage {
-            IncomingStorage::Bytes(bytes) => Self::from_bytes(bytes.slice(range)),
-            #[cfg(target_os = "linux")]
-            IncomingStorage::Managed {
-                incoming,
-                range: current,
-            } => {
-                let range = normalize_range(range, current.end - current.start);
-                Self {
-                    storage: IncomingStorage::Managed {
-                        incoming: Rc::clone(incoming),
-                        range: current.start + range.start..current.start + range.end,
-                    },
-                    _local: PhantomData,
-                }
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn normalize_range(range: impl RangeBounds<usize>, len: usize) -> Range<usize> {
-    let start = match range.start_bound() {
-        Bound::Included(&start) => start,
-        Bound::Excluded(&start) => start.checked_add(1).expect("payload range start overflowed"),
-        Bound::Unbounded => 0,
-    };
-    let end = match range.end_bound() {
-        Bound::Included(&end) => end.checked_add(1).expect("payload range end overflowed"),
-        Bound::Excluded(&end) => end,
-        Bound::Unbounded => len,
-    };
-
-    assert!(start <= end, "payload range end precedes its start");
-    assert!(end <= len, "payload range exceeds initialized bytes");
-
-    start..end
-}
-
-impl AsRef<[u8]> for IncomingData {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        match &self.storage {
-            IncomingStorage::Bytes(bytes) => bytes,
-            #[cfg(target_os = "linux")]
-            IncomingStorage::Managed { incoming, range } => &incoming.buffer[range.clone()],
-        }
-    }
-}
-
-impl IoBuf for IncomingData {
-    #[inline]
-    fn as_init(&self) -> &[u8] {
-        self.as_ref()
-    }
-}
-
-impl bytes::Buf for IncomingData {
-    #[inline]
-    fn remaining(&self) -> usize {
-        self.len()
-    }
-
-    #[inline]
-    fn chunk(&self) -> &[u8] {
-        self.as_ref()
-    }
-
-    #[inline]
-    fn advance(&mut self, count: usize) {
-        match &mut self.storage {
-            IncomingStorage::Bytes(bytes) => bytes::Buf::advance(bytes, count),
-            #[cfg(target_os = "linux")]
-            IncomingStorage::Managed { range, .. } => {
-                assert!(
-                    count <= range.end - range.start,
-                    "cannot advance beyond remaining payload bytes"
-                );
-                range.start += count;
-            }
-        }
-    }
-}
-
-impl fmt::Debug for IncomingData {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("IncomingData")
-            .field("length", &self.len())
-            .finish_non_exhaustive()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,7 +243,7 @@ mod tests {
     #[test]
     fn drain_limits_distinguish_payload_and_wire_without_partial_charging() {
         use crate::error::LimitKind;
-        let (producer, consumer) = pipe::channel_with_policy::<Frame<IncomingData>, Error, _>(DrainPolicy::default());
+        let (producer, consumer) = pipe::channel_with_policy::<Frame<Bytes>, Error, _>(DrainPolicy::default());
         assert!(std::ptr::eq(producer.policy(), consumer.policy()));
         assert_eq!(producer.charge_drain(usize::MAX, usize::MAX), Ok(()));
         consumer.drain_budget(2, 1);
@@ -548,6 +294,7 @@ mod tests {
 
     #[test]
     fn terminal_failure_preserves_original_local_source_and_fuses() {
+        use std::rc::Rc;
         #[derive(Debug)]
         struct Local(Rc<()>);
         impl fmt::Display for Local {
@@ -575,13 +322,12 @@ mod tests {
     }
 
     #[test]
-    fn payload_views_outlive_endpoints_and_keep_independent_cursors() {
-        use bytes::Buf;
+    fn payloads_move_through_the_body_without_copying_and_outlive_endpoints() {
         let (mut producer, mut incoming) = Incoming::channel(SizeHint::with_exact(7), TrailerHint::None);
-        let bytes = Bytes::from(vec![b'p', b'a', b'y', b'l', b'o', b'a', b'd']);
+        let bytes = Bytes::from(b"payload".to_vec());
         let pointer = bytes.as_ptr();
         let data = {
-            let mut offer = pin!(producer.offer(Frame::data(IncomingData::from_bytes(bytes))));
+            let mut offer = pin!(producer.offer(Frame::data(bytes)));
             assert!(poll(offer.as_mut()).is_pending());
             let Poll::Ready(Ok(Some(frame))) = poll(pin!(incoming.next_frame())) else {
                 panic!("missing payload")
@@ -592,29 +338,7 @@ mod tests {
         assert_eq!(incoming.size_hint().exact(), Some(0));
         producer.close();
         drop(incoming);
-        let mut clone = data.clone();
-        clone.advance(3);
-        assert_eq!(clone.as_ref(), b"load");
-        assert_eq!(data.as_init().as_ptr(), pointer);
-        assert_eq!(data.slice(1..4).as_ref(), b"ayl");
-        assert_eq!(data.as_ref(), b"payload");
-        assert!(!format!("{data:?}").contains("payload"));
-    }
-
-    #[test]
-    fn portable_conversion_moves_the_remaining_sliced_storage_without_copying() {
-        use bytes::Buf;
-        let bytes = Bytes::from(b"payload".to_vec());
-        let pointer = bytes.as_ptr();
-        let original = IncomingData::from_bytes(bytes);
-        let mut view = original.slice(1..6);
-        view.advance(2);
-        let bytes = view.into_bytes();
-        assert_eq!(bytes, b"loa"[..]);
-        assert_eq!(bytes.as_ptr(), pointer.wrapping_add(3));
-        assert_eq!(original.as_ref(), b"payload");
-        let mut empty = original.clone();
-        empty.advance(empty.len());
-        assert!(empty.into_bytes().is_empty());
+        assert_eq!(data.as_ptr(), pointer);
+        assert_eq!(data, b"payload"[..]);
     }
 }

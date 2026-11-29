@@ -102,7 +102,7 @@ where
 mod tests {
     use super::*;
     use crate::{
-        body::{Body, Frame, IncomingData, SizeHint, TrailerHint},
+        body::{Body, Frame, SizeHint, TrailerHint},
         service::service_fn,
     };
     use bytes::Bytes;
@@ -133,7 +133,7 @@ mod tests {
             assert!(!producer.is_abandoned());
             let bytes = Bytes::from_static(b"x");
             let address = bytes.as_ptr();
-            let mut offer = pin!(producer.offer(Frame::data(IncomingData::from_bytes(bytes))));
+            let mut offer = pin!(producer.offer(Frame::data(bytes)));
             assert!(
                 offer
                     .as_mut()

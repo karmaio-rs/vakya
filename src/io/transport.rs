@@ -52,8 +52,9 @@ impl<R: AsyncRead> Receive<R> for Portable {
     }
 }
 
-/// Explicit TCP policy: Linux uses demand-driven managed leases when possible;
-/// other targets and retained-lease/partial-prefix reads use portable I/O.
+/// Explicit TCP policy: on Linux an empty buffer waits with a managed receive
+/// that holds no memory until data arrives; other targets and partial-prefix
+/// reads use portable I/O.
 #[derive(Debug, Default)]
 pub(crate) struct Tcp;
 

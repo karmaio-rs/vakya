@@ -6,7 +6,7 @@ use std::{convert::Infallible, io, net::SocketAddr};
 use bytes::Bytes;
 use vakya::{
     Method, Request, Response, StatusCode,
-    body::{BodyExt, BoxBody, CollectError, Full, Incoming, IncomingData},
+    body::{BodyExt, BoxBody, CollectError, Full, Incoming},
     client::conn::http1::Builder as ClientBuilder,
     error::Error,
     server::conn::http1::Builder as ServerBuilder,
@@ -39,7 +39,7 @@ async fn client_request_response() -> Result<Response<BoxBody<'static, Bytes, Er
         .send_request(req)
         .await
         .map_err(|err| io::Error::other(err.to_string()))?;
-    Ok(Response::new(map_bytes(web_res.into_body()).boxed()))
+    Ok(Response::new(web_res.into_body().boxed()))
 }
 
 async fn api_post_response(req: Request<Incoming>) -> Result<Response<BoxBody<'static, Bytes, Error>>, io::Error> {
@@ -88,10 +88,6 @@ async fn collect_body(req: Request<Incoming>) -> Result<Bytes, io::Error> {
         Err(CollectError::LimitExceeded { .. }) => Err(io::Error::other("request body too large")),
         Err(error) => Err(io::Error::other(error.to_string())),
     }
-}
-
-fn map_bytes(body: Incoming) -> impl vakya::body::Body<Data = Bytes, Error = Error> {
-    body.map_data(IncomingData::into_bytes)
 }
 
 fn full(chunk: impl Into<Bytes>) -> BoxBody<'static, Bytes, Error> {

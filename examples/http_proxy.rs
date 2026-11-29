@@ -19,7 +19,7 @@ use karmaio::{
 };
 use vakya::{
     Method, Request, Response, StatusCode,
-    body::{BodyExt, BoxBody, Empty, Full, Incoming, IncomingData},
+    body::{BodyExt, BoxBody, Empty, Full, Incoming},
     client::conn::http1::Builder as ClientBuilder,
     error::Error,
     server::{RequestContext, conn::http1::Builder as ServerBuilder, with_context},
@@ -76,7 +76,7 @@ async fn proxy(
         .send_request(req)
         .await
         .map_err(|err| io::Error::other(err.to_string()))?;
-    Ok(resp.map(|body| map_bytes(body).boxed()))
+    Ok(resp.map(|body| body.boxed()))
 }
 
 fn host_addr(uri: &http::Uri) -> Option<String> {
@@ -88,10 +88,6 @@ fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "host did not resolve to a socket address"))
-}
-
-fn map_bytes(body: Incoming) -> impl vakya::body::Body<Data = Bytes, Error = Error> {
-    body.map_data(IncomingData::into_bytes)
 }
 
 fn empty() -> BoxBody<'static, Bytes, Error> {

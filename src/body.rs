@@ -26,7 +26,7 @@ pub use exact_length::{ExactLength, ExactLengthError};
 #[cfg_attr(docsrs, doc(cfg(feature = "fs")))]
 pub use file::{FileBody, FileParts};
 pub use frame::Frame;
-pub use incoming::{Incoming, IncomingData};
+pub use incoming::Incoming;
 pub use limited::{LimitError, Limited};
 pub use map_data::MapData;
 pub use reader::{ReaderBody, ReaderParts};

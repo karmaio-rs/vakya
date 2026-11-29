@@ -168,7 +168,7 @@ impl<E: StdError + 'static> StdError for ExactLengthError<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::body::{Incoming, IncomingData};
+    use crate::body::Incoming;
     use bytes::Bytes;
     use std::{
         future::Future,
@@ -181,7 +181,7 @@ mod tests {
         let (mut producer, incoming) = Incoming::channel(SizeHint::new(), TrailerHint::None);
         let mut body = ExactLength::new(incoming, 1, TrailerHint::None);
         {
-            let mut offer = pin!(producer.offer(Frame::data(IncomingData::from_bytes(Bytes::from_static(b"ab")))));
+            let mut offer = pin!(producer.offer(Frame::data(Bytes::from_static(b"ab"))));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(offer.as_mut().poll(&mut cx).is_pending());
             assert!(matches!(

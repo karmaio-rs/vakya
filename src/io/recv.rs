@@ -1,9 +1,4 @@
-#[cfg(target_os = "linux")]
-use crate::body::incoming::ManagedLeasePermit;
-use crate::{
-    body::IncomingData,
-    error::{Error, ErrorDetail, ErrorKind, LimitKind},
-};
+use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind};
 use bytes::{Buf, Bytes, BytesMut};
 use karmaio::{
     buf::IoBufExt,
@@ -11,14 +6,9 @@ use karmaio::{
     runtime::{CancellationToken, FutureExt, operation_canceled},
 };
 #[cfg(target_os = "linux")]
-use karmaio::{
-    buf::PooledBuf,
-    net::{split::OwnedReadHalf, tcp::TcpStream},
-};
+use karmaio::net::{split::OwnedReadHalf, tcp::TcpStream};
 use std::mem;
 use std::ops::Range;
-#[cfg(target_os = "linux")]
-use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ReadStatus {
@@ -32,37 +22,9 @@ pub(crate) enum ReadStatus {
 /// or allocator rounding. Body demand applies the separate delivery bound.
 #[derive(Debug)]
 pub(crate) struct RecvBuffer {
-    storage: ReceiveStorage,
-    #[cfg(target_os = "linux")]
-    managed_permit: Option<Rc<ManagedLeasePermit>>,
+    bytes: BytesMut,
     preferred_read: usize,
     max_retained: usize,
-}
-
-#[derive(Debug)]
-enum ReceiveStorage {
-    Portable(BytesMut),
-    #[cfg(target_os = "linux")]
-    Managed {
-        buffer: PooledBuf,
-        range: Range<usize>,
-    },
-}
-
-impl ReceiveStorage {
-    #[inline]
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Portable(bytes) => bytes,
-            #[cfg(target_os = "linux")]
-            Self::Managed { buffer, range } => &buffer[range.clone()],
-        }
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.bytes().len()
-    }
 }
 
 impl RecvBuffer {
@@ -75,9 +37,7 @@ impl RecvBuffer {
         }
 
         Ok(Self {
-            storage: ReceiveStorage::Portable(BytesMut::with_capacity(preferred_read)),
-            #[cfg(target_os = "linux")]
-            managed_permit: None,
+            bytes: BytesMut::with_capacity(preferred_read),
             preferred_read,
             max_retained,
         })
@@ -86,13 +46,13 @@ impl RecvBuffer {
     /// Returns the initialized bytes available to a synchronous parser.
     #[inline]
     pub(crate) fn bytes(&self) -> &[u8] {
-        self.storage.bytes()
+        &self.bytes
     }
 
     /// Returns the initialized byte count.
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.storage.len()
+        self.bytes.len()
     }
 
     /// Removes a parsed control-data prefix while preserving later bytes.
@@ -104,20 +64,13 @@ impl RecvBuffer {
             ));
         }
 
-        match &mut self.storage {
-            ReceiveStorage::Portable(bytes) => bytes.advance(count),
-            #[cfg(target_os = "linux")]
-            ReceiveStorage::Managed { range, .. } => range.start += count,
-        }
-
+        self.bytes.advance(count);
         self.compact_if_empty();
-
         Ok(())
     }
 
     /// Transfers a parsed prefix into shared storage while preserving later
-    /// bytes. Portable storage keeps the original allocation; managed storage
-    /// is copied once because pooled buffers cannot back `http` values.
+    /// bytes. The prefix keeps the original allocation.
     pub(crate) fn take_shared_prefix(&mut self, count: usize) -> Result<Bytes, Error> {
         if count > self.len() {
             return Err(Error::new(
@@ -126,28 +79,13 @@ impl RecvBuffer {
             ));
         }
 
-        let storage = mem::replace(&mut self.storage, ReceiveStorage::Portable(BytesMut::new()));
-        let prefix = match storage {
-            ReceiveStorage::Portable(mut bytes) => {
-                let prefix = bytes.split_to(count).freeze();
-                self.storage = ReceiveStorage::Portable(bytes);
-                prefix
-            }
-            #[cfg(target_os = "linux")]
-            ReceiveStorage::Managed { buffer, mut range } => {
-                let split = range.start + count;
-                let prefix = Bytes::copy_from_slice(&buffer[range.start..split]);
-                range.start = split;
-                self.storage = ReceiveStorage::Managed { buffer, range };
-                prefix
-            }
-        };
+        let prefix = self.bytes.split_to(count).freeze();
         self.compact_if_empty();
         Ok(prefix)
     }
 
     /// Transfers a decoded payload range while discarding framing it consumed.
-    pub(crate) fn take_payload(&mut self, payload: Range<usize>, consumed: usize) -> Result<IncomingData, Error> {
+    pub(crate) fn take_payload(&mut self, payload: Range<usize>, consumed: usize) -> Result<Bytes, Error> {
         if payload.start > payload.end || payload.end > consumed || consumed > self.len() {
             return Err(Error::new(
                 ErrorKind::Internal,
@@ -155,46 +93,16 @@ impl RecvBuffer {
             ));
         }
 
-        let storage = mem::replace(&mut self.storage, ReceiveStorage::Portable(BytesMut::new()));
-        match storage {
-            ReceiveStorage::Portable(mut bytes) => {
-                let mut consumed_bytes = bytes.split_to(consumed).freeze();
-                consumed_bytes.truncate(payload.end);
-                consumed_bytes.advance(payload.start);
-                let payload = IncomingData::from_bytes(consumed_bytes);
-                self.storage = ReceiveStorage::Portable(bytes);
-                self.compact_if_empty();
-                Ok(payload)
-            }
-            #[cfg(target_os = "linux")]
-            ReceiveStorage::Managed { buffer, range } => {
-                let absolute_payload = range.start + payload.start..range.start + payload.end;
-                let suffix = range.start + consumed..range.end;
-                if !suffix.is_empty() {
-                    self.storage = ReceiveStorage::Portable(BytesMut::from(&buffer[suffix]));
-                }
-                IncomingData::from_managed(
-                    buffer,
-                    absolute_payload,
-                    Rc::clone(
-                        self.managed_permit
-                            .as_ref()
-                            .expect("managed storage has a lease permit"),
-                    ),
-                )
-            }
-        }
+        let mut consumed = self.bytes.split_to(consumed).freeze();
+        consumed.truncate(payload.end);
+        consumed.advance(payload.start);
+        self.compact_if_empty();
+        Ok(consumed)
     }
 
-    /// Transfers portable read-ahead; managed read-ahead is copied into `Bytes`.
+    /// Transfers all retained read-ahead.
     pub(crate) fn take_all(&mut self) -> Bytes {
-        let replacement = ReceiveStorage::Portable(BytesMut::new());
-
-        match mem::replace(&mut self.storage, replacement) {
-            ReceiveStorage::Portable(bytes) => bytes.freeze(),
-            #[cfg(target_os = "linux")]
-            ReceiveStorage::Managed { buffer, range } => Bytes::copy_from_slice(&buffer[range]),
-        }
+        mem::take(&mut self.bytes).freeze()
     }
 
     /// Append one bounded completion read. Taking `self` prevents accidental
@@ -209,7 +117,6 @@ impl RecvBuffer {
             return (Err(Error::from(operation_canceled())), self);
         }
 
-        self.make_portable();
         let available = self.max_retained - self.len();
 
         if available == 0 {
@@ -225,13 +132,7 @@ impl RecvBuffer {
         // target <= max_retained - start, so this addition cannot overflow.
         let end = start + target;
 
-        #[allow(clippy::infallible_destructuring_match)] // Linux also has managed storage.
-        let mut bytes = match mem::replace(&mut self.storage, ReceiveStorage::Portable(BytesMut::new())) {
-            ReceiveStorage::Portable(bytes) => bytes,
-            #[cfg(target_os = "linux")]
-            ReceiveStorage::Managed { .. } => unreachable!("converted above"),
-        };
-
+        let mut bytes = mem::take(&mut self.bytes);
         bytes.reserve(target);
         let slice = bytes.slice(start..end);
 
@@ -240,7 +141,7 @@ impl RecvBuffer {
             None => reader.read(slice).await.into_parts(),
         };
 
-        self.storage = ReceiveStorage::Portable(slice.into_inner());
+        self.bytes = slice.into_inner();
 
         let status = match result {
             Ok(count) if count > target || self.len() != start + count => Err(Error::new(
@@ -258,6 +159,14 @@ impl RecvBuffer {
         (status, self)
     }
 
+    /// Wait for input without holding a buffer, using a runtime pool buffer
+    /// the kernel selects when data arrives.
+    ///
+    /// Only an empty buffer waits this way: a partial head or framing boundary
+    /// must stay contiguous, so it is extended with an ordinary read. A large
+    /// receive keeps the pool's allocation, which leaves the pool; a small one
+    /// is copied so its buffer returns to the pool and the connection does not
+    /// retain a mostly empty allocation.
     #[cfg(target_os = "linux")]
     pub(crate) async fn read_managed(
         mut self,
@@ -268,27 +177,22 @@ impl RecvBuffer {
             return (Err(Error::from(operation_canceled())), self);
         }
 
-        if self.managed_permit.as_ref().is_some_and(|permit| permit.is_held()) {
+        if !self.bytes.is_empty() {
             return self.read(reader, cancellation).await;
         }
 
-        // A partial head or framing boundary must be contiguous for the parser.
-        // Reading portably into that prefix avoids receiving only to copy again.
-        if !self.bytes().is_empty() {
-            return self.read(reader, cancellation).await;
-        }
-
+        // An idle connection holds no receive allocation while it waits.
+        self.bytes = BytesMut::new();
         let target = self.preferred_read.min(self.max_retained);
 
         match super::managed::read(reader, target, cancellation).await {
             Ok(Some(buffer)) => {
                 let count = buffer.len();
                 crate::trace::progress("read_managed", count);
-                self.managed_permit
-                    .get_or_insert_with(|| Rc::new(ManagedLeasePermit::new()));
-                self.storage = ReceiveStorage::Managed {
-                    buffer,
-                    range: 0..count,
+                self.bytes = if count <= target / COPY_BREAK_DIVISOR {
+                    BytesMut::from(&buffer[..])
+                } else {
+                    buffer.into_bytes_mut()
                 };
                 (Ok(ReadStatus::Data(count)), self)
             }
@@ -299,46 +203,23 @@ impl RecvBuffer {
 
     #[cfg(test)]
     fn portable_mut(&mut self) -> &mut BytesMut {
-        match &mut self.storage {
-            ReceiveStorage::Portable(bytes) => bytes,
-            #[cfg(target_os = "linux")]
-            ReceiveStorage::Managed { .. } => panic!("test expected portable storage"),
-        }
+        &mut self.bytes
     }
 
     fn compact_if_empty(&mut self) {
-        let release_managed = match &mut self.storage {
-            ReceiveStorage::Portable(bytes) => {
-                let replacement_threshold = self.preferred_read.saturating_mul(4).min(self.max_retained);
-                if bytes.as_ref().is_empty() && bytes.capacity() > replacement_threshold {
-                    *bytes = BytesMut::with_capacity(self.preferred_read);
-                }
-                false
-            }
-            #[cfg(target_os = "linux")]
-            ReceiveStorage::Managed { range, .. } => range.start == range.end,
-        };
-
-        if release_managed {
-            self.storage = ReceiveStorage::Portable(BytesMut::new());
-        }
-    }
-
-    fn make_portable(&mut self) {
-        #[cfg(target_os = "linux")]
-        if matches!(&self.storage, ReceiveStorage::Managed { .. }) {
-            let ReceiveStorage::Managed { buffer, range } =
-                mem::replace(&mut self.storage, ReceiveStorage::Portable(BytesMut::new()))
-            else {
-                unreachable!("managed receive storage changed during conversion");
-            };
-
-            let bytes = BytesMut::from(&buffer[range]);
-
-            self.storage = ReceiveStorage::Portable(bytes);
+        let replacement_threshold = self.preferred_read.saturating_mul(4).min(self.max_retained);
+        if self.bytes.is_empty() && self.bytes.capacity() > replacement_threshold {
+            self.bytes = BytesMut::with_capacity(self.preferred_read);
         }
     }
 }
+
+/// Managed receives of at most `1 / COPY_BREAK_DIVISOR` of the requested
+/// length are copied rather than detached from the pool, like a NIC driver's
+/// receive copybreak: a small copy is cheaper than refilling the pool slot and
+/// keeps a small message from retaining a whole receive buffer.
+#[cfg(target_os = "linux")]
+const COPY_BREAK_DIVISOR: usize = 4;
 
 #[cfg(test)]
 mod tests {
@@ -492,7 +373,7 @@ mod tests {
         });
     }
     #[cfg(target_os = "linux")]
-    use karmaio::{RuntimeBuilder, buf::IoBuf, net::tcp::TcpListener};
+    use karmaio::{RuntimeBuilder, net::tcp::TcpListener};
     #[cfg(target_os = "linux")]
     use std::{io::Write, net::SocketAddr, thread};
 
@@ -503,9 +384,22 @@ mod tests {
         *buffer = returned;
         result
     }
+
+    #[cfg(target_os = "linux")]
+    async fn connected(listener: &TcpListener, payload: &'static [u8]) -> (OwnedReadHalf<TcpStream>, impl Sized) {
+        let address = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream.write_all(payload).unwrap();
+        });
+        let (stream, _) = listener.accept().await.unwrap();
+        client.join().unwrap();
+        stream.into_split()
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn managed_payload_moves_without_copy_and_retains_only_explicit_slices() {
+    fn large_managed_receives_move_without_copy_and_small_ones_are_copied() {
         RuntimeBuilder::new()
             .buffer_pool_size(1)
             .buffer_pool_buffer_len(16)
@@ -513,182 +407,85 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let listener = TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
-                let address = listener.local_addr().unwrap();
-                let client = thread::spawn(move || {
-                    let mut stream = std::net::TcpStream::connect(address).unwrap();
-                    stream.write_all(b"HEADbodyNEXT").unwrap();
-                });
-
-                let (stream, _) = listener.accept().await.unwrap();
-                client.join().unwrap();
-                let (mut reader, writer) = stream.into_split();
+                let (mut reader, writer) = connected(&listener, b"HEADbodyNEXT").await;
                 let mut buffer = RecvBuffer::new(16, 16).unwrap();
                 assert_eq!(
                     managed_read(&mut buffer, &mut reader).await.unwrap(),
                     ReadStatus::Data(12)
                 );
                 assert_eq!(buffer.bytes(), b"HEADbodyNEXT");
+                assert_eq!(buffer.bytes.capacity(), 16, "the pool allocation is kept");
 
-                buffer.consume(4).unwrap();
-                let payload_pointer = buffer.bytes().as_ptr();
+                let head_pointer = buffer.bytes().as_ptr();
+                let head = buffer.take_shared_prefix(4).unwrap();
+                assert_eq!(head.as_ptr(), head_pointer, "the head shares the received allocation");
                 let payload = buffer.take_payload(0..4, 4).unwrap();
-                assert_eq!(payload.as_ref(), b"body");
-                assert_eq!(payload.as_init(), b"body");
-                assert_eq!(payload.as_ref().as_ptr(), payload_pointer);
-                assert_eq!(payload.managed_strong_count(), Some(1));
+                assert_eq!(payload, b"body"[..]);
+                assert_eq!(payload.as_ptr(), head_pointer.wrapping_add(4));
                 assert_eq!(buffer.bytes(), b"NEXT");
-
-                let mut slice = IncomingData::slice(&payload, 1..3);
-                assert_eq!(slice.as_ref(), b"od");
-                assert_eq!(payload.managed_strong_count(), Some(2));
-                bytes::Buf::advance(&mut slice, 1);
-                let converted_slice = slice.into_bytes();
-                assert_eq!(converted_slice, b"d"[..]);
-                assert_ne!(converted_slice.as_ptr(), payload_pointer.wrapping_add(2));
-                assert_eq!(payload.managed_strong_count(), Some(1));
-                let portable = payload.into_bytes();
-                assert_eq!(portable, b"body"[..]);
-                assert!(!buffer.managed_permit.as_ref().unwrap().is_held());
-
                 buffer.consume(4).unwrap();
                 assert_eq!(managed_read(&mut buffer, &mut reader).await.unwrap(), ReadStatus::Eof);
-                drop(reader);
-                drop(writer);
+                drop((reader, writer));
 
-                let client = thread::spawn(move || {
-                    let mut stream = std::net::TcpStream::connect(address).unwrap();
-                    stream.write_all(b"x").unwrap();
-                });
-                let (stream, _) = listener.accept().await.unwrap();
-                client.join().unwrap();
-                let (mut reader, writer) = stream.into_split();
-                let mut buffer = RecvBuffer::new(1, 1).unwrap();
+                let (mut reader, writer) = connected(&listener, b"ab").await;
+                let mut buffer = RecvBuffer::new(16, 16).unwrap();
                 assert_eq!(
                     managed_read(&mut buffer, &mut reader).await.unwrap(),
-                    ReadStatus::Data(1)
+                    ReadStatus::Data(2)
                 );
-                assert_eq!(buffer.bytes(), b"x");
-                let payload_pointer = buffer.bytes().as_ptr();
-                let payload = buffer.take_payload(0..1, 1).unwrap();
-                assert_eq!(payload.as_ref(), b"x");
-                assert_eq!(payload.as_ref().as_ptr(), payload_pointer);
-                assert!(buffer.bytes().is_empty());
-                drop(payload);
-                drop(reader);
-                drop(writer);
-
-                let client = thread::spawn(move || {
-                    let mut stream = std::net::TcpStream::connect(address).unwrap();
-                    stream.write_all(b"UPGRADE").unwrap();
-                });
-                let (stream, _) = listener.accept().await.unwrap();
-                client.join().unwrap();
-                let (mut reader, writer) = stream.into_split();
-                let mut buffer = RecvBuffer::new(8, 8).unwrap();
-                assert_eq!(
-                    managed_read(&mut buffer, &mut reader).await.unwrap(),
-                    ReadStatus::Data(7)
-                );
-                assert_eq!(buffer.take_all(), b"UPGRADE"[..]);
-                assert!(buffer.bytes().is_empty());
-                drop(reader);
-                drop(writer);
+                assert_eq!(buffer.bytes(), b"ab");
+                assert_eq!(buffer.bytes.capacity(), 2, "a small receive is copied to its size");
+                assert_eq!(buffer.take_all(), b"ab"[..]);
+                drop((reader, writer));
             });
     }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn retained_managed_frame_forces_bounded_portable_fallback() {
+    fn retained_payloads_do_not_exhaust_the_receive_pool() {
         RuntimeBuilder::new()
             .buffer_pool_size(1)
-            .buffer_pool_buffer_len(1)
+            .buffer_pool_buffer_len(8)
             .build()
             .unwrap()
             .block_on(async {
                 let listener = TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
-                let address = listener.local_addr().unwrap();
-                let client = thread::spawn(move || {
-                    let mut stream = std::net::TcpStream::connect(address).unwrap();
-                    stream.write_all(b"abcd").unwrap();
-                });
-
-                let (stream, _) = listener.accept().await.unwrap();
-                client.join().unwrap();
-                let (mut reader, writer) = stream.into_split();
-                let mut buffer = RecvBuffer::new(1, 1).unwrap();
-
-                assert_eq!(
-                    managed_read(&mut buffer, &mut reader).await.unwrap(),
-                    ReadStatus::Data(1)
-                );
-                let first = buffer.take_payload(0..1, 1).unwrap();
-                assert!(first.is_managed());
-                assert!(buffer.managed_permit.as_ref().unwrap().is_held());
-
-                assert_eq!(
-                    managed_read(&mut buffer, &mut reader).await.unwrap(),
-                    ReadStatus::Data(1)
-                );
-                let second = buffer.take_payload(0..1, 1).unwrap();
-                assert!(!second.is_managed());
-                drop(second);
-
-                assert_eq!(
-                    managed_read(&mut buffer, &mut reader).await.unwrap(),
-                    ReadStatus::Data(1)
-                );
-                let third = buffer.take_payload(0..1, 1).unwrap();
-                assert!(!third.is_managed());
-                drop(third);
-
-                let retained = first.clone();
-                drop(first);
-                assert!(buffer.managed_permit.as_ref().unwrap().is_held());
-                drop(retained);
-                assert!(!buffer.managed_permit.as_ref().unwrap().is_held());
-                assert_eq!(
-                    managed_read(&mut buffer, &mut reader).await.unwrap(),
-                    ReadStatus::Data(1)
-                );
-                let fourth = buffer.take_payload(0..1, 1).unwrap();
-                assert!(fourth.is_managed());
-
-                drop(fourth);
-                drop(reader);
-                drop(writer);
+                let (mut reader, writer) = connected(&listener, b"abcdefghijklmnopqrstuvwx").await;
+                let mut buffer = RecvBuffer::new(8, 8).unwrap();
+                let mut retained: Vec<Bytes> = Vec::new();
+                while retained.iter().map(Bytes::len).sum::<usize>() < 24 {
+                    let ReadStatus::Data(count) = managed_read(&mut buffer, &mut reader).await.unwrap() else {
+                        panic!("peer data ended early")
+                    };
+                    retained.push(buffer.take_payload(0..count, count).unwrap());
+                }
+                let joined: Vec<u8> = retained.iter().flat_map(|bytes| bytes.iter().copied()).collect();
+                assert_eq!(joined, b"abcdefghijklmnopqrstuvwx");
+                drop((reader, writer));
             });
     }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn managed_views_remain_valid_after_connection_and_runtime_teardown() {
-        let data = {
-            let mut runtime = RuntimeBuilder::new()
-                .buffer_pool_size(1)
-                .buffer_pool_buffer_len(16)
-                .build()
-                .unwrap();
-            runtime.block_on(async {
+    fn managed_payloads_outlive_the_runtime_and_cross_threads() {
+        let data = RuntimeBuilder::new()
+            .buffer_pool_size(1)
+            .buffer_pool_buffer_len(16)
+            .build()
+            .unwrap()
+            .block_on(async {
                 let listener = TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
-                let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-                peer.write_all(b"payload").unwrap();
-                let (stream, _) = listener.accept().await.unwrap();
-                let (mut reader, _writer) = stream.into_split();
+                let (mut reader, _writer) = connected(&listener, b"payload").await;
                 let mut buffer = RecvBuffer::new(16, 16).unwrap();
                 assert_eq!(
                     managed_read(&mut buffer, &mut reader).await.unwrap(),
                     ReadStatus::Data(7)
                 );
-                let data = buffer.take_payload(0..7, 7).unwrap();
-                assert!(data.is_managed());
-                data
-            })
-        };
-        let mut clone = data.clone();
-        let slice = IncomingData::slice(&data, 1..4);
-        bytes::Buf::advance(&mut clone, 3);
-        drop(data);
-        assert_eq!(clone.as_ref(), b"load");
-        assert_eq!(slice.as_ref(), b"ayl");
-        drop(clone);
-        assert_eq!(slice.as_ref(), b"ayl");
+                buffer.take_payload(0..7, 7).unwrap()
+            });
+        let slice = Bytes::slice(&data, 1..4);
+        let handle = thread::spawn(move || data);
+        assert_eq!(handle.join().unwrap(), b"payload"[..]);
+        assert_eq!(slice, b"ayl"[..]);
     }
 }
