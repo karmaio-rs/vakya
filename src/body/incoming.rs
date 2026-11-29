@@ -168,7 +168,8 @@ impl Incoming {
                 self.size = SizeHint::with_bounds(
                     self.size.lower().saturating_sub(length),
                     self.size.upper().map(|upper| upper - length),
-                )?;
+                )
+                .expect("consuming payload preserves ordered bounds");
             }
             Kind::Trailers(_) => {
                 if self.trailers == TrailerHint::None || self.trailers_seen || self.size.lower() != 0 {

@@ -1,5 +1,3 @@
-use crate::error::{Error, ErrorKind};
-
 /// Bounds on the number of payload bytes still to be produced.
 ///
 /// Bounds exclude trailers and wire framing. Equal bounds are an exact-length
@@ -30,17 +28,15 @@ impl SizeHint {
 
     /// Creates checked bounds on remaining payload bytes.
     ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::LocalMessage`] if `upper` is less than `lower`.
-    pub fn with_bounds(lower: u64, upper: Option<u64>) -> Result<Self, Error> {
-        if upper.is_some_and(|upper| upper < lower) {
-            return Err(Error::new(
-                ErrorKind::LocalMessage,
-                "body size upper bound is below its lower bound",
-            ));
+    /// Returns `None` if `upper` is less than `lower`.
+    #[inline]
+    pub const fn with_bounds(lower: u64, upper: Option<u64>) -> Option<Self> {
+        if let Some(upper) = upper
+            && upper < lower
+        {
+            return None;
         }
-        Ok(Self { lower, upper })
+        Some(Self { lower, upper })
     }
 
     /// Returns the remaining-payload lower bound.
@@ -79,6 +75,6 @@ mod tests {
         ] {
             assert_eq!(SizeHint::with_bounds(lower, upper).unwrap().exact(), exact);
         }
-        assert!(SizeHint::with_bounds(1, Some(0)).is_err());
+        assert!(SizeHint::with_bounds(1, Some(0)).is_none());
     }
 }

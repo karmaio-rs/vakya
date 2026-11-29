@@ -90,10 +90,8 @@ pub enum ErrorDetail {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum BusyReason {
-    /// A request or permit already owns admission.
+    /// A request or permit already owns admission, or waiters are queued for it.
     RequestAdmission,
-    /// Another request reservation waiter is registered.
-    ReservationWaiter,
     /// An informational head write still owns its command slot.
     InformationalWrite,
 }

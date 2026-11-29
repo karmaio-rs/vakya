@@ -18,6 +18,8 @@ The project follows [Semantic Versioning](https://semver.org/). During the `0.1.
 - **Breaking:** concurrent `SendRequest::reserve` calls now wait in arrival order instead of failing with `Busy`.
 - **Breaking:** removed `SendRequest::send_request_with_upgrade`, `SendRequest::send_request_with_typed_upgrade`, `PendingResponse::response_with_upgrade`, and `PendingResponse::response_with_typed_upgrade`. Claim with `PendingResponse::on_upgrade` before awaiting `PendingResponse::response`.
 - **Breaking:** upgrade claims are a single `OnUpgrade` that resolves to `BoxedUpgraded`. Removed `on_upgrade_typed` and `BoxedOnUpgrade`; recover concrete halves with `BoxedUpgraded::downcast`, or leave the upgrade unclaimed to receive them from `ConnectionOutcome::Upgraded`.
+- **Breaking:** `SizeHint::with_bounds` returns `Option<SizeHint>` instead of a `LocalMessage` error.
+- **Breaking:** removed `BusyReason::ReservationWaiter`; reservations no longer fail while another waits.
 - **Breaking:** HTTP/1 builder setters are infallible and return `&mut Self`. Zero limits and reversed read-buffer limits panic; timeouts too large to represent as a deadline never elapse.
 
 ## [0.1.0-alpha.1] - 2026-09-18
