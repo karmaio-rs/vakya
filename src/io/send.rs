@@ -127,6 +127,7 @@ fn checked_progress(result: io::Result<usize>, remaining: usize) -> io::Result<u
 /// Karmaio's owned vectored slice retains component offsets across
 /// partial completions. The returned result strips the bounded framing buffers
 /// and restores the original payload for body recycling.
+#[cfg(test)]
 pub(crate) async fn write_framed<W, P, D, S>(
     writer: &mut W,
     prefix: P,
@@ -140,8 +141,34 @@ where
     D: IoBuf,
     S: IoBuf,
 {
-    let buffers = (prefix, (data, (suffix,)));
-    let (result, (_, (data, (_,)))) = write_vectored_all(writer, buffers, cancellation).await.into_parts();
+    write_coalesced(writer, bytes::Bytes::new(), prefix, data, suffix, bytes::Bytes::new(), cancellation).await
+}
+
+/// Writes a framed payload together with output queued before and after it.
+///
+/// `head` carries bytes not yet submitted, such as a message head, and `tail`
+/// carries closing framing, such as the chunked terminator. Combining them
+/// with the payload submits one vectored write where the transport allows it.
+/// Empty components are skipped by the vectored cursor.
+pub(crate) async fn write_coalesced<W, H, P, D, S, T>(
+    writer: &mut W,
+    head: H,
+    prefix: P,
+    data: D,
+    suffix: S,
+    tail: T,
+    cancellation: Option<CancellationToken>,
+) -> BufResult<usize, D>
+where
+    W: AsyncWrite,
+    H: IoBuf,
+    P: IoBuf,
+    D: IoBuf,
+    S: IoBuf,
+    T: IoBuf,
+{
+    let buffers = (head, (prefix, (data, (suffix, (tail,)))));
+    let (result, (_, (_, (data, _)))) = write_vectored_all(writer, buffers, cancellation).await.into_parts();
     BufResult(result, data)
 }
 

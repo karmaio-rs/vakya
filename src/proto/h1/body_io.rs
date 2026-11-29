@@ -9,10 +9,11 @@ use crate::{
     future::{Race, WorkBudget, cancellable_wait, race},
     io::{
         recv::{ReadStatus, RecvBuffer},
-        send::{write_all, write_framed},
+        send::{write_all, write_coalesced},
         transport::Receive,
     },
 };
+use bytes::Bytes;
 use karmaio::{
     buf::IoBuf,
     io::AsyncWrite,
@@ -238,16 +239,22 @@ impl ReceiveEnd {
 /// Drive a producer and its writes in the connection's scope. Recycle each
 /// recovered payload while the producer is still available, including failure
 /// completions. A dropped future does not promise a later recycler callback.
+///
+/// `head` holds message-head bytes not yet written. They are submitted with
+/// the first ready frame in one vectored write, or alone and flushed when the
+/// producer is not ready, so the peer never waits on an unsent head. When the
+/// producer reports end of stream after a data frame, the closing framing
+/// joins that frame's write; the producer is still polled to confirm it ends.
 pub(super) async fn send_body<W: AsyncWrite, B: Body>(
     writer: &mut W,
+    mut head: Bytes,
     body: &mut B,
     encoder: &mut BodyEncoder,
     cancellation: Option<CancellationToken>,
 ) -> Result<(), SendBodyError<B::Error>> {
-    let mut trailers_sent = false;
+    let mut finished = false;
     let mut work = WorkBudget::new();
-    // The caller may have queued a head before entering the body driver.
-    let mut pending_output = true;
+    let mut pending_output = false;
     loop {
         let next = {
             // Retain this exact producer future across flushing. Include the
@@ -262,6 +269,12 @@ pub(super) async fn send_body<W: AsyncWrite, B: Body>(
             match poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await {
                 Poll::Ready(next) => next,
                 Poll::Pending => {
+                    if !head.is_empty() {
+                        let (result, _) = write_all(writer, std::mem::take(&mut head), cancellation)
+                            .await
+                            .into_parts();
+                        pending_output |= result.map_err(SendBodyError::Io)? != 0;
+                    }
                     if pending_output {
                         let flush = writer.flush();
                         match cancellation {
@@ -289,38 +302,80 @@ pub(super) async fn send_body<W: AsyncWrite, B: Body>(
         }
         .ok_or(SendBodyError::Canceled)?
         .map_err(SendBodyError::Body)?;
-        match next {
-            Some(frame) => match frame.into_data() {
-                Ok(data) => {
-                    let framing = match encoder.data(data.as_init().len()) {
-                        Ok(framing) => framing,
+        let Some(frame) = next else {
+            if finished {
+                return Ok(());
+            }
+            let bytes = encoder.finish().map_err(SendBodyError::Encode)?;
+            let (result, _) = write_coalesced(
+                writer,
+                std::mem::take(&mut head),
+                Bytes::new(),
+                bytes,
+                Bytes::new(),
+                Bytes::new(),
+                cancellation,
+            )
+            .await
+            .into_parts();
+            result.map_err(SendBodyError::Io)?;
+            return Ok(());
+        };
+        match frame.into_data() {
+            Ok(data) => {
+                let framing = match encoder.data(data.as_init().len()) {
+                    Ok(framing) => framing,
+                    Err(error) => {
+                        body.recycle(data);
+                        return Err(SendBodyError::Encode(error));
+                    }
+                };
+                // A producer that promises no further frame lets the closing
+                // framing travel with its last payload.
+                let tail = if body.is_end_stream() {
+                    match encoder.finish() {
+                        Ok(tail) => {
+                            finished = true;
+                            tail
+                        }
                         Err(error) => {
                             body.recycle(data);
                             return Err(SendBodyError::Encode(error));
                         }
-                    };
-                    let (result, data) = write_framed(writer, framing.prefix, data, framing.suffix, cancellation)
-                        .await
-                        .into_parts();
-                    body.recycle(data);
-                    let written = result.map_err(SendBodyError::Io)?;
-                    pending_output |= written != 0;
-                }
-                Err(frame) => {
-                    let trailers = frame.into_trailers().ok().expect("non-data frame contains trailers");
-                    let bytes = encoder.trailers(&trailers).map_err(SendBodyError::Encode)?;
-                    let (result, _) = write_all(writer, bytes, cancellation).await.into_parts();
-                    let written = result.map_err(SendBodyError::Io)?;
-                    pending_output |= written != 0;
-                    trailers_sent = true;
-                }
-            },
-            None if trailers_sent => return Ok(()),
-            None => {
-                let bytes = encoder.finish().map_err(SendBodyError::Encode)?;
-                let (result, _) = write_all(writer, bytes, cancellation).await.into_parts();
-result.map_err(SendBodyError::Io)?;
-                return Ok(());
+                    }
+                } else {
+                    Bytes::new()
+                };
+                let (result, data) = write_coalesced(
+                    writer,
+                    std::mem::take(&mut head),
+                    framing.prefix,
+                    data,
+                    framing.suffix,
+                    tail,
+                    cancellation,
+                )
+                .await
+                .into_parts();
+                body.recycle(data);
+                pending_output |= result.map_err(SendBodyError::Io)? != 0;
+            }
+            Err(frame) => {
+                let trailers = frame.into_trailers().ok().expect("non-data frame contains trailers");
+                let bytes = encoder.trailers(&trailers).map_err(SendBodyError::Encode)?;
+                let (result, _) = write_coalesced(
+                    writer,
+                    std::mem::take(&mut head),
+                    Bytes::new(),
+                    bytes,
+                    Bytes::new(),
+                    Bytes::new(),
+                    cancellation,
+                )
+                .await
+                .into_parts();
+                pending_output |= result.map_err(SendBodyError::Io)? != 0;
+                finished = true;
             }
         }
     }
@@ -659,7 +714,7 @@ mod tests {
                 producer.unwrap(),
                 None,
             );
-            let ((end, buffer), sent) = pair(receive, send_body(&mut writer, &mut body, &mut encoder, None)).await;
+            let ((end, buffer), sent) = pair(receive, send_body(&mut writer, Bytes::new(), &mut body, &mut encoder, None)).await;
             assert!(matches!(end, ReceiveEnd::Complete));
             sent.unwrap();
             assert_eq!(writer.output, b"4\r\nbody\r\n0\r\nx-end: yes\r\n\r\n");
@@ -679,7 +734,7 @@ mod tests {
             };
             let mut encoder = BodyEncoder::new(BodyMode::Chunked, metadata, LIMITS).unwrap();
             let mut writer = Writer::limited(2);
-            send_body(&mut writer, &mut body, &mut encoder, None).await.unwrap();
+            send_body(&mut writer, Bytes::new(), &mut body, &mut encoder, None).await.unwrap();
             assert_eq!(writer.output, b"4\r\nbody\r\n0\r\nx-end: yes\r\n\r\n");
         });
     }
@@ -741,10 +796,7 @@ mod tests {
             }
         }
         karmaio::Runtime::new().unwrap().block_on(async {
-            let output = Rc::new(std::cell::RefCell::new(BufferedOutput {
-                staged: b"head".to_vec(),
-                ..Default::default()
-            }));
+            let output = Rc::new(std::cell::RefCell::new(BufferedOutput::default()));
             let calls = Rc::new(Cell::new(0));
             let first = Gate::default();
             let end = Gate::default();
@@ -759,7 +811,9 @@ mod tests {
                 trailers: TrailerHint::None,
             };
             let mut encoder = BodyEncoder::new(BodyMode::Fixed(3), metadata, LIMITS).unwrap();
-            let mut send = pin!(send_body(&mut writer, &mut body, &mut encoder, None));
+            // A producer that is not ready must not hold back the unsent head.
+            let head = Bytes::from_static(b"head");
+            let mut send = pin!(send_body(&mut writer, head, &mut body, &mut encoder, None));
             assert!(poll(send.as_mut()).is_pending());
             assert_eq!(output.borrow().visible, b"head");
             assert_eq!(calls.get(), 1);
@@ -792,7 +846,7 @@ mod tests {
                     trailers: TrailerHint::None,
                 };
                 let mut encoder = BodyEncoder::new(BodyMode::Fixed(count), metadata, LIMITS).unwrap();
-                let mut send = pin!(send_body(&mut writer, &mut body, &mut encoder, None));
+                let mut send = pin!(send_body(&mut writer, Bytes::new(), &mut body, &mut encoder, None));
                 let first = poll(send.as_mut());
                 if count == 1 {
                     assert!(matches!(first, Poll::Ready(Ok(_))));
@@ -807,6 +861,29 @@ mod tests {
                     }
                     send.await.unwrap();
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn ready_bodies_share_one_write_with_their_head_and_terminator() {
+        karmaio::Runtime::new().unwrap().block_on(async {
+            for (mode, trailers, wire) in [
+                (BodyMode::Fixed(5), TrailerHint::None, b"HEADhello".as_slice()),
+                (BodyMode::Chunked, TrailerHint::MayHave, b"HEAD5\r\nhello\r\n0\r\n\r\n".as_slice()),
+            ] {
+                let mut writer = Writer::limited(1024);
+                let mut body = Full::new(Bytes::from_static(b"hello"));
+                let metadata = BodyMetadata {
+                    size: SizeHint::with_exact(5),
+                    trailers,
+                };
+                let mut encoder = BodyEncoder::new(mode, metadata, LIMITS).unwrap();
+                send_body(&mut writer, Bytes::from_static(b"HEAD"), &mut body, &mut encoder, None)
+                    .await
+                    .unwrap();
+                assert_eq!(writer.output, wire);
+                assert_eq!(writer.submissions, 1);
             }
         });
     }
@@ -866,7 +943,8 @@ mod tests {
             )
             .unwrap();
             let mut body = Pending;
-            let mut send = pin!(send_body(&mut writer, &mut body, &mut encoder, Some(source.token())));
+            let head = Bytes::from_static(b"head");
+            let mut send = pin!(send_body(&mut writer, head, &mut body, &mut encoder, Some(source.token())));
             assert!(poll(send.as_mut()).is_pending());
             source.cancel();
             assert!(poll(send.as_mut()).is_pending());
@@ -918,7 +996,7 @@ mod tests {
                 };
                 let mut encoder = BodyEncoder::new(BodyMode::Chunked, metadata, LIMITS).unwrap();
                 let mut writer = Writer::new([]);
-                let result = send_body(&mut writer, &mut body, &mut encoder, None).await;
+                let result = send_body(&mut writer, Bytes::new(), &mut body, &mut encoder, None).await;
                 if late_error {
                     assert!(matches!(result, Err(SendBodyError::Body("late failure"))));
                 } else {
@@ -956,7 +1034,7 @@ mod tests {
                 };
                 let mut encoder = BodyEncoder::new(BodyMode::Fixed(4), metadata, LIMITS).unwrap();
                 {
-                    let mut send = pin!(send_body(&mut writer, &mut body, &mut encoder, Some(source.token())));
+                    let mut send = pin!(send_body(&mut writer, Bytes::new(), &mut body, &mut encoder, Some(source.token())));
                     assert!(poll(send.as_mut()).is_pending());
                     source.cancel();
                     assert!(poll(send.as_mut()).is_pending());
@@ -1002,7 +1080,7 @@ mod tests {
             };
             let mut encoder = BodyEncoder::new(BodyMode::Chunked, metadata, LIMITS).unwrap();
             {
-                let mut send = pin!(send_body(&mut writer, &mut body, &mut encoder, Some(source.token())));
+                let mut send = pin!(send_body(&mut writer, Bytes::new(), &mut body, &mut encoder, Some(source.token())));
                 assert!(poll(send.as_mut()).is_pending());
                 let processed = recycled.get();
                 assert!(processed > 0);

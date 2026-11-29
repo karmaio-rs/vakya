@@ -138,7 +138,13 @@ pub(super) fn prepare_request_head(
         return Err(EncodeError::InvalidFraming);
     }
 
-    let mut writer = BoundedWriter::new(config.max_head_bytes);
+    // The start line's target is not measured up front; a URI rarely needs
+    // more than one growth step beyond this estimate.
+    let start_line = validated.head.method.as_str().len() + 64;
+    let mut writer = BoundedWriter::with_estimate(
+        config.max_head_bytes,
+        start_line + fields_len(&validated.head.headers),
+    );
     writer.push(validated.head.method.as_str().as_bytes())?;
     writer.push(b" ")?;
     write!(&mut writer, "{}", validated.head.target)
@@ -193,7 +199,12 @@ pub(super) fn prepare_response_head(
         return Err(EncodeError::InvalidFraming);
     }
 
-    let mut writer = BoundedWriter::new(config.max_head_bytes);
+    // "HTTP/1.1 " + status + " " + reason + CRLF.
+    let start_line = 15 + status.canonical_reason().map_or(0, str::len);
+    let mut writer = BoundedWriter::with_estimate(
+        config.max_head_bytes,
+        start_line + fields_len(&validated.head.headers),
+    );
     writer.push(version_bytes(version)?)?;
     writer.push(b" ")?;
     writer.push(status.as_str().as_bytes())?;
@@ -415,7 +426,25 @@ struct BoundedWriter {
     limit: usize,
 }
 
+/// Encoded size of a field block, including each field's separator and CRLF
+/// and the terminating blank line.
+fn fields_len(headers: &HeaderMap) -> usize {
+    headers
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.len() + 4)
+        .fold(2, usize::saturating_add)
+}
+
 impl BoundedWriter {
+    /// Preallocates for the expected output, never beyond the encoding limit,
+    /// so a typical head is encoded into a single allocation.
+    fn with_estimate(limit: usize, estimate: usize) -> Self {
+        let mut writer = Self::new(limit);
+        // An allocation failure here is reported by the first push instead.
+        let _ = writer.bytes.try_reserve_exact(estimate.min(limit));
+        writer
+    }
+
     fn new(limit: usize) -> Self {
         Self {
             bytes: Vec::new(),
@@ -588,7 +617,7 @@ impl BodyEncoder {
         if self.trailers == TrailerHint::None || validate_trailers(trailers).is_err() {
             return self.fail(EncodeError::TrailersForbidden);
         }
-        let mut writer = BoundedWriter::new(self.max_trailer_bytes);
+        let mut writer = BoundedWriter::with_estimate(self.max_trailer_bytes, 3 + fields_len(trailers));
         writer.kind = LimitKind::TrailerBytes;
         if let Err(error) = writer
             .push(b"0\r\n")

@@ -268,7 +268,7 @@ impl<B: Body> RequestUpload<B> {
 /// Borrow the producer from the exchange scope so it outlives both activities.
 async fn send_request<W: AsyncWrite, B: Body>(
     writer: &mut W,
-    bytes: bytes::Bytes,
+    mut bytes: bytes::Bytes,
     head: &ValidatedRequestHead,
     body: &mut B,
     encoder: &mut BodyEncoder,
@@ -279,14 +279,18 @@ where
     B::Error: std::error::Error + 'static,
 {
     let mode = head.body;
-    let (result, _) = write_all(writer, bytes, Some(control.upload.token()))
-        .await
-        .into_parts();
-    result?;
-    if head.expectation == Expectation::Continue
+    let awaits_continue = head.expectation == Expectation::Continue
         && !matches!(mode, BodyMode::None | BodyMode::Fixed(0))
-        && let Some(timeout) = continue_wait
-    {
+        && continue_wait.is_some();
+    // The head travels with the first ready body frame unless it must reach the
+    // peer first: bodyless requests and requests awaiting 100 Continue.
+    if mode == BodyMode::None || awaits_continue {
+        let (result, _) = write_all(writer, std::mem::take(&mut bytes), Some(control.upload.token()))
+            .await
+            .into_parts();
+        result?;
+    }
+    if awaits_continue && let Some(timeout) = continue_wait {
         writer.flush().with_cancellation(control.upload.token()).await?;
 
         // Receive releases permission before offering a 100 or final event;
@@ -307,7 +311,7 @@ where
     }
 
     if mode != BodyMode::None {
-        send_body(writer, body, encoder, Some(control.upload.token()))
+        send_body(writer, bytes, body, encoder, Some(control.upload.token()))
             .await
             .map_err(|error| map_send_error(error, "request body failed", "request production canceled"))?;
     }

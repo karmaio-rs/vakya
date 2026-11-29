@@ -51,7 +51,8 @@ pub struct TlsInfo {
     protocol_version: Option<rustls::ProtocolVersion>,
     cipher_suite: Option<rustls::CipherSuite>,
     handshake_kind: Option<rustls::HandshakeKind>,
-    server_name: Option<Box<str>>,
+    // Shared so cloning into each message's extensions does not allocate.
+    server_name: Option<std::sync::Arc<str>>,
 }
 
 impl TlsInfo {

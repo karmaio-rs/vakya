@@ -90,7 +90,6 @@ where
     let mut buffer = RecvBuffer::new(config.h1.preferred_read, config.h1.max_retained)?;
     let mut parser = HeadParser::<RequestRole>::request(config.h1.head)
         .with_preserved_header_case(config.h1.preserve_header_case);
-    let mut date = DateCache::default();
     let mut budget = WorkBudget::new();
     // Graceful idle-read cancellation must leave transport shutdown usable.
     let idle_read = CancellationSource::new();
@@ -118,12 +117,12 @@ where
                     match parser.parse_shared(input).and_then(RequestHead::validate_received) {
                         Ok(head) => break head,
                         Err(error) => {
-                            return Err(reply_illegal_head(&mut writer, error, &config, &mut date, shutdown).await);
+                            return Err(reply_illegal_head(&mut writer, error, &config, shutdown).await);
                         }
                     }
                 }
                 Err(error) => {
-                    return Err(reply_illegal_head(&mut writer, error, &config, &mut date, shutdown).await);
+                    return Err(reply_illegal_head(&mut writer, error, &config, shutdown).await);
                 }
                 Ok(None) => {
                     let mut read = pin!(
@@ -178,7 +177,6 @@ where
                 head,
                 &service,
                 &config,
-                &mut date,
                 shutdown,
             ))
             .await;
@@ -238,7 +236,6 @@ async fn exchange<R, W, S, B, T>(
     head: ValidatedRequestHead,
     service: &S,
     config: &ServerConfig,
-    date: &mut DateCache,
     source: &CancellationSource,
 ) -> (Result<ExchangeResult, Error>, RecvBuffer)
 where
@@ -320,7 +317,6 @@ where
             response,
             version,
             close,
-            date,
             config,
             source,
             &mut state,
@@ -584,7 +580,6 @@ async fn write_response<W: AsyncWrite, B: Body>(
     response: Response<B>,
     request_version: Version,
     close: &Cell<bool>,
-    date: &mut DateCache,
     config: &ServerConfig,
     source: &CancellationSource,
     state: &mut ExchangePolicy,
@@ -605,7 +600,7 @@ where
         parts.headers.append(CONNECTION, HeaderValue::from_static("close"));
     }
     if config.auto_date && !parts.headers.contains_key(DATE) {
-        parts.headers.insert(DATE, date.value());
+        parts.headers.insert(DATE, http_date());
     }
     let version = if request_version == Version::HTTP_10 {
         Version::HTTP_10
@@ -637,11 +632,13 @@ where
     crate::trace::response_head(plan.head.head.status.as_u16());
     drop(plan.head); // The wire bytes and exchange policy now own what is needed.
     let mut encoder = BodyEncoder::new(mode, metadata, encoding)?;
-    let (result, _) = write_all(writer, plan.bytes, Some(source.token())).await.into_parts();
-    result?;
     // HEAD and 304 metadata describes a representation, not a producer to poll.
-    if mode != BodyMode::None {
-        send_body(writer, &mut body, &mut encoder, Some(source.token()))
+    // Otherwise the head travels with the first ready body frame.
+    if mode == BodyMode::None {
+        let (result, _) = write_all(writer, plan.bytes, Some(source.token())).await.into_parts();
+        result?;
+    } else {
+        send_body(writer, plan.bytes, &mut body, &mut encoder, Some(source.token()))
             .await
             .map_err(|error| map_send_error(error, "response body failed", "response production canceled"))?;
     }
@@ -656,7 +653,6 @@ async fn reply_illegal_head<W: AsyncWrite>(
     writer: &mut W,
     error: HeadError,
     config: &ServerConfig,
-    date: &mut DateCache,
     shutdown: &CancellationSource,
 ) -> Error {
     let status = match error {
@@ -671,7 +667,7 @@ async fn reply_illegal_head<W: AsyncWrite>(
     let mut headers = HeaderMap::new();
     headers.insert(CONNECTION, HeaderValue::from_static("close"));
     if config.auto_date {
-        headers.insert(DATE, date.value());
+        headers.insert(DATE, http_date());
     }
     let Ok(head) = prepare_response_head(
         status,
@@ -699,20 +695,20 @@ async fn reply_illegal_head<W: AsyncWrite>(
     failure
 }
 
-#[derive(Default)]
-struct DateCache(Option<(u64, HeaderValue)>);
+thread_local! {
+    /// Connections on one runtime thread share a formatted Date per second.
+    static DATE_CACHE: std::cell::RefCell<Option<(u64, HeaderValue)>> = const { std::cell::RefCell::new(None) };
+}
 
-impl DateCache {
-    fn value(&mut self) -> HeaderValue {
-        let now = SystemTime::now();
-        let second = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        if let Some((cached, value)) = &self.0
-            && *cached == second
-        {
-            return value.clone();
+fn http_date() -> HeaderValue {
+    let now = SystemTime::now();
+    let second = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    DATE_CACHE.with_borrow_mut(|cache| match cache {
+        Some((cached, value)) if *cached == second => value.clone(),
+        _ => {
+            let value = HeaderValue::from_str(&httpdate::fmt_http_date(now)).expect("HTTP date is a valid header value");
+            *cache = Some((second, value.clone()));
+            value
         }
-        let value = HeaderValue::from_str(&httpdate::fmt_http_date(now)).expect("HTTP date is a valid header value");
-        self.0 = Some((second, value.clone()));
-        value
-    }
+    })
 }

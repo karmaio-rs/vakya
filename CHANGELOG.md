@@ -12,6 +12,8 @@ The project follows [Semantic Versioning](https://semver.org/). During the `0.1.
 
 ### Changed
 
+- HTTP/1 submits a message head together with its first ready body frame, and the final chunk together with the chunked terminator, so a small response or request takes one vectored write instead of two or three.
+
 - **Breaking:** `client` and `server` no longer enable `http1`. Enable a protocol and a role together, for example `features = ["http1", "server"]`; a role without a protocol is a compile error.
 - **Breaking:** concurrent `SendRequest::reserve` calls now wait in arrival order instead of failing with `Busy`.
 - **Breaking:** removed `SendRequest::send_request_with_upgrade`, `SendRequest::send_request_with_typed_upgrade`, `PendingResponse::response_with_upgrade`, and `PendingResponse::response_with_typed_upgrade`. Claim with `PendingResponse::on_upgrade` before awaiting `PendingResponse::response`.
