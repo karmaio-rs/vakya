@@ -28,7 +28,7 @@ async fn client_request_response() -> Result<Response<BoxBody<'static, Bytes, Er
         .expect("uri/header parse from constants won't error");
 
     let stream = karmaio::net::tcp::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], 1337))).await?;
-    let (sender, conn) = ClientBuilder::new().handshake_tcp(stream);
+    let (sender, conn) = ClientBuilder::new().handshake(stream);
     karmaio::runtime::spawn_local(async move {
         if let Err(err) = conn.run().await {
             eprintln!("Connection error: {err:?}");
@@ -107,7 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (socket, _) = listener.accept().await?;
         karmaio::runtime::spawn_local(async move {
             if let Err(err) = ServerBuilder::new()
-                .serve_tcp(socket, service_fn(response_examples))
+                .serve_connection(socket, service_fn(response_examples))
                 .run()
                 .await
             {

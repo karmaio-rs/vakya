@@ -4,10 +4,9 @@ use crate::{
     body::Body,
     client::{SendRequest, admission},
     error::Error,
-    io::transport::{Portable, Tcp},
     proto::h1::client,
 };
-use karmaio::{io::IntoOwnedSplit, net::tcp::TcpStream};
+use karmaio::io::IntoOwnedSplit;
 use std::future::Future;
 
 /// Configuration for low-level HTTP/1 client connections.
@@ -75,6 +74,8 @@ impl Builder {
     /// Create a sender and unboxed driver over established Karmaio I/O.
     /// The caller selects HTTP/1 on negotiated transports and drives `run()`
     /// concurrently with sender operations. No dialing or spawning occurs.
+    /// Transports with a Karmaio managed receive path, such as TCP on Linux,
+    /// use it while idle unless [`Self::managed_receive`] is disabled.
     #[allow(clippy::type_complexity)] // Preserve concrete halves and an unboxed future without transport erasure.
     pub fn handshake<I, B>(
         &self,
@@ -92,10 +93,7 @@ impl Builder {
         let (sender, receiver) = admission::channel(control.clone());
         (
             sender,
-            Connection::new(
-                client::run(io, receiver, Portable, self.config.clone(), control.clone()),
-                control,
-            ),
+            Connection::new(client::run(io, receiver, self.config.clone(), control.clone()), control),
         )
     }
 
@@ -145,43 +143,6 @@ impl Builder {
         ));
 
         Ok(builder.handshake(io))
-    }
-
-    /// Create a sender and driver using the explicit TCP receive strategy.
-    /// Linux uses demand-driven managed receives and requires kernel 6.12+ with io_uring enabled, as required by Karmaio.
-    /// An idle connection then holds no receive buffer. Other platforms, and reads that extend a partial
-    /// message head, use portable reads. Use `handshake` to select portable I/O explicitly, including on Linux.
-    #[allow(clippy::type_complexity)] // Preserve concrete halves and an unboxed future without transport erasure.
-    pub fn handshake_tcp<B>(
-        &self,
-        io: TcpStream,
-    ) -> (
-        SendRequest<B>,
-        Connection<
-            impl Future<
-                Output = Result<
-                    ConnectionOutcome<
-                        <TcpStream as IntoOwnedSplit>::ReadHalf,
-                        <TcpStream as IntoOwnedSplit>::WriteHalf,
-                    >,
-                    Error,
-                >,
-            > + use<B>,
-        >,
-    )
-    where
-        B: Body,
-        B::Error: std::error::Error + 'static,
-    {
-        let control = ConnectionControl::new("client");
-        let (sender, receiver) = admission::channel(control.clone());
-        (
-            sender,
-            Connection::new(
-                client::run(io, receiver, Tcp, self.config.clone(), control.clone()),
-                control,
-            ),
-        )
     }
 }
 

@@ -9,6 +9,7 @@ The project follows [Semantic Versioning](https://semver.org/). During the `0.1.
 ### Added
 
 - `Connection` implements `IntoFuture`, so a connection can be awaited or spawned directly.
+- HTTP/1 builders have a `managed_receive` setting, on by default, that lets connections wait for input with Karmaio managed receives where the transport supports them.
 - `RequestContext::into_parts` separates a `RequestControl` (close and informational responses) from an `UpgradeSlot`, so each can be handed to different code.
 
 ### Changed
@@ -19,7 +20,8 @@ The project follows [Semantic Versioning](https://semver.org/). During the `0.1.
 - **Breaking:** concurrent `SendRequest::reserve` calls now wait in arrival order instead of failing with `Busy`.
 - **Breaking:** removed `SendRequest::send_request_with_upgrade`, `SendRequest::send_request_with_typed_upgrade`, `PendingResponse::response_with_upgrade`, and `PendingResponse::response_with_typed_upgrade`. Claim with `PendingResponse::on_upgrade` before awaiting `PendingResponse::response`.
 - **Breaking:** upgrade claims are a single `OnUpgrade` that resolves to `BoxedUpgraded`. Removed `on_upgrade_typed` and `BoxedOnUpgrade`; recover concrete halves with `BoxedUpgraded::downcast`, or leave the upgrade unclaimed to receive them from `ConnectionOutcome::Upgraded`.
-- **Breaking:** `Incoming` yields `Bytes` instead of `IncomingData`, which is removed. Received data is `Send`, works with any `Bytes`-based body, and no longer limits a connection to one retained managed buffer. On Linux, `serve_tcp` and `handshake_tcp` still receive into runtime pool buffers without copying, taking large receives out of the pool and copying small ones, and an idle connection holds no receive buffer.
+- **Breaking:** `Incoming` yields `Bytes` instead of `IncomingData`, which is removed. Received data is `Send`, works with any `Bytes`-based body, and no longer limits a connection to one retained managed buffer. On Linux, TCP connections still receive into runtime pool buffers without copying, taking large receives out of the pool and copying small ones, and an idle connection holds no receive buffer.
+- **Breaking:** removed `server::conn::http1::Builder::serve_tcp` and `client::conn::http1::Builder::handshake_tcp`. `serve_connection` and `handshake` now use managed receives for any transport that offers them, including TCP and Unix streams on Linux, so a supplied TCP stream no longer selects ordinary reads; use `managed_receive(false)` for that.
 - **Breaking:** server connections accept an `HttpService` instead of `Service<(Request<Incoming>, RequestContext)>`. Every `Service<Request<Incoming>>` is an `HttpService`; wrap handlers that need the context with `server::with_context`. Removed `request_service_fn` and `RequestServiceFn`.
 - **Breaking:** `SizeHint::with_bounds` returns `Option<SizeHint>` instead of a `LocalMessage` error.
 - **Breaking:** removed `BusyReason::ReservationWaiter`; reservations no longer fail while another waits.

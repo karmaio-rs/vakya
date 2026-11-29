@@ -1,13 +1,7 @@
 use super::{Connection, config::Config};
 use crate::connection::{ConnectionControl, ConnectionOutcome};
-use crate::{
-    body::Body,
-    error::Error,
-    io::transport::{Portable, Tcp},
-    proto::h1::server,
-    server::HttpService,
-};
-use karmaio::{io::IntoOwnedSplit, net::tcp::TcpStream};
+use crate::{body::Body, error::Error, proto::h1::server, server::HttpService};
+use karmaio::io::IntoOwnedSplit;
 use std::future::Future;
 
 /// Configuration for low-level HTTP/1 server connections.
@@ -78,8 +72,9 @@ impl Builder {
 
     /// Create a connection from established, independently splittable Karmaio I/O.
     /// The caller must have selected HTTP/1 on any negotiated transport.
-    /// Generic transports use portable reads; no dialing, accepting, or spawning
-    /// occurs here. Any [`HttpService`] works: a plain service over
+    /// Transports with a Karmaio managed receive path, such as TCP on Linux, use
+    /// it while idle unless [`Self::managed_receive`] is disabled; others use
+    /// ordinary reads. No dialing, accepting, or spawning occurs here. Any [`HttpService`] works: a plain service over
     /// `Request<Incoming>`, or [`crate::server::with_context`] for request controls.
     /// The connection owns a configuration copy and does not borrow the builder.
     ///
@@ -114,10 +109,7 @@ impl Builder {
         B::Error: std::error::Error + 'static,
     {
         let control = ConnectionControl::new("server");
-        Connection::new(
-            server::run(io, service, Portable, self.config.clone(), control.clone()),
-            control,
-        )
+        Connection::new(server::run(io, service, self.config.clone(), control.clone()), control)
     }
 
     /// Create an HTTP/1 driver over an already-handshaken Karmaio TLS stream.
@@ -167,37 +159,6 @@ impl Builder {
 
         Ok(builder.serve_connection(io, service))
     }
-
-    /// Create a connection from established TCP using the explicit TCP receive strategy.
-    /// Linux uses demand-driven managed receives and requires kernel 6.12+ with io_uring enabled, as required by Karmaio.
-    /// An idle connection then holds no receive buffer. Other platforms, and reads that extend a partial
-    /// message head, use portable reads.
-    /// Use `serve_connection` to select portable I/O explicitly, including on Linux.
-    #[allow(clippy::type_complexity)] // Preserve concrete halves and an unboxed future without transport erasure.
-    pub fn serve_tcp<S, B>(
-        &self,
-        io: TcpStream,
-        service: S,
-    ) -> Connection<
-        impl Future<
-            Output = Result<
-                ConnectionOutcome<<TcpStream as IntoOwnedSplit>::ReadHalf, <TcpStream as IntoOwnedSplit>::WriteHalf>,
-                Error,
-            >,
-        > + use<S, B>,
-    >
-    where
-        S: HttpService<ResBody = B>,
-        S::Error: std::error::Error + 'static,
-        B: Body,
-        B::Error: std::error::Error + 'static,
-    {
-        let control = ConnectionControl::new("server");
-        Connection::new(
-            server::run(io, service, Tcp, self.config.clone(), control.clone()),
-            control,
-        )
-    }
 }
 
 #[cfg(test)]
@@ -208,5 +169,13 @@ mod timeout_tests {
     #[test]
     fn head_timeout_defaults_to_thirty_seconds() {
         assert_eq!(Builder::new().config.h1.head_timeout, Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn managed_receive_defaults_to_enabled_and_can_be_disabled() {
+        let mut builder = Builder::new();
+        assert!(builder.config.h1.managed_receive);
+        builder.managed_receive(false);
+        assert!(!builder.config.h1.managed_receive);
     }
 }

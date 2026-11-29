@@ -614,11 +614,11 @@ fn supplied_tcp_duplex_echo_keeps_upload_alive_after_final_response() {
                 drop(context);
                 Ok::<_, Infallible>(Response::new(request.into_body()))
             });
-            let server = vakya::server::conn::http1::Builder::new().serve_tcp(server, service);
+            let server = vakya::server::conn::http1::Builder::new().serve_connection(server, service);
             let gate = Gate::default();
             let produced = Cell::new(false);
             let recycled = Cell::new(0);
-            let (sender, driver) = Builder::new().handshake_tcp(client);
+            let (sender, driver) = Builder::new().handshake(client);
             let application = async {
                 let mut trailers = HeaderMap::new();
                 trailers.insert("x-upload", "complete".parse().unwrap());

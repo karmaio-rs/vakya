@@ -419,7 +419,7 @@ fn supplied_tcp_connection_serves_a_complete_exchange() {
             service_fn(async |request: Request<Incoming>| Ok::<_, Infallible>(Response::new(request.into_body())));
         Builder::new()
             .auto_date(false)
-            .serve_tcp(socket, service)
+            .serve_connection(socket, service)
             .run()
             .await
             .unwrap();

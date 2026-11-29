@@ -48,7 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (socket, _) = listener.accept().await?;
         let svc = svc.clone();
         karmaio::runtime::spawn_local(async move {
-            if let Err(err) = Builder::new().serve_tcp(socket, svc).run().await {
+            if let Err(err) = Builder::new().serve_connection(socket, svc).run().await {
                 eprintln!("Failed to serve connection: {err:?}");
             }
         });

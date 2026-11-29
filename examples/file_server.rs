@@ -25,7 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let service = service_fn(async |_: Request<Incoming>| {
                 Ok::<_, io::Error>(Response::new(FileBody::new(file.clone()).await?))
             });
-            if let Err(error) = Builder::new().serve_tcp(stream, service).run().await {
+            if let Err(error) = Builder::new().serve_connection(stream, service).run().await {
                 eprintln!("Connection failed: {error:?}");
             }
         });

@@ -44,7 +44,7 @@ See the [API documentation](https://docs.rs/vakya) for the complete public surfa
 
 ## Platform notes
 
-The explicit `handshake_tcp` and `serve_tcp` constructors use Linux managed receive where available; that path requires Linux **6.12+** with io_uring enabled.
+On Linux, TCP and Unix connections wait for input with io_uring managed receive, so idle connections hold no receive buffer; that path requires Linux **6.12+** with io_uring enabled. Disable it with `managed_receive(false)` on the HTTP/1 builder.
 The library does not perform any runtime checks, so it is up to you to ensure that the Linux kernel baseline is met.
 
 ## Examples

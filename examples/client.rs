@@ -40,7 +40,7 @@ async fn fetch_url(url: vakya::Uri) -> Result<()> {
     let addr = resolve(host, port)?;
     let stream = karmaio::net::tcp::TcpStream::connect(addr).await?;
 
-    let (sender, conn) = Builder::new().handshake_tcp::<Empty>(stream);
+    let (sender, conn) = Builder::new().handshake::<_, Empty>(stream);
     let driver = karmaio::runtime::spawn_local(async move { conn.run().await });
 
     let authority = url.authority().ok_or("uri has no authority")?.clone();

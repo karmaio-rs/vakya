@@ -20,6 +20,7 @@ pub(crate) struct Config {
     pub(crate) write_progress_timeout: Option<Duration>,
     pub(crate) preferred_read: usize,
     pub(crate) max_retained: usize,
+    pub(crate) managed_receive: bool,
 }
 
 impl Default for Config {
@@ -38,6 +39,7 @@ impl Default for Config {
             write_progress_timeout: None,
             preferred_read: 16 * 1024,
             max_retained: 128 * 1024,
+            managed_receive: true,
         }
     }
 }
@@ -191,6 +193,21 @@ macro_rules! shared_builder_setters {
         /// Panics if `preferred` is zero or greater than `retained`.
         pub fn read_buffer_limits(&mut self, preferred: usize, retained: usize) -> &mut Self {
             self.config.h1.set_read_buffer_limits(preferred, retained);
+            self
+        }
+
+        /// Wait for input with Karmaio managed receives where the transport
+        /// supports them. Defaults to `true`.
+        ///
+        /// On Linux, TCP and Unix streams then wait with an io_uring receive
+        /// into a runtime pool buffer chosen when data arrives, so an idle
+        /// connection holds no receive buffer; this requires Linux 6.12+ with
+        /// io_uring enabled, and the runtime pool must be available. Other
+        /// transports and platforms always use ordinary reads. Set `false` to
+        /// use ordinary reads everywhere, for example when the runtime pool is
+        /// sized for the application's own receives.
+        pub fn managed_receive(&mut self, enabled: bool) -> &mut Self {
+            self.config.h1.managed_receive = enabled;
             self
         }
     };

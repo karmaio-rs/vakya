@@ -46,7 +46,7 @@ async fn proxy(
                 Ok(upgraded) => upgraded,
                 Err(error) => return eprintln!("upgrade error: {error}"),
             };
-            // `serve_tcp` hands off the original TCP halves; recover them unboxed.
+            // `serve_connection` hands off the original TCP halves; recover them unboxed.
             let Ok(upgraded) = upgraded.downcast::<OwnedReadHalf<TcpStream>, OwnedWriteHalf<TcpStream>>() else {
                 return eprintln!("upgrade used an unexpected transport");
             };
@@ -65,7 +65,7 @@ async fn proxy(
     let (sender, conn) = ClientBuilder::new()
         .preserve_header_case(true)
         .title_case_headers(true)
-        .handshake_tcp::<Incoming>(stream);
+        .handshake::<_, Incoming>(stream);
     karmaio::runtime::spawn_local(async move {
         if let Err(err) = conn.run().await {
             eprintln!("Connection failed: {err:?}");
@@ -159,7 +159,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(err) = ServerBuilder::new()
                 .preserve_header_case(true)
                 .title_case_headers(true)
-                .serve_tcp(socket, with_context(proxy))
+                .serve_connection(socket, with_context(proxy))
                 .run()
                 .await
             {

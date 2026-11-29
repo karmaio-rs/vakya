@@ -1,18 +1,24 @@
 use super::recv::{ReadStatus, RecvBuffer};
 use crate::error::{Error, ErrorDetail, ErrorKind, TimeoutPhase};
-use karmaio::{
-    io::AsyncRead,
-    net::{split::OwnedReadHalf, tcp::TcpStream},
-    runtime::CancellationToken,
-};
+use karmaio::{io::AsyncRead, runtime::CancellationToken};
 
-/// Private, statically selected receive policy. Supplied transports use
-/// `Portable`; explicit TCP constructors select `Tcp`. These are Karmaio I/O
-/// policies, not a runtime abstraction or an erased transport registry.
-pub(crate) trait Receive<R> {
+/// How a connection waits for input. With managed receive enabled, an empty
+/// buffer waits through the transport's Karmaio managed reader when it
+/// has one, so an idle connection holds no receive memory; otherwise, and
+/// to extend a partial message head, it uses an ordinary read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReceivePolicy {
+    managed: bool,
+}
+
+impl ReceivePolicy {
+    pub(crate) const fn new(managed: bool) -> Self {
+        Self { managed }
+    }
+
     /// Apply an absolute deadline without dropping the retained read.
-    async fn read_until(
-        &mut self,
+    pub(crate) async fn read_until<R: AsyncRead>(
+        self,
         reader: &mut R,
         buffer: RecvBuffer,
         cancellation: Option<CancellationToken>,
@@ -29,50 +35,15 @@ pub(crate) trait Receive<R> {
         (result, buffer)
     }
 
-    async fn read(
-        &mut self,
-        reader: &mut R,
-        buffer: RecvBuffer,
-        cancellation: Option<CancellationToken>,
-    ) -> (Result<ReadStatus, Error>, RecvBuffer);
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct Portable;
-
-impl<R: AsyncRead> Receive<R> for Portable {
-    #[inline]
-    async fn read(
-        &mut self,
+    pub(crate) async fn read<R: AsyncRead>(
+        self,
         reader: &mut R,
         buffer: RecvBuffer,
         cancellation: Option<CancellationToken>,
     ) -> (Result<ReadStatus, Error>, RecvBuffer) {
-        buffer.read(reader, cancellation).await
-    }
-}
-
-/// Explicit TCP policy: on Linux an empty buffer waits with a managed receive
-/// that holds no memory until data arrives; other targets and partial-prefix
-/// reads use portable I/O.
-#[derive(Debug, Default)]
-pub(crate) struct Tcp;
-
-impl Receive<OwnedReadHalf<TcpStream>> for Tcp {
-    #[inline]
-    async fn read(
-        &mut self,
-        reader: &mut OwnedReadHalf<TcpStream>,
-        buffer: RecvBuffer,
-        cancellation: Option<CancellationToken>,
-    ) -> (Result<ReadStatus, Error>, RecvBuffer) {
-        #[cfg(target_os = "linux")]
-        {
+        if self.managed {
             buffer.read_managed(reader, cancellation).await
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
+        } else {
             buffer.read(reader, cancellation).await
         }
     }
@@ -113,8 +84,7 @@ mod tests {
                     writer: Writer::new([WriteStep::Wait(write_gate.clone())]),
                 };
                 let (mut reader, mut writer) = transport.into_split();
-                let mut portable = Portable;
-                let mut read = pin!(portable.read(&mut reader, RecvBuffer::new(8, 16).unwrap(), None));
+                let mut read = pin!(ReceivePolicy::new(true).read(&mut reader, RecvBuffer::new(8, 16).unwrap(), None));
                 let mut write = pin!(write_all(&mut writer, Bytes::from_static(b"output"), None));
                 match race(read.as_mut(), write.as_mut()).await {
                     Race::First((result, buffer)) => {
@@ -138,7 +108,7 @@ mod tests {
     }
 
     #[test]
-    fn tcp_strategy_recovers_buffer_after_kernel_read_cancellation() {
+    fn tcp_receive_recovers_buffer_after_kernel_read_cancellation() {
         use karmaio::{net::tcp::TcpListener, runtime::CancellationSource};
         use std::io::Write;
         karmaio::Runtime::new().unwrap().block_on(async {
@@ -147,7 +117,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let (mut reader, _writer) = stream.into_split();
             peer.write_all(b"prefix").unwrap();
-            let mut tcp = Tcp;
+            let tcp = ReceivePolicy::new(true);
             let mut buffer = RecvBuffer::new(8, 16).unwrap();
             while buffer.bytes().len() < 6 {
                 let (result, returned) = tcp.read(&mut reader, buffer, None).await;

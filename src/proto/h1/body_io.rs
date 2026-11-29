@@ -10,7 +10,7 @@ use crate::{
     io::{
         recv::{ReadStatus, RecvBuffer},
         send::{write_all, write_coalesced},
-        transport::Receive,
+        transport::ReceivePolicy,
     },
 };
 use bytes::Bytes;
@@ -51,9 +51,9 @@ pub(super) fn incoming(mode: BodyMode) -> (Option<IncomingProducer>, Incoming) {
 /// or request-context lifetime is attached to the body. Awaiting this future
 /// recovers retained input even after abandonment cancels pending transport I/O.
 #[cfg(test)]
-pub(super) async fn receive_body<R, S: Receive<R>>(
+pub(super) async fn receive_body<R: karmaio::io::AsyncRead>(
     reader: &mut R,
-    strategy: &mut S,
+    strategy: ReceivePolicy,
     buffer: RecvBuffer,
     decoder: BodyDecoder,
     producer: IncomingProducer,
@@ -62,9 +62,9 @@ pub(super) async fn receive_body<R, S: Receive<R>>(
     receive_body_configured(reader, strategy, buffer, decoder, producer, cancellation, None).await
 }
 
-pub(super) async fn receive_body_configured<R, S: Receive<R>>(
+pub(super) async fn receive_body_configured<R: karmaio::io::AsyncRead>(
     reader: &mut R,
-    strategy: &mut S,
+    strategy: ReceivePolicy,
     mut buffer: RecvBuffer,
     mut decoder: BodyDecoder,
     mut producer: IncomingProducer,
@@ -179,9 +179,9 @@ pub(super) async fn receive_body_configured<R, S: Receive<R>>(
     }
 }
 
-async fn read_or_abandoned<R, S: Receive<R>>(
+async fn read_or_abandoned<R: karmaio::io::AsyncRead>(
     reader: &mut R,
-    strategy: &mut S,
+    strategy: ReceivePolicy,
     buffer: RecvBuffer,
     producer: &mut IncomingProducer,
     abandonment: &CancellationSource,
@@ -410,7 +410,7 @@ mod tests {
     use crate::{
         body::collect,
         body::{BodyExt, Full},
-        io::transport::Portable,
+        io::transport::ReceivePolicy,
         proto::h1::encode::{BodyMetadata, EncodeConfig},
         service::Service,
         test_transport::{Gate, ReadStep, Reader, WriteStep, Writer},
@@ -484,11 +484,11 @@ mod tests {
                         wire.chunks(width)
                             .map(|chunk| ReadStep::Data(Bytes::copy_from_slice(chunk))),
                     );
-                    let mut strategy = Portable;
+                    let strategy = ReceivePolicy::new(false);
                     let (producer, mut body) = incoming(mode);
                     let driver = receive_body(
                         &mut reader,
-                        &mut strategy,
+                        strategy,
                         RecvBuffer::new(128, 256).unwrap(),
                         BodyDecoder::new(mode),
                         producer.unwrap(),
@@ -527,11 +527,11 @@ mod tests {
                     ReadStep::Data(Bytes::from_static(b"def")),
                 ]),
             };
-            let mut strategy = Portable;
+            let strategy = ReceivePolicy::new(false);
             let (producer, mut body) = incoming(BodyMode::Fixed(6));
             let mut driver = pin!(receive_body(
                 &mut reader,
-                &mut strategy,
+                strategy,
                 RecvBuffer::new(3, 6).unwrap(),
                 BodyDecoder::new(BodyMode::Fixed(6)),
                 producer.unwrap(),
@@ -585,11 +585,11 @@ mod tests {
                         },
                     ]),
                 };
-                let mut strategy = Portable;
+                let strategy = ReceivePolicy::new(false);
                 let (producer, mut body) = incoming(BodyMode::Fixed(1));
                 let mut driver = pin!(receive_body(
                     &mut reader,
-                    &mut strategy,
+                    strategy,
                     RecvBuffer::new(8, 16).unwrap(),
                     BodyDecoder::new(BodyMode::Fixed(1)),
                     producer.unwrap(),
@@ -617,12 +617,12 @@ mod tests {
             for explicit in [false, true] {
                 let source = CancellationSource::new();
                 let mut reader = Reader::new([ReadStep::Data(Bytes::from_static(b"payload"))]);
-                let mut strategy = Portable;
+                let strategy = ReceivePolicy::new(false);
                 let (producer, mut body) = incoming(BodyMode::Fixed(7));
                 {
                     let mut driver = pin!(receive_body(
                         &mut reader,
-                        &mut strategy,
+                        strategy,
                         RecvBuffer::new(8, 16).unwrap(),
                         BodyDecoder::new(BodyMode::Fixed(7)),
                         producer.unwrap(),
@@ -662,11 +662,11 @@ mod tests {
                 (BodyMode::Chunked, b"oops\r\n".as_slice()),
             ] {
                 let mut reader = Reader::new([ReadStep::Data(Bytes::copy_from_slice(wire))]);
-                let mut strategy = Portable;
+                let strategy = ReceivePolicy::new(false);
                 let (producer, mut body) = incoming(mode);
                 let driver = receive_body(
                     &mut reader,
-                    &mut strategy,
+                    strategy,
                     RecvBuffer::new(16, 32).unwrap(),
                     BodyDecoder::new(mode),
                     producer.unwrap(),
@@ -705,10 +705,10 @@ mod tests {
             let mut reader = Reader::new([ReadStep::Data(Bytes::from_static(
                 b"4\r\nbody\r\n0\r\nx-end: yes\r\n\r\nNEXT",
             ))]);
-            let mut strategy = Portable;
+            let strategy = ReceivePolicy::new(false);
             let receive = receive_body(
                 &mut reader,
-                &mut strategy,
+                strategy,
                 RecvBuffer::new(64, 128).unwrap(),
                 BodyDecoder::new(mode),
                 producer.unwrap(),
@@ -1093,18 +1093,17 @@ mod tests {
     }
     #[test]
     fn dropping_body_cancels_and_settles_its_scoped_tcp_read() {
-        use crate::io::transport::Tcp;
         use karmaio::net::tcp::TcpListener;
         karmaio::Runtime::new().unwrap().block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()).unwrap();
             let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (stream, _) = listener.accept().await.unwrap();
             let (mut reader, _writer) = stream.into_split();
-            let mut tcp = Tcp;
+            let tcp = ReceivePolicy::new(true);
             let (producer, mut body) = incoming(BodyMode::Fixed(1));
             let mut driver = pin!(receive_body(
                 &mut reader,
-                &mut tcp,
+                tcp,
                 RecvBuffer::new(8, 16).unwrap(),
                 BodyDecoder::new(BodyMode::Fixed(1)),
                 producer.unwrap(),

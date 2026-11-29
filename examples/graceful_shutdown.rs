@@ -43,7 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn serve(socket: karmaio::net::tcp::TcpStream) -> Result<(), vakya::error::Error> {
-    let conn = Builder::new().serve_tcp(socket, service_fn(hello));
+    let conn = Builder::new().serve_connection(socket, service_fn(hello));
     let control = conn.control();
     let mut run = pin!(conn.run());
     let timeouts = [Duration::from_secs(5), Duration::from_secs(2)];

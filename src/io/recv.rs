@@ -5,8 +5,6 @@ use karmaio::{
     io::AsyncRead,
     runtime::{CancellationToken, FutureExt, operation_canceled},
 };
-#[cfg(target_os = "linux")]
-use karmaio::net::{split::OwnedReadHalf, tcp::TcpStream};
 use std::mem;
 use std::ops::Range;
 
@@ -159,18 +157,18 @@ impl RecvBuffer {
         (status, self)
     }
 
-    /// Wait for input without holding a buffer, using a runtime pool buffer
-    /// the kernel selects when data arrives.
+    /// Wait for input without holding a buffer, when the reader has a managed
+    /// receive path that selects a runtime pool buffer as data arrives.
     ///
     /// Only an empty buffer waits this way: a partial head or framing boundary
-    /// must stay contiguous, so it is extended with an ordinary read. A large
+    /// must stay contiguous, so it is extended with an ordinary read, as is
+    /// every read from a reader without a managed receive path. A large
     /// receive keeps the pool's allocation, which leaves the pool; a small one
     /// is copied so its buffer returns to the pool and the connection does not
     /// retain a mostly empty allocation.
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn read_managed(
-        mut self,
-        reader: &mut OwnedReadHalf<TcpStream>,
+    pub(crate) async fn read_managed<R: AsyncRead>(
+        self,
+        reader: &mut R,
         cancellation: Option<CancellationToken>,
     ) -> (Result<ReadStatus, Error>, Self) {
         if cancellation.is_some_and(|token| token.is_cancel_requested()) {
@@ -181,24 +179,50 @@ impl RecvBuffer {
             return self.read(reader, cancellation).await;
         }
 
-        // An idle connection holds no receive allocation while it waits.
-        self.bytes = BytesMut::new();
-        let target = self.preferred_read.min(self.max_retained);
+        #[cfg(target_os = "linux")]
+        if let Some(mut managed) = reader.managed_reader() {
+            use karmaio::io::AsyncReadManaged;
 
-        match super::managed::read(reader, target, cancellation).await {
-            Ok(Some(buffer)) => {
-                let count = buffer.len();
-                crate::trace::progress("read_managed", count);
-                self.bytes = if count <= target / COPY_BREAK_DIVISOR {
-                    BytesMut::from(&buffer[..])
-                } else {
-                    buffer.into_bytes_mut()
-                };
-                (Ok(ReadStatus::Data(count)), self)
-            }
-            Ok(None) => (Ok(ReadStatus::Eof), self),
-            Err(error) => (Err(error), self),
+            let mut this = self;
+            // An idle connection holds no receive allocation while it waits.
+            this.bytes = BytesMut::new();
+            let target = this.preferred_read.min(this.max_retained);
+            let result = match cancellation {
+                Some(token) => managed.read_managed(target).with_cancellation(token).await,
+                None => managed.read_managed(target).await,
+            };
+            let status = this.accept_managed(result, target);
+            return (status, this);
         }
+
+        self.read(reader, cancellation).await
+    }
+
+    #[cfg(target_os = "linux")]
+    fn accept_managed(
+        &mut self,
+        result: std::io::Result<Option<karmaio::buf::PooledBuf>>,
+        target: usize,
+    ) -> Result<ReadStatus, Error> {
+        let buffer = match result {
+            Ok(Some(buffer)) => buffer,
+            Ok(None) => return Ok(ReadStatus::Eof),
+            Err(error) => return Err(Error::from(error)),
+        };
+        let count = buffer.len();
+        if count == 0 || count > target {
+            return Err(Error::new(
+                ErrorKind::Internal,
+                "managed stream receive returned a lease outside its requested range",
+            ));
+        }
+        crate::trace::progress("read_managed", count);
+        self.bytes = if count <= target / COPY_BREAK_DIVISOR {
+            BytesMut::from(&buffer[..])
+        } else {
+            buffer.into_bytes_mut()
+        };
+        Ok(ReadStatus::Data(count))
     }
 
     #[cfg(test)]
@@ -214,8 +238,9 @@ impl RecvBuffer {
     }
 }
 
+
 /// Managed receives of at most `1 / COPY_BREAK_DIVISOR` of the requested
-/// length are copied rather than detached from the pool, like a NIC driver's
+/// length are copied rather than taken out of the pool, like a NIC driver's
 /// receive copybreak: a small copy is cheaper than refilling the pool slot and
 /// keeps a small message from retaining a whole receive buffer.
 #[cfg(target_os = "linux")]
@@ -225,7 +250,7 @@ const COPY_BREAK_DIVISOR: usize = 4;
 mod tests {
     use super::*;
     use crate::{
-        io::transport::{Portable, Receive},
+        io::transport::ReceivePolicy,
         test_transport::{Gate, ReadStep, Reader},
     };
     use karmaio::runtime::CancellationSource;
@@ -243,7 +268,7 @@ mod tests {
                 ReadStep::Data(Bytes::from_static(b"cdefgh")),
             ]);
             let buffer = RecvBuffer::new(3, 7).unwrap();
-            let (result, buffer) = Portable.read(&mut reader, buffer, None).await;
+            let (result, buffer) = ReceivePolicy::new(false).read(&mut reader, buffer, None).await;
             assert_eq!(result.unwrap(), ReadStatus::Data(2));
             let (result, buffer) = buffer.read(&mut reader, None).await;
             assert_eq!(result.unwrap(), ReadStatus::Data(3));
@@ -373,14 +398,17 @@ mod tests {
         });
     }
     #[cfg(target_os = "linux")]
-    use karmaio::{RuntimeBuilder, net::tcp::TcpListener};
+    use karmaio::{
+        RuntimeBuilder,
+        net::{split::OwnedReadHalf, tcp::TcpListener, tcp::TcpStream},
+    };
     #[cfg(target_os = "linux")]
     use std::{io::Write, net::SocketAddr, thread};
 
     #[cfg(target_os = "linux")]
     async fn managed_read(buffer: &mut RecvBuffer, reader: &mut OwnedReadHalf<TcpStream>) -> Result<ReadStatus, Error> {
         let owned = mem::replace(buffer, RecvBuffer::new(1, 1).unwrap());
-        let (result, returned) = crate::io::transport::Tcp.read(reader, owned, None).await;
+        let (result, returned) = ReceivePolicy::new(true).read(reader, owned, None).await;
         *buffer = returned;
         result
     }

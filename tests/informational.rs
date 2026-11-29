@@ -363,10 +363,10 @@ fn supplied_tcp_continue_supports_demand_before_and_after_service_return() {
                         Ok(Response::new(Either::Right(request.into_body())))
                     }
                 });
-                let server = Server::new().serve_tcp(server, service);
+                let server = Server::new().serve_connection(server, service);
                 let (sender, driver) = Client::new()
                     .continue_wait(Some(Duration::from_secs(30)))
-                    .handshake_tcp(connected.unwrap());
+                    .handshake(connected.unwrap());
                 let application = async {
                     let mut request = upload();
                     request.headers_mut().insert("connection", "close".parse().unwrap());

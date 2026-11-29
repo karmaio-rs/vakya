@@ -16,7 +16,7 @@ use crate::{
     io::{
         recv::{ReadStatus, RecvBuffer},
         send::write_all,
-        transport::Receive,
+        transport::ReceivePolicy,
     },
     server::{
         conn::http1::config::Config as ServerConfig,
@@ -42,22 +42,21 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub(crate) async fn run<I, S, B, T>(
+pub(crate) async fn run<I, S, B>(
     io: I,
     service: S,
-    strategy: T,
     config: ServerConfig,
     connection: crate::connection::ConnectionControl,
 ) -> Result<ConnectionOutcome<I::ReadHalf, I::WriteHalf>, Error>
 where
     I: IntoOwnedSplit,
-    T: Receive<I::ReadHalf>,
     S: HttpService<ResBody = B>,
     S::Error: std::error::Error + 'static,
     B: Body,
     B::Error: std::error::Error + 'static,
 {
     let shutdown = karmaio::runtime::CancellationSource::new();
+    let strategy = ReceivePolicy::new(config.h1.managed_receive);
 
     connection
         .instrument(connection.drive(
@@ -67,17 +66,16 @@ where
         .await
 }
 
-async fn run_inner<I, S, B, T>(
+async fn run_inner<I, S, B>(
     io: I,
     service: S,
-    mut strategy: T,
+    strategy: ReceivePolicy,
     config: ServerConfig,
     connection: &crate::connection::ConnectionControl,
     shutdown: &karmaio::runtime::CancellationSource,
 ) -> Result<ConnectionOutcome<I::ReadHalf, I::WriteHalf>, Error>
 where
     I: IntoOwnedSplit,
-    T: Receive<I::ReadHalf>,
     S: HttpService<ResBody = B>,
     S::Error: std::error::Error + 'static,
     B: Body,
@@ -167,7 +165,7 @@ where
             .instrument(exchange(
                 ReceiveResources {
                     reader: &mut reader,
-                    strategy: &mut strategy,
+                    strategy,
                     buffer,
                     parser: BodyDecoder::with_limits(head.body, config.h1.decode),
                 },
@@ -230,8 +228,8 @@ struct ExchangeResult {
     recoverable: bool,
 }
 
-async fn exchange<R, W, S, B, T>(
-    resources: ReceiveResources<'_, R, T, BodyDecoder>,
+async fn exchange<R, W, S, B>(
+    resources: ReceiveResources<'_, R, BodyDecoder>,
     mut transmit: TransmitResources<'_, W>,
     head: ValidatedRequestHead,
     service: &S,
@@ -240,7 +238,7 @@ async fn exchange<R, W, S, B, T>(
 ) -> (Result<ExchangeResult, Error>, RecvBuffer)
 where
     W: AsyncWrite,
-    T: Receive<R>,
+    R: karmaio::io::AsyncRead,
     S: HttpService<ResBody = B>,
     S::Error: std::error::Error + 'static,
     B: Body,
@@ -369,8 +367,8 @@ fn request_message(head: RequestHead, body: Incoming, config: &ServerConfig) -> 
 }
 
 /// Owns only receive resources; Continue permission precedes transport reads.
-async fn receive_request<R, T: Receive<R>>(
-    resources: ReceiveResources<'_, R, T, BodyDecoder>,
+async fn receive_request<R: karmaio::io::AsyncRead>(
+    resources: ReceiveResources<'_, R, BodyDecoder>,
     producer: Option<IncomingProducer>,
     expect_continue: bool,
     informationals: &InformationalReceiver,

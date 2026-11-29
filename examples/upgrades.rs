@@ -88,7 +88,7 @@ async fn client_upgrade_request(addr: SocketAddr) -> Result<()> {
         .expect("uri/header parse won't error");
 
     let stream = TcpStream::connect(addr).await?;
-    let (sender, conn) = ClientBuilder::new().handshake_tcp::<Empty>(stream);
+    let (sender, conn) = ClientBuilder::new().handshake::<_, Empty>(stream);
     let driver = karmaio::runtime::spawn_local(async move {
         if let Err(err) = conn.run().await {
             eprintln!("Connection failed: {err:?}");
@@ -131,7 +131,7 @@ async fn main() -> Result<()> {
             };
             karmaio::runtime::spawn_local(async move {
                 if let Err(err) = ServerBuilder::new()
-                    .serve_tcp(socket, with_context(server_upgrade))
+                    .serve_connection(socket, with_context(server_upgrade))
                     .run()
                     .await
                 {

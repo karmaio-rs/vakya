@@ -36,7 +36,7 @@ fn retained_response_views_survive_reuse_closure_and_runtime_teardown() {
             .unwrap();
         runtime.block_on(async {
             let stream = TcpStream::connect(address).await.unwrap();
-            let (sender, connection) = Builder::new().handshake_tcp::<Empty>(stream);
+            let (sender, connection) = Builder::new().handshake::<_, Empty>(stream);
             let control = connection.control();
             let driver = spawn_local(connection.run());
             let mut retained = Vec::new();

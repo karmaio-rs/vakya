@@ -287,7 +287,7 @@ fn server_graceful_cancels_idle_read_without_calling_service() {
             #[allow(unreachable_code)]
             Ok::<_, Infallible>(Response::new(Empty::new()))
         });
-        let connection = Server::new().serve_tcp(stream, service);
+        let connection = Server::new().serve_connection(stream, service);
         let control = connection.control();
         let mut run = pin!(connection.run());
         assert!(poll(run.as_mut()).is_pending());
@@ -329,7 +329,7 @@ fn drain_deadline_abandons_and_settles_a_stalled_tcp_body() {
         peer.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n").unwrap();
         let mut builder = Client::new();
         builder.drain_timeout(std::time::Duration::from_millis(10));
-        let (sender, connection) = builder.handshake_tcp::<Empty>(stream);
+        let (sender, connection) = builder.handshake::<_, Empty>(stream);
         let pending = sender
             .start_request(
                 Request::builder()

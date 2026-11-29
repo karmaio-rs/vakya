@@ -25,7 +25,7 @@ use crate::{
     io::{
         recv::{ReadStatus, RecvBuffer},
         send::write_all,
-        transport::Receive,
+        transport::ReceivePolicy,
     },
     upgrade::Upgraded,
 };
@@ -35,10 +35,9 @@ use karmaio::{
 };
 use std::pin::pin;
 
-pub(crate) async fn run<I, B, T>(
+pub(crate) async fn run<I, B>(
     io: I,
     requests: Receiver<B>,
-    strategy: T,
     config: ClientConfig,
     connection: crate::connection::ConnectionControl,
 ) -> Result<ConnectionOutcome<I::ReadHalf, I::WriteHalf>, Error>
@@ -46,9 +45,9 @@ where
     I: IntoOwnedSplit,
     B: Body,
     B::Error: std::error::Error + 'static,
-    T: Receive<I::ReadHalf>,
 {
     let shutdown = karmaio::runtime::CancellationSource::new();
+    let strategy = ReceivePolicy::new(config.h1.managed_receive);
 
     let mut terminal = None;
     let result = connection
@@ -84,10 +83,10 @@ where
     }
 }
 
-async fn run_inner<I, B, T>(
+async fn run_inner<I, B>(
     io: I,
     mut requests: Receiver<B>,
-    mut strategy: T,
+    strategy: ReceivePolicy,
     config: ClientConfig,
     connection: &crate::connection::ConnectionControl,
     shutdown: &karmaio::runtime::CancellationSource,
@@ -97,7 +96,6 @@ where
     I: IntoOwnedSplit,
     B: Body,
     B::Error: std::error::Error + 'static,
-    T: Receive<I::ReadHalf>,
 {
     let (mut reader, writer) = io.into_split();
     let mut writer = crate::io::deadline::Write {
@@ -126,7 +124,7 @@ where
             .instrument(exchange(
                 ReceiveResources {
                     reader: &mut reader,
-                    strategy: &mut strategy,
+                    strategy,
                     parser: &mut parser,
                     buffer,
                 },
@@ -319,8 +317,8 @@ where
     Ok(())
 }
 
-async fn exchange<R, W, B, T>(
-    receive_resources: ReceiveResources<'_, R, T, &mut HeadParser<ResponseRole>>,
+async fn exchange<R, W, B>(
+    receive_resources: ReceiveResources<'_, R, &mut HeadParser<ResponseRole>>,
     transmit: TransmitResources<'_, W>,
     request: crate::Request<B>,
     response: Producer<ResponseEvent, Error>,
@@ -332,7 +330,7 @@ where
     W: AsyncWrite,
     B: Body,
     B::Error: std::error::Error + 'static,
-    T: Receive<R>,
+    R: karmaio::io::AsyncRead,
 {
     let mut response = Some(response);
 
@@ -364,8 +362,8 @@ where
     }
 }
 
-async fn exchange_inner<R, W, B, T>(
-    receive_resources: ReceiveResources<'_, R, T, &mut HeadParser<ResponseRole>>,
+async fn exchange_inner<R, W, B>(
+    receive_resources: ReceiveResources<'_, R, &mut HeadParser<ResponseRole>>,
     transmit: TransmitResources<'_, W>,
     request: http::Request<B>,
     response: &mut Option<Producer<ResponseEvent, Error>>,
@@ -376,7 +374,7 @@ where
     W: AsyncWrite,
     B: Body,
     B::Error: std::error::Error + 'static,
-    T: Receive<R>,
+    R: karmaio::io::AsyncRead,
 {
     let TransmitResources { writer, encoding } = transmit;
     let (upload, policy) = RequestUpload::prepare(request, encoding, config.h1.max_informational)?;
@@ -485,8 +483,8 @@ fn explicit_abort(control: &Control) -> bool {
     control.aborted.get()
 }
 
-async fn receive<R, T: Receive<R>>(
-    resources: ReceiveResources<'_, R, T, &mut HeadParser<ResponseRole>>,
+async fn receive<R: karmaio::io::AsyncRead>(
+    resources: ReceiveResources<'_, R, &mut HeadParser<ResponseRole>>,
     mut state: ExchangePolicy,
     response: &mut Option<Producer<ResponseEvent, Error>>,
     control: &Control,

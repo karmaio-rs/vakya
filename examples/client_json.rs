@@ -38,7 +38,7 @@ async fn fetch_json(url: vakya::Uri) -> Result<Vec<User>> {
     let addr = resolve(host, port)?;
     let stream = karmaio::net::tcp::TcpStream::connect(addr).await?;
 
-    let (sender, conn) = Builder::new().handshake_tcp::<Empty>(stream);
+    let (sender, conn) = Builder::new().handshake::<_, Empty>(stream);
     karmaio::runtime::spawn_local(async move {
         if let Err(err) = conn.run().await {
             eprintln!("Connection failed: {err:?}");

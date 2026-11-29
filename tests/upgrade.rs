@@ -491,8 +491,8 @@ fn supplied_tcp_handoff_leaves_both_transports_open_for_application_io() {
                 .await;
                 let (socket, _) = accepted.unwrap();
                 let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(response(tunnel)));
-                let server = Server::new().serve_tcp(socket, service);
-                let (sender, client) = Client::new().handshake_tcp(connected.unwrap());
+                let server = Server::new().serve_connection(socket, service);
+                let (sender, client) = Client::new().handshake(connected.unwrap());
                 let pending = sender.start_request(request(Empty::new(), tunnel)).await.unwrap();
                 let ((server, client), response) = pair(pair(server.run(), client.run()), pending.response()).await;
                 response.unwrap();

@@ -29,7 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 counter.set(count + 1);
                 Ok::<_, Error>(Response::new(Full::new(Bytes::from(format!("Request #{count}")))))
             });
-            if let Err(err) = Builder::new().serve_tcp(socket, service).run().await {
+            if let Err(err) = Builder::new().serve_connection(socket, service).run().await {
                 eprintln!("Error serving connection: {err:?}");
             }
         });

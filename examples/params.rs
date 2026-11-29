@@ -93,7 +93,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let (socket, _) = listener.accept().await?;
         karmaio::runtime::spawn_local(async move {
-            if let Err(err) = Builder::new().serve_tcp(socket, service_fn(param_example)).run().await {
+            if let Err(err) = Builder::new()
+                .serve_connection(socket, service_fn(param_example))
+                .run()
+                .await
+            {
                 eprintln!("Error serving connection: {err:?}");
             }
         });
