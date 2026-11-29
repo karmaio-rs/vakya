@@ -69,6 +69,12 @@ impl ExchangePolicy {
         }
     }
 
+    /// The request method that response framing depends on.
+    #[cfg(feature = "server")]
+    pub(super) fn method(&self) -> &Method {
+        &self.method
+    }
+
     /// Validate a peer response in the context of its request. A final response
     /// does not settle or cancel the upload. Drivers own Expect permission.
     pub(super) fn receive_head(&mut self, head: ResponseHead) -> Result<(ValidatedResponseHead, HeadAction), Error> {

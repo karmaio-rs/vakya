@@ -243,9 +243,8 @@ pub(super) async fn send_body<W: AsyncWrite, B: Body>(
     body: &mut B,
     encoder: &mut BodyEncoder,
     cancellation: Option<CancellationToken>,
-) -> Result<SendStats, SendBodyError<B::Error>> {
+) -> Result<(), SendBodyError<B::Error>> {
     let mut trailers_sent = false;
-    let mut stats = SendStats::default();
     let mut work = WorkBudget::new();
     // The caller may have queued a head before entering the body driver.
     let mut pending_output = true;
@@ -306,8 +305,6 @@ pub(super) async fn send_body<W: AsyncWrite, B: Body>(
                     body.recycle(data);
                     let written = result.map_err(SendBodyError::Io)?;
                     pending_output |= written != 0;
-                    stats.wire_bytes = stats.wire_bytes.saturating_add(written as u64);
-                    stats.data_frames = stats.data_frames.saturating_add(1);
                 }
                 Err(frame) => {
                     let trailers = frame.into_trailers().ok().expect("non-data frame contains trailers");
@@ -315,29 +312,18 @@ pub(super) async fn send_body<W: AsyncWrite, B: Body>(
                     let (result, _) = write_all(writer, bytes, cancellation).await.into_parts();
                     let written = result.map_err(SendBodyError::Io)?;
                     pending_output |= written != 0;
-                    stats.wire_bytes = stats.wire_bytes.saturating_add(written as u64);
-                    stats.trailer_frames = stats.trailer_frames.saturating_add(1);
                     trailers_sent = true;
                 }
             },
-            None if trailers_sent => return Ok(stats),
+            None if trailers_sent => return Ok(()),
             None => {
                 let bytes = encoder.finish().map_err(SendBodyError::Encode)?;
                 let (result, _) = write_all(writer, bytes, cancellation).await.into_parts();
-                stats.wire_bytes = stats
-                    .wire_bytes
-                    .saturating_add(result.map_err(SendBodyError::Io)? as u64);
-                return Ok(stats);
+result.map_err(SendBodyError::Io)?;
+                return Ok(());
             }
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct SendStats {
-    pub(super) wire_bytes: u64,
-    pub(super) data_frames: u64,
-    pub(super) trailer_frames: u64,
 }
 
 #[derive(Debug)]
@@ -675,7 +661,7 @@ mod tests {
             );
             let ((end, buffer), sent) = pair(receive, send_body(&mut writer, &mut body, &mut encoder, None)).await;
             assert!(matches!(end, ReceiveEnd::Complete));
-            assert_eq!(sent.unwrap().trailer_frames, 1);
+            sent.unwrap();
             assert_eq!(writer.output, b"4\r\nbody\r\n0\r\nx-end: yes\r\n\r\n");
             assert_eq!(buffer.bytes(), b"NEXT");
         });
@@ -693,10 +679,7 @@ mod tests {
             };
             let mut encoder = BodyEncoder::new(BodyMode::Chunked, metadata, LIMITS).unwrap();
             let mut writer = Writer::limited(2);
-            let stats = send_body(&mut writer, &mut body, &mut encoder, None).await.unwrap();
-            assert_eq!(stats.data_frames, 1);
-            assert_eq!(stats.trailer_frames, 1);
-            assert_eq!(stats.wire_bytes as usize, writer.output.len());
+            send_body(&mut writer, &mut body, &mut encoder, None).await.unwrap();
             assert_eq!(writer.output, b"4\r\nbody\r\n0\r\nx-end: yes\r\n\r\n");
         });
     }

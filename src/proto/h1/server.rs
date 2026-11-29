@@ -250,7 +250,6 @@ where
     B::Error: std::error::Error + 'static,
 {
     let mut state = ExchangePolicy::new(&head, config.h1.max_informational);
-    let method = head.head.method.clone();
     let version = head.head.version;
     let expect_continue = head.expectation == Expectation::Continue && version == Version::HTTP_11;
     let (context, informationals, upgrade) = context::channel(head.persistence == Persistence::Close);
@@ -319,7 +318,6 @@ where
         let send = write_response(
             &mut transmit,
             response,
-            &method,
             version,
             close,
             date,
@@ -584,14 +582,13 @@ async fn write_informationals<W: AsyncWrite>(
 async fn write_response<W: AsyncWrite, B: Body>(
     transmit: &mut TransmitResources<'_, W>,
     response: Response<B>,
-    method: &Method,
     request_version: Version,
     close: &Cell<bool>,
     date: &mut DateCache,
     config: &ServerConfig,
     source: &CancellationSource,
     state: &mut ExchangePolicy,
-) -> Result<Persistence, Error>
+) -> Result<(), Error>
 where
     B::Error: std::error::Error + 'static,
 {
@@ -626,11 +623,10 @@ where
         parts.headers,
         original_case,
         metadata,
-        method,
+        state.method(),
         encoding,
     )?;
     let mode = plan.head.body;
-    let persistence = plan.head.persistence;
     if plan.head.upgrade.is_some() && close.get() {
         return Err(Error::new(
             ErrorKind::Upgrade,
@@ -653,7 +649,7 @@ where
     // is considered sent. Apply the scope before this operation is first polled.
     use karmaio::runtime::FutureExt;
     writer.flush().with_cancellation(source.token()).await?;
-    Ok(persistence)
+    Ok(())
 }
 
 async fn reply_illegal_head<W: AsyncWrite>(
