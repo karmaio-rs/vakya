@@ -3,19 +3,12 @@
 //! 1. `cargo run --example http_proxy --features "client,server"`
 //! 2. `export http_proxy=http://127.0.0.1:8100`
 //! 3. `curl -i http://example.com/`
-use std::{
-    convert::Infallible,
-    io,
-    net::{SocketAddr, ToSocketAddrs},
-};
+use std::{convert::Infallible, io, net::SocketAddr};
 
 use bytes::Bytes;
-use karmaio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, IntoOwnedSplit},
-    net::{
-        split::{OwnedReadHalf, OwnedWriteHalf},
-        tcp::TcpStream,
-    },
+use karmaio::net::{
+    split::{OwnedReadHalf, OwnedWriteHalf},
+    tcp::TcpStream,
 };
 use vakya::{
     Method, Request, Response, StatusCode,
@@ -60,8 +53,8 @@ async fn proxy(
 
     let host = req.uri().host().ok_or_else(|| io::Error::other("uri has no host"))?;
     let port = req.uri().port_u16().unwrap_or(80);
-    let addr = resolve(host, port)?;
-    let stream = TcpStream::connect(addr).await?;
+    // Karmaio resolves the name without blocking the runtime thread.
+    let stream = TcpStream::connect((host, port)).await?;
     let (sender, conn) = ClientBuilder::new()
         .preserve_header_case(true)
         .title_case_headers(true)
@@ -83,13 +76,6 @@ fn host_addr(uri: &http::Uri) -> Option<String> {
     uri.authority().map(|auth| auth.to_string())
 }
 
-fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
-    (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "host did not resolve to a socket address"))
-}
-
 fn empty() -> BoxBody<'static, Bytes, Error> {
     Empty::new().map_err(infallible).boxed()
 }
@@ -106,45 +92,12 @@ async fn tunnel(
     upgraded: Upgraded<OwnedReadHalf<TcpStream>, OwnedWriteHalf<TcpStream>>,
     addr: String,
 ) -> io::Result<()> {
-    let dest = addr
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "CONNECT target did not resolve"))?;
-    let server = TcpStream::connect(dest).await?;
-    let (client_read, client_write) = upgraded.into_split();
-    let (server_read, server_write) = server.into_split();
-
-    let client_to_server = karmaio::runtime::spawn_local(copy(client_read, server_write));
-    let server_to_client = karmaio::runtime::spawn_local(copy(server_read, client_write));
-    let from_client = client_to_server
-        .await
-        .map_err(|err| io::Error::other(err.to_string()))??;
-    let from_server = server_to_client
-        .await
-        .map_err(|err| io::Error::other(err.to_string()))??;
-
+    let server = TcpStream::connect(addr).await?;
+    // Copies both directions, propagating each side's end of input as a
+    // half-close, until both directions finish.
+    let (from_client, from_server) = karmaio::io::copy_bidirectional(upgraded, server).await?;
     println!("client wrote {from_client} bytes and received {from_server} bytes");
     Ok(())
-}
-
-async fn copy<R, W>(mut reader: R, mut writer: W) -> io::Result<u64>
-where
-    R: AsyncRead,
-    W: AsyncWrite,
-{
-    let mut total = 0u64;
-    loop {
-        let buf = vec![0u8; 8 * 1024];
-        let (result, buf) = reader.read(buf).await.into_parts();
-        let n = result?;
-        if n == 0 {
-            writer.shutdown().await?;
-            return Ok(total);
-        }
-        total += n as u64;
-        let (result, _) = writer.write_all(buf).await.into_parts();
-        result?;
-    }
 }
 
 #[karmaio::main]

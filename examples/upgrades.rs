@@ -5,7 +5,7 @@ use std::{convert::Infallible, io, net::SocketAddr, str};
 
 use bytes::Bytes;
 use karmaio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::tcp::TcpStream,
 };
 use vakya::{
@@ -64,16 +64,8 @@ async fn client_upgraded_io(mut upgraded: BoxedUpgraded) -> io::Result<()> {
     result?;
     println!("client[foobar] sent");
 
-    let mut out = Vec::new();
-    loop {
-        let buf = vec![0u8; 64];
-        let (result, buf) = upgraded.read(buf).await.into_parts();
-        let n = result?;
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
+    let (result, out) = upgraded.read_to_end(Vec::new()).await.into_parts();
+    result?;
     println!("client[foobar] recv: {:?}", str::from_utf8(&out));
     Ok(())
 }

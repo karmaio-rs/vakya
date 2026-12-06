@@ -1,11 +1,6 @@
 //! GET JSON, collect the body, and parse it with serde.
 //!
 //! Run with `cargo run --example client_json --features client`.
-use std::{
-    io,
-    net::{SocketAddr, ToSocketAddrs},
-};
-
 use serde::Deserialize;
 use vakya::{
     Request,
@@ -35,8 +30,8 @@ async fn main() -> Result<()> {
 async fn fetch_json(url: vakya::Uri) -> Result<Vec<User>> {
     let host = url.host().ok_or("uri has no host")?;
     let port = url.port_u16().unwrap_or(80);
-    let addr = resolve(host, port)?;
-    let stream = karmaio::net::tcp::TcpStream::connect(addr).await?;
+    // Karmaio resolves the name without blocking the runtime thread.
+    let stream = karmaio::net::tcp::TcpStream::connect((host, port)).await?;
 
     let (sender, conn) = Builder::new().handshake::<_, Empty>(stream);
     karmaio::runtime::spawn_local(async move {
@@ -54,11 +49,4 @@ async fn fetch_json(url: vakya::Uri) -> Result<Vec<User>> {
     let res = sender.send_request(req).await?;
     let body = res.into_body().collect(1024 * 1024).await?;
     Ok(serde_json::from_slice(body.as_ref())?)
-}
-
-fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
-    (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "host did not resolve to a socket address"))
 }

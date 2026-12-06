@@ -249,6 +249,33 @@ pub trait BodyExt: Body {
     /// Converts to a Karmaio data stream, explicitly discarding trailers.
     ///
     /// Stream consumption has no automatic body-recycling callback.
+    ///
+    /// Wrap the stream in Karmaio's `StreamReader` (with Karmaio's `stream`
+    /// feature) to read a body through `AsyncRead` and `AsyncBufRead`, for
+    /// example line by line. Each read copies out of the current payload, so
+    /// prefer consuming frames directly on hot paths.
+    ///
+    /// ```
+    /// use karmaio::{io::{AsyncBufReadExt, StreamReader}, stream::StreamExt};
+    /// use vakya::body::{Body, BodyExt};
+    ///
+    /// async fn first_line<B>(body: B) -> std::io::Result<String>
+    /// where
+    ///     B: Body<Data = bytes::Bytes>,
+    ///     B::Error: std::fmt::Display,
+    /// {
+    ///     let data = body.into_data_stream().map(|data| data.map_err(|e| std::io::Error::other(e.to_string())));
+    ///     let mut reader = StreamReader::new(data);
+    ///     let mut line = String::new();
+    ///     reader.read_line(&mut line).await?;
+    ///     Ok(line)
+    /// }
+    ///
+    /// # karmaio::Runtime::new().unwrap().block_on(async {
+    /// let body = vakya::body::Full::new(bytes::Bytes::from_static(b"one\ntwo\n"));
+    /// assert_eq!(first_line(body).await.unwrap(), "one\n");
+    /// # });
+    /// ```
     #[inline]
     fn into_data_stream(self) -> BodyDataStream<Self>
     where

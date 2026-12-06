@@ -4,7 +4,6 @@
 use std::{
     env,
     io::{self, Write},
-    net::{SocketAddr, ToSocketAddrs},
 };
 
 use vakya::{
@@ -37,8 +36,8 @@ async fn main() -> Result<()> {
 async fn fetch_url(url: vakya::Uri) -> Result<()> {
     let host = url.host().ok_or("uri has no host")?;
     let port = url.port_u16().unwrap_or(80);
-    let addr = resolve(host, port)?;
-    let stream = karmaio::net::tcp::TcpStream::connect(addr).await?;
+    // Karmaio resolves the name without blocking the runtime thread.
+    let stream = karmaio::net::tcp::TcpStream::connect((host, port)).await?;
 
     let (sender, conn) = Builder::new().handshake::<_, Empty>(stream);
     let driver = karmaio::runtime::spawn_local(async move { conn.run().await });
@@ -80,11 +79,4 @@ async fn print_response(res: Response<Incoming>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
-    (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "host did not resolve to a socket address"))
 }
