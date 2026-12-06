@@ -1,5 +1,4 @@
 use super::{Body, SizeHint, TrailerHint, frame::Kind};
-use crate::future::WorkBudget;
 use bytes::Bytes;
 use http::HeaderMap;
 use karmaio::buf::IoBuf;
@@ -51,10 +50,9 @@ pub async fn collect<B: Body + ?Sized>(body: &mut B, max_bytes: usize) -> Result
     data.try_reserve_exact(initial_capacity)
         .map_err(CollectError::Allocation)?;
     let mut trailers = None;
-    let mut budget = WorkBudget::new();
 
     loop {
-        budget.step().await;
+        karmaio::runtime::coop::consume_budget().await;
         let Some(frame) = body.next_frame().await.map_err(CollectError::Body)? else {
             if (data.len() as u64) < hint.lower() {
                 return Err(CollectError::LengthMismatch);
@@ -437,23 +435,28 @@ mod tests {
             }
         }
 
-        let mut body = TestBody::new(SizeHint::with_exact(0), []);
-        for _ in 0..128 {
-            body.frames.push_back(Ok(Frame::data(body.data(b""))));
-        }
-        let polls = Rc::clone(&body.polls);
-        let recycled = Rc::clone(&body.recycled);
-        let wakes = Arc::new(WakeCount::default());
-        let waker = Waker::from(Arc::clone(&wakes));
-        let mut context = Context::from_waker(&waker);
-        {
-            let mut collecting = pin!(collect(&mut body, 0));
-            assert!(collecting.as_mut().poll(&mut context).is_pending());
-            assert!(polls.get() > 0 && polls.get() < 128);
+        // More ready frames than one task poll's cooperative budget.
+        const FRAMES: usize = 300;
+        // The runtime gives the root future a budget; outside one it is unlimited.
+        karmaio::Runtime::new().unwrap().block_on(async {
+            let mut body = TestBody::new(SizeHint::with_exact(0), []);
+            for _ in 0..FRAMES {
+                body.frames.push_back(Ok(Frame::data(body.data(b""))));
+            }
+            let polls = Rc::clone(&body.polls);
+            let recycled = Rc::clone(&body.recycled);
+            let wakes = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut context = Context::from_waker(&waker);
+            {
+                let mut collecting = pin!(collect(&mut body, 0));
+                assert!(collecting.as_mut().poll(&mut context).is_pending());
+                assert!(polls.get() > 0 && polls.get() < FRAMES);
+                assert_eq!(recycled.get(), polls.get());
+                assert!(wakes.0.load(Ordering::Relaxed) > 0);
+            }
+            assert_eq!(body.frames.len(), FRAMES - polls.get());
             assert_eq!(recycled.get(), polls.get());
-            assert!(wakes.0.load(Ordering::Relaxed) > 0);
-        }
-        assert_eq!(body.frames.len(), 128 - polls.get());
-        assert_eq!(recycled.get(), polls.get());
+        });
     }
 }

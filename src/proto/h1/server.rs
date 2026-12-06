@@ -12,7 +12,7 @@ use crate::{
     body::{Body, Incoming, SizeHint, TrailerHint, incoming::IncomingProducer},
     connection::{ConnectionOutcome, ConnectionParts},
     error::{Error, ErrorDetail, ErrorKind, LimitKind, TimeoutPhase},
-    future::{Race, WorkBudget, cancellable_wait, race},
+    future::{Race, cancellable_wait, race},
     io::{
         recv::{ReadStatus, RecvBuffer},
         send::write_all,
@@ -89,14 +89,13 @@ where
     let mut buffer = RecvBuffer::new(config.h1.preferred_read, config.h1.max_retained)?;
     let mut parser = HeadParser::<RequestRole>::request(config.h1.head)
         .with_preserved_header_case(config.h1.preserve_header_case);
-    let mut budget = WorkBudget::new();
     // Graceful idle-read cancellation must leave transport shutdown usable.
     let idle_read = CancellationSource::new();
 
     let mut can_recover = true;
     let mut exchanges = crate::trace::Exchanges::default();
     'connection: loop {
-        budget.step().await;
+        karmaio::runtime::coop::consume_budget().await;
 
         if connection.stopping() {
             break;

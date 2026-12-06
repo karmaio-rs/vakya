@@ -1,5 +1,4 @@
 use super::{Body, Frame, SizeHint, TrailerHint, frame::Kind};
-use crate::future::WorkBudget;
 use karmaio::{buf::IoBuf, stream::Stream};
 
 /// A native body backed by a Karmaio stream of fallible frames.
@@ -143,9 +142,8 @@ impl<B: Body> Stream for BodyDataStream<B> {
     type Item = Result<B::Data, B::Error>;
 
     async fn next(&mut self) -> Option<Self::Item> {
-        let mut budget = WorkBudget::new();
         loop {
-            budget.step().await;
+            karmaio::runtime::coop::consume_budget().await;
             match self.frames.next().await? {
                 Ok(frame) => match frame.kind {
                     Kind::Data(data) => return Some(Ok(data)),

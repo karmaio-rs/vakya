@@ -6,7 +6,7 @@ use super::{
 use crate::{
     body::{Body, Frame, Incoming, SizeHint, TrailerHint, incoming::IncomingProducer, pipe::OfferError},
     error::{Error, ErrorDetail, ErrorKind, TimeoutPhase},
-    future::{Race, WorkBudget, cancellable_wait, race},
+    future::{Race, cancellable_wait, race},
     io::{
         recv::{ReadStatus, RecvBuffer},
         send::{write_all, write_coalesced},
@@ -73,9 +73,8 @@ pub(super) async fn receive_body_configured<R: karmaio::io::AsyncRead>(
 ) -> (ReceiveEnd, RecvBuffer) {
     let abandonment = CancellationSource::new();
     let mut eof = false;
-    let mut work = WorkBudget::new();
     loop {
-        work.step().await;
+        karmaio::runtime::coop::consume_budget().await;
         if decoder.is_complete() {
             producer.close();
             return (ReceiveEnd::Complete, buffer);
@@ -253,7 +252,6 @@ pub(super) async fn send_body<W: AsyncWrite, B: Body>(
     cancellation: Option<CancellationToken>,
 ) -> Result<(), SendBodyError<B::Error>> {
     let mut finished = false;
-    let mut work = WorkBudget::new();
     let mut pending_output = false;
     loop {
         let next = {
@@ -261,7 +259,7 @@ pub(super) async fn send_body<W: AsyncWrite, B: Body>(
             // fairness wait so ready producers cannot strand buffered output.
             let mut next = pin!(cancellable_wait(
                 async {
-                    work.step().await;
+                    karmaio::runtime::coop::consume_budget().await;
                     body.next_frame().await
                 },
                 cancellation
@@ -834,7 +832,8 @@ mod tests {
     #[test]
     fn ready_frames_batch_but_fairness_suspension_flushes_output() {
         karmaio::Runtime::new().unwrap().block_on(async {
-            for count in [1, 128] {
+            // 300 ready frames exceed one poll's cooperative budget.
+            for count in [1, 300] {
                 let output = Rc::new(std::cell::RefCell::new(BufferedOutput::default()));
                 let mut writer = BufferedWriter(output.clone());
                 let mut body = TestBody {
@@ -852,14 +851,28 @@ mod tests {
                     assert!(matches!(first, Poll::Ready(Ok(_))));
                     assert_eq!(output.borrow().flushes, 0);
                 } else {
+                    // Budget exhaustion suspends the sender before it finishes,
+                    // and buffered output becomes visible while it is suspended
+                    // rather than only when the whole body has been sent.
                     assert!(first.is_pending());
-                    {
-                        let output = output.borrow();
-                        assert!(!output.visible.is_empty() && output.visible.len() < count as usize);
-                        assert!(output.visible.iter().all(|&byte| byte == b'x'));
-                        assert!(output.flushes > 0 && output.flushes < output.visible.len());
+                    let mut flushed_while_suspended = false;
+                    loop {
+                        {
+                            let output = output.borrow();
+                            assert!(output.visible.iter().all(|&byte| byte == b'x'));
+                            flushed_while_suspended |= !output.visible.is_empty() && output.visible.len() < count as usize;
+                        }
+                        // Resume on a later runtime turn, with a fresh budget.
+                        karmaio::runtime::yield_now().await;
+                        if let Poll::Ready(result) = poll(send.as_mut()) {
+                            result.unwrap();
+                            break;
+                        }
                     }
-                    send.await.unwrap();
+                    assert!(flushed_while_suspended);
+                    // The caller owns the final flush.
+                    let output = output.borrow();
+                    assert_eq!(output.visible.len() + output.staged.len(), count as usize);
                 }
             }
         });

@@ -21,7 +21,7 @@ use crate::{
     },
     connection::{ConnectionOutcome, ConnectionParts},
     error::{Error, ErrorDetail, ErrorKind, TimeoutPhase},
-    future::{Race, WorkBudget, cancellable_wait, race},
+    future::{Race, cancellable_wait, race},
     io::{
         recv::{ReadStatus, RecvBuffer},
         send::write_all,
@@ -103,14 +103,13 @@ where
         timeout: config.h1.write_progress_timeout,
     };
     let mut buffer = RecvBuffer::new(config.h1.preferred_read, config.h1.max_retained)?;
-    let mut budget = WorkBudget::new();
     let mut parser = HeadParser::<ResponseRole>::response(config.h1.head)
         .with_preserved_header_case(config.h1.preserve_header_case);
 
     let mut can_recover = true;
     let mut exchanges = crate::trace::Exchanges::default();
     while let Some(job) = requests.next().await {
-        budget.step().await;
+        karmaio::runtime::coop::consume_budget().await;
         let Job {
             request,
             response,

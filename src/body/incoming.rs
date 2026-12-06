@@ -89,9 +89,8 @@ impl Incoming {
         let deadline = std::time::Instant::now().checked_add(self.drain.timeout);
         let drain = async {
             let mut remaining = max_payload_bytes;
-            let mut budget = crate::future::WorkBudget::new();
             while let Some(frame) = self.next_frame().await? {
-                budget.step().await;
+                karmaio::runtime::coop::consume_budget().await;
                 if let Ok(data) = frame.into_data() {
                     remaining = remaining.checked_sub(data.len() as u64).ok_or_else(|| {
                         Error::new(ErrorKind::Limit, "body drain payload limit exceeded")

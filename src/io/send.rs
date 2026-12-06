@@ -1,4 +1,3 @@
-use crate::future::WorkBudget;
 use karmaio::{
     buf::{BufResult, IoBuf, IoBufExt, IoVectoredBuf},
     io::AsyncWrite,
@@ -44,7 +43,7 @@ where
 }
 
 // Adapted from Karmaio's owned write-all loops: keep its slice types, add a
-// cooperative budget and pre-submission cancellation checks, and use the same
+// cooperative-budget yield point and pre-submission cancellation checks, and use the same
 // zero/over-report validation for both scalar and vectored writes.
 async fn write_scalar<W: AsyncWrite, B: IoBuf>(
     writer: &mut W,
@@ -53,9 +52,12 @@ async fn write_scalar<W: AsyncWrite, B: IoBuf>(
 ) -> BufResult<usize, B> {
     let length = buffer.as_init().len();
     let mut written = 0;
-    let mut budget = WorkBudget::new();
     while written < length {
-        budget.step().await;
+        // The first write is the operation itself; only retries after a
+        // partial write spend budget, so a ready producer stays the yield point.
+        if written > 0 {
+            karmaio::runtime::coop::consume_budget().await;
+        }
         if cancellation.is_some_and(|token| token.is_cancel_requested()) {
             return BufResult(Err(operation_canceled()), buffer);
         }
@@ -88,9 +90,12 @@ async fn write_vectors<W: AsyncWrite, V: IoVectoredBuf>(
         );
     };
     let mut written = 0;
-    let mut budget = WorkBudget::new();
     while written < length {
-        budget.step().await;
+        // The first write is the operation itself; only retries after a
+        // partial write spend budget, so a ready producer stays the yield point.
+        if written > 0 {
+            karmaio::runtime::coop::consume_budget().await;
+        }
         if cancellation.is_some_and(|token| token.is_cancel_requested()) {
             return BufResult(Err(operation_canceled()), buffers);
         }
@@ -390,7 +395,8 @@ mod tests {
             for vectored in [false, true] {
                 let source = CancellationSource::new();
                 let (mut writer, output) = crate::test_transport::ObservedWriter::limited(1);
-                let bytes = Bytes::from(vec![0; 100]);
+                // More single-byte writes than one poll's cooperative budget.
+                let bytes = Bytes::from(vec![0; 300]);
                 {
                     let mut future = pin!(async {
                         if vectored {
@@ -403,13 +409,12 @@ mod tests {
                     assert!(future.as_mut().poll(&mut cx).is_pending());
                     // This fixture completes exactly one byte per submission.
                     let submitted = output.borrow().len();
-                    assert!(submitted > 0 && submitted < 100);
+                    assert!(submitted > 0 && submitted < 300);
                     source.cancel();
-                    let Poll::Ready(result) = future.as_mut().poll(&mut cx) else {
-                        panic!("canceled retry did not complete")
-                    };
+                    // Resume on a later runtime turn, with a fresh budget.
+                    let result = future.await;
                     assert!(is_operation_canceled(result.0.as_ref().unwrap_err()));
-                    assert_eq!(result.1.len(), 100);
+                    assert_eq!(result.1.len(), 300);
                     assert_eq!(output.borrow().len(), submitted);
                 }
             }
