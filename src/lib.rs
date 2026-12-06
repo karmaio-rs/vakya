@@ -10,7 +10,8 @@
 //! features (`client`, `server`) are independent: enable at least one of each
 //! to get connection drivers, for example `features = ["http1", "server"]`.
 //! `tls` adds supplied-TLS-stream integration without selecting a role,
-//! crypto provider, or trust store. `fs` adds supplied-file streaming bodies.
+//! crypto provider, or trust store; Rustls then supports TLS 1.3 only, and
+//! `tls12` adds TLS 1.2. `fs` adds supplied-file streaming bodies.
 //! `tracing` observes lifecycle events, and `full` enables everything.
 //!
 //! # Execution and ownership

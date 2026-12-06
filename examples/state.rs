@@ -16,7 +16,7 @@ use vakya::{
 #[karmaio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = SocketAddr::from(([127, 0, 0, 1], 3000));
-    let listener = karmaio::net::tcp::TcpListener::bind(addr)?;
+    let listener = karmaio::net::tcp::TcpListener::bind(addr).await?;
     println!("Listening on http://{addr}");
 
     let counter = Rc::new(Cell::new(0usize));

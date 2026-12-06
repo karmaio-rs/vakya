@@ -3,7 +3,9 @@
 //! Applications configure Rustls providers, certificates, trust, peer names,
 //! and ALPN, then perform the TLS handshake through Karmaio. Vakya's HTTP/1
 //! TLS constructors accept absent ALPN or `http/1.1` and use portable decrypted
-//! reads. This feature does not select a crypto provider or trust store.
+//! reads. This feature does not select a crypto provider or trust store: pass
+//! one to `builder_with_provider`, for example from `rustls-graviola` or
+//! Rustls with `aws-lc-rs`. Only TLS 1.3 is enabled unless `tls12` is too.
 //!
 //! A typed CONNECT handoff can be passed directly through Karmaio TLS and back
 //! into Vakya. The application supplies the configured connector and drives

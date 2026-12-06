@@ -112,7 +112,7 @@ mod tests {
         use karmaio::{net::tcp::TcpListener, runtime::CancellationSource};
         use std::io::Write;
         karmaio::Runtime::new().unwrap().block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (stream, _) = listener.accept().await.unwrap();
             let (mut reader, _writer) = stream.into_split();

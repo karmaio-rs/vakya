@@ -27,13 +27,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(std::fs::read(
         args.next().ok_or(usage)?,
     )?));
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls_graviola::default_provider()))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(vec![certificate], key)?;
     config.alpn_protocols = vec![HTTP_11_ALPN.to_vec()];
 
-    let listener = karmaio::net::tcp::TcpListener::bind(address)?;
+    let listener = karmaio::net::tcp::TcpListener::bind(address).await?;
     let acceptor = karmaio::tls::TlsAcceptor::new(Arc::new(config));
     println!("Listening for TLS connections on {}", listener.local_addr()?);
 

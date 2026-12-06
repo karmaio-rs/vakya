@@ -34,7 +34,7 @@ async fn gateway(mut req: Request<Incoming>, out_addr: SocketAddr) -> Result<Res
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let in_addr = SocketAddr::from(([127, 0, 0, 1], 3001));
     let out_addr = SocketAddr::from(([127, 0, 0, 1], 3000));
-    let listener = karmaio::net::tcp::TcpListener::bind(in_addr)?;
+    let listener = karmaio::net::tcp::TcpListener::bind(in_addr).await?;
     println!("Listening on http://{in_addr}");
     println!("Proxying on http://{out_addr}");
 

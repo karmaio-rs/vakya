@@ -481,9 +481,7 @@ fn supplied_tcp_handoff_leaves_both_transports_open_for_application_io() {
     karmaio::Runtime::new().unwrap().block_on(async {
         karmaio::time::timeout(std::time::Duration::from_secs(5), async {
             for tunnel in [false, true] {
-                let listener =
-                    karmaio::net::tcp::TcpListener::bind("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
-                        .unwrap();
+                let listener = karmaio::net::tcp::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let (connected, accepted) = pair(
                     karmaio::net::tcp::TcpStream::connect(listener.local_addr().unwrap()),
                     listener.accept(),
@@ -507,7 +505,7 @@ fn supplied_tcp_handoff_leaves_both_transports_open_for_application_io() {
                     client.read_exact(Vec::with_capacity(4)),
                 )
                 .await;
-                assert_eq!(sent.into_parts().0.unwrap(), 4);
+                sent.into_parts().0.unwrap();
                 let (result, bytes) = read.into_parts();
                 assert_eq!(result.unwrap(), 4);
                 assert_eq!(bytes, b"ping");
@@ -516,7 +514,7 @@ fn supplied_tcp_handoff_leaves_both_transports_open_for_application_io() {
                     server.read_exact(Vec::with_capacity(4)),
                 )
                 .await;
-                assert_eq!(sent.into_parts().0.unwrap(), 4);
+                sent.into_parts().0.unwrap();
                 let (result, bytes) = read.into_parts();
                 assert_eq!(result.unwrap(), 4);
                 assert_eq!(bytes, b"pong");

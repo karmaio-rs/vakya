@@ -453,7 +453,7 @@ async fn read_vectored_prefixed<R: AsyncRead, V: IoVectoredBufMut>(
     // SAFETY: the loop initialized exactly the aggregate prefix of `count`
     // bytes in collection order, without an outstanding transport operation.
     unsafe {
-        buffers.set_len(count);
+        buffers.set_init(count);
     }
     prefix.advance(count);
     BufResult(Ok(count), buffers)

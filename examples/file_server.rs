@@ -14,7 +14,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args_os().nth(1).ok_or("provide a file to serve")?;
     let file = karmaio::fs::File::open(path).await?;
     let address = SocketAddr::from(([127, 0, 0, 1], 3000));
-    let listener = karmaio::net::tcp::TcpListener::bind(address)?;
+    let listener = karmaio::net::tcp::TcpListener::bind(address).await?;
     println!("Serving the supplied file at http://{address}");
     loop {
         let (stream, _) = listener.accept().await?;

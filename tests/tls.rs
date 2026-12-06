@@ -1,4 +1,9 @@
-#![cfg(all(feature = "tls", feature = "client", feature = "server"))]
+#![cfg(all(
+    feature = "tls",
+    feature = "client",
+    feature = "server",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod support;
 use bytes::Bytes;
 use karmaio::{
@@ -49,7 +54,7 @@ fn decode_hex(input: &str) -> Vec<u8> {
 }
 
 fn configs(alpn: Option<&[u8]>) -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls_graviola::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(rustls::pki_types::CertificateDer::from(decode_hex(include_str!(
@@ -89,7 +94,7 @@ async fn connected_with<I: AsyncRead + AsyncWrite>(
     wrap: impl FnOnce(TcpStream) -> I,
 ) -> (ClientTlsStream<I>, ServerTlsStream<TcpStream>) {
     let (client, server) = configs(alpn);
-    let listener = TcpListener::bind("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let accept = spawn_local(async move {
         let (socket, _) = listener.accept().await.unwrap();
@@ -437,7 +442,7 @@ fn tls_protocol_failure_retains_the_original_rustls_source() {
 #[test]
 fn connect_tunnel_supports_tls_and_a_nested_http_connection() {
     karmaio::Runtime::new().unwrap().block_on(async {
-        let listener = TcpListener::bind("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (client, accepted) = pair(TcpStream::connect(listener.local_addr().unwrap()), listener.accept()).await;
         let server = Server::new().serve_connection(
             accepted.unwrap().0,

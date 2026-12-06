@@ -343,9 +343,7 @@ fn supplied_tcp_continue_supports_demand_before_and_after_service_return() {
     karmaio::Runtime::new().unwrap().block_on(async {
         karmaio::time::timeout(Duration::from_secs(5), async {
             for consume_first in [false, true] {
-                let listener =
-                    karmaio::net::tcp::TcpListener::bind("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
-                        .unwrap();
+                let listener = karmaio::net::tcp::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let (connected, accepted) = pair(
                     karmaio::net::tcp::TcpStream::connect(listener.local_addr().unwrap()),
                     listener.accept(),

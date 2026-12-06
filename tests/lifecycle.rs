@@ -139,7 +139,7 @@ fn tcp_head_and_demanded_body_timeouts_cancel_real_reads() {
     use std::{io::Write, time::Duration};
     karmaio::Runtime::new().unwrap().block_on(async {
         for body in [false, true] {
-            let listener = TcpListener::bind("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (stream, _) = listener.accept().await.unwrap();
             if body {
@@ -278,8 +278,7 @@ fn write_timeout_recovers_payload_before_recycling() {
 #[test]
 fn server_graceful_cancels_idle_read_without_calling_service() {
     karmaio::Runtime::new().unwrap().block_on(async {
-        let listener =
-            karmaio::net::tcp::TcpListener::bind("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()).unwrap();
+        let listener = karmaio::net::tcp::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         let service = service_fn(async |_: Request<Incoming>| {
@@ -322,8 +321,7 @@ fn head_deadline_does_not_reset_on_incremental_progress() {
 fn drain_deadline_abandons_and_settles_a_stalled_tcp_body() {
     use std::io::Write;
     karmaio::Runtime::new().unwrap().block_on(async {
-        let listener =
-            karmaio::net::tcp::TcpListener::bind("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()).unwrap();
+        let listener = karmaio::net::tcp::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         peer.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n").unwrap();

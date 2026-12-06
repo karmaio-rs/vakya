@@ -26,7 +26,7 @@ async fn early_hints(_request: Request<Incoming>, mut context: RequestContext) -
 #[karmaio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = SocketAddr::from(([127, 0, 0, 1], 3000));
-    let listener = karmaio::net::tcp::TcpListener::bind(addr)?;
+    let listener = karmaio::net::tcp::TcpListener::bind(addr).await?;
     println!("Listening on http://{addr}");
 
     loop {

@@ -601,8 +601,7 @@ fn send_failure_settles_submitted_read_and_preserves_its_source() {
 fn supplied_tcp_duplex_echo_keeps_upload_alive_after_final_response() {
     karmaio::Runtime::new().unwrap().block_on(async {
         karmaio::time::timeout(std::time::Duration::from_secs(5), async {
-            let listener =
-                karmaio::net::tcp::TcpListener::bind("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()).unwrap();
+            let listener = karmaio::net::tcp::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let (connected, accepted) = pair(
                 karmaio::net::tcp::TcpStream::connect(listener.local_addr().unwrap()),
                 listener.accept(),

@@ -34,7 +34,7 @@ async fn echo(request: Request<Incoming>) -> Result<Response<EchoBody>, Infallib
 #[karmaio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = SocketAddr::from(([127, 0, 0, 1], 3000));
-    let listener = karmaio::net::tcp::TcpListener::bind(address)?;
+    let listener = karmaio::net::tcp::TcpListener::bind(address).await?;
     println!("Listening on http://{address}");
     loop {
         let (stream, _) = listener.accept().await?;

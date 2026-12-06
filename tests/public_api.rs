@@ -1,4 +1,4 @@
-use karmaio::io::Stream;
+use karmaio::stream::Stream;
 use std::{cell::Cell, collections::VecDeque, rc::Rc};
 use vakya::{
     HeaderMap, HeaderValue,

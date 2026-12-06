@@ -35,10 +35,11 @@ No Vakya features are enabled by default:
 | `http1` | HTTP/1 protocol implementation and connection types |
 | `client` | Client APIs for each enabled protocol |
 | `server` | Server APIs for each enabled protocol |
-| `tls` | Integration with established Karmaio Rustls streams |
+| `tls` | Integration with established Karmaio Rustls streams (TLS 1.3 only; bring your own Rustls crypto provider) |
+| `tls12` | `tls`, plus TLS 1.2 support in Rustls |
 | `tracing` | Connection and exchange instrumentation |
 | `fs` | Streaming bodies over supplied Karmaio files |
-| `full` | `http1`, `client`, `server`, `tls`, `tracing`, and `fs` |
+| `full` | `http1`, `client`, `server`, `tls`, `tls12`, `tracing`, and `fs` |
 
 See the [API documentation](https://docs.rs/vakya) for the complete public surface.
 

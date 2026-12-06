@@ -1,7 +1,7 @@
 //! Native body composition, Karmaio streams, and optional local erasure.
 //!
 //! Run with `cargo run --example body_utilities`.
-use karmaio::io::Stream;
+use karmaio::stream::Stream;
 use std::{cell::Cell, collections::VecDeque, convert::Infallible};
 use vakya::{
     HeaderMap, HeaderValue, Response,

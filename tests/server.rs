@@ -399,8 +399,7 @@ fn invalid_local_framing_fails_before_response_bytes_are_written() {
 fn supplied_tcp_connection_serves_a_complete_exchange() {
     use std::io::{Read, Write};
     karmaio::Runtime::new().unwrap().block_on(async {
-        let listener =
-            karmaio::net::tcp::TcpListener::bind("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()).unwrap();
+        let listener = karmaio::net::tcp::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let peer = std::thread::spawn(move || {
             let mut socket = std::net::TcpStream::connect(address).unwrap();

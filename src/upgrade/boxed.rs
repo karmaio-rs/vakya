@@ -2,7 +2,7 @@
 // The buffer allocation remains the caller's. Only its owned value, iterator,
 // and operation future are boxed; no intermediate payload storage is used.
 use karmaio::{
-    buf::{BufResult, IoBuf, IoBufMut, IoVectoredBuf, IoVectoredBufMut, SetLen},
+    buf::{BufResult, IoBuf, IoBufMut, IoVectoredBuf, IoVectoredBufMut},
     io::{AsyncRead, AsyncWrite},
 };
 use std::{any::Any, fmt, future::Future, io, mem::MaybeUninit, pin::Pin};
@@ -37,12 +37,30 @@ impl<V: IoVectoredBuf> OwnedVector for V {
         Box::new(self.iter_slice())
     }
 }
-trait OwnedVectorMut: OwnedVector + SetLen {
+trait OwnedVectorMut: OwnedVector {
     fn uninit_slices(&mut self) -> Box<dyn Iterator<Item = &mut [MaybeUninit<u8>]> + '_>;
+    /// # Safety
+    ///
+    /// Has the contract of [`IoVectoredBufMut::set_region_init`].
+    unsafe fn region_init(&mut self, index: usize, len: usize);
+    /// # Safety
+    ///
+    /// Has the contract of [`IoVectoredBufMut::set_init`].
+    unsafe fn init(&mut self, len: usize);
 }
 impl<V: IoVectoredBufMut> OwnedVectorMut for V {
     fn uninit_slices(&mut self) -> Box<dyn Iterator<Item = &mut [MaybeUninit<u8>]> + '_> {
         Box::new(self.iter_uninit_slice())
+    }
+    unsafe fn region_init(&mut self, index: usize, len: usize) {
+        // SAFETY: forwarded unchanged from the caller, who upholds the
+        // `set_region_init` contract for this same collection.
+        unsafe { self.set_region_init(index, len) }
+    }
+    unsafe fn init(&mut self, len: usize) {
+        // SAFETY: forwarded unchanged from the caller, who upholds the
+        // `set_init` contract for this same collection.
+        unsafe { self.set_init(len) }
     }
 }
 struct Vector(Box<dyn OwnedVector>);
@@ -64,13 +82,17 @@ impl IoVectoredBufMut for VectorMut {
     fn iter_uninit_slice(&mut self) -> impl Iterator<Item = &mut [MaybeUninit<u8>]> {
         self.0.uninit_slices()
     }
-}
-impl SetLen for VectorMut {
     #[inline]
-    unsafe fn set_len(&mut self, len: usize) {
+    unsafe fn set_region_init(&mut self, index: usize, len: usize) {
+        // SAFETY: the caller initialized the named region's prefix of the
+        // unchanged collection. Erasure does not alter region order or length.
+        unsafe { self.0.region_init(index, len) }
+    }
+    #[inline]
+    unsafe fn set_init(&mut self, len: usize) {
         // SAFETY: the caller initialized the same aggregate prefix exposed by
         // the unchanged collection. Erasure does not alter capacity or order.
-        unsafe { self.0.set_len(len) }
+        unsafe { self.0.init(len) }
     }
 }
 
@@ -219,7 +241,10 @@ mod tests {
     use super::*;
     use crate::test_transport::{Gate, ReadStep, Reader, WriteStep, Writer};
     use bytes::Bytes;
-    use karmaio::runtime::{CancellationSource, FutureExt};
+    use karmaio::{
+        buf::SetLen,
+        runtime::{CancellationSource, FutureExt},
+    };
     use std::{
         rc::Rc,
         task::{Context, Poll, Waker},

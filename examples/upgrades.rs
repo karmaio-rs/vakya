@@ -117,7 +117,7 @@ async fn client_upgrade_request(addr: SocketAddr) -> Result<()> {
 
 #[karmaio::main]
 async fn main() -> Result<()> {
-    let listener = karmaio::net::tcp::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let listener = karmaio::net::tcp::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
     let addr = listener.local_addr()?;
 
     karmaio::runtime::spawn_local(async move {

@@ -1,6 +1,6 @@
 use super::{Body, Frame, SizeHint, TrailerHint, frame::Kind};
 use crate::future::WorkBudget;
-use karmaio::{buf::IoBuf, io::Stream};
+use karmaio::{buf::IoBuf, stream::Stream};
 
 /// A native body backed by a Karmaio stream of fallible frames.
 ///

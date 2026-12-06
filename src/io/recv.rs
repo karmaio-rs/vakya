@@ -238,7 +238,6 @@ impl RecvBuffer {
     }
 }
 
-
 /// Managed receives of at most `1 / COPY_BREAK_DIVISOR` of the requested
 /// length are copied rather than taken out of the pool, like a NIC driver's
 /// receive copybreak: a small copy is cheaper than refilling the pool slot and
@@ -403,7 +402,7 @@ mod tests {
         net::{split::OwnedReadHalf, tcp::TcpListener, tcp::TcpStream},
     };
     #[cfg(target_os = "linux")]
-    use std::{io::Write, net::SocketAddr, thread};
+    use std::{io::Write, thread};
 
     #[cfg(target_os = "linux")]
     async fn managed_read(buffer: &mut RecvBuffer, reader: &mut OwnedReadHalf<TcpStream>) -> Result<ReadStatus, Error> {
@@ -434,7 +433,7 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                let listener = TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let (mut reader, writer) = connected(&listener, b"HEADbodyNEXT").await;
                 let mut buffer = RecvBuffer::new(16, 16).unwrap();
                 assert_eq!(
@@ -477,7 +476,7 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                let listener = TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let (mut reader, writer) = connected(&listener, b"abcdefghijklmnopqrstuvwx").await;
                 let mut buffer = RecvBuffer::new(8, 8).unwrap();
                 let mut retained: Vec<Bytes> = Vec::new();
@@ -502,7 +501,7 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                let listener = TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let (mut reader, _writer) = connected(&listener, b"payload").await;
                 let mut buffer = RecvBuffer::new(16, 16).unwrap();
                 assert_eq!(
