@@ -12,7 +12,7 @@ use crate::{
     body::{Body, Incoming, SizeHint, TrailerHint, incoming::IncomingProducer},
     connection::{ConnectionOutcome, ConnectionParts},
     error::{Error, ErrorDetail, ErrorKind, LimitKind, TimeoutPhase},
-    future::{Race, cancellable_wait, race},
+    future::{Race, abandon_on_cancel, cancellable_wait, race},
     io::{
         recv::{ReadStatus, RecvBuffer},
         send::write_all,
@@ -457,7 +457,7 @@ where
     S: HttpService<ResBody = B>,
     S::Error: std::error::Error + 'static,
 {
-    let mut call = pin!(cancellable_wait(HttpService::call(service, request, context), Some(source.token())));
+    let mut call = pin!(abandon_on_cancel(HttpService::call(service, request, context), Some(source.token())));
     let mut heads = pin!(write_informationals(transmit, informationals, version, config, source));
     match race(call.as_mut(), heads.as_mut()).await {
         Race::First(result) => {

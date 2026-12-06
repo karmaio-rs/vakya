@@ -6,7 +6,7 @@ use super::{
 use crate::{
     body::{Body, Frame, Incoming, SizeHint, TrailerHint, incoming::IncomingProducer, pipe::OfferError},
     error::{Error, ErrorDetail, ErrorKind, TimeoutPhase},
-    future::{Race, cancellable_wait, race},
+    future::{Race, abandon_on_cancel, cancellable_wait, race},
     io::{
         recv::{ReadStatus, RecvBuffer},
         send::{write_all, write_coalesced},
@@ -257,7 +257,7 @@ pub(super) async fn send_body<W: AsyncWrite, B: Body>(
         let next = {
             // Retain this exact producer future across flushing. Include the
             // fairness wait so ready producers cannot strand buffered output.
-            let mut next = pin!(cancellable_wait(
+            let mut next = pin!(abandon_on_cancel(
                 async {
                     karmaio::runtime::coop::consume_budget().await;
                     body.next_frame().await
