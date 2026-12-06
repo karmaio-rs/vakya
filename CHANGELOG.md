@@ -17,6 +17,7 @@ The project follows [Semantic Versioning](https://semver.org/). During the `0.1.
 - HTTP/1 submits a message head together with its first ready body frame, and the final chunk together with the chunked terminator, so a small response or request takes one vectored write instead of two or three.
 
 - Ready body frames and partial-write retries yield through Karmaio's per-task cooperative budget, shared with Karmaio's channels and locks, instead of a private per-loop counter.
+- Vakya enables Karmaio's `sync` feature. Connection shutdown wakes every waiting reservation and the driver through a Karmaio `Notify`, rather than one remembered waker that relayed the wake-up.
 - **Breaking:** requires Karmaio 0.2 and Rustls 0.23.48.
 - **Breaking:** `tls` no longer selects Rustls's `ring` provider or enables TLS 1.2, following Karmaio 0.2. Pass a crypto provider to `builder_with_provider`, for example from `rustls-graviola` or Rustls with `aws-lc-rs`, and enable the new `tls12` feature for TLS 1.2. `full` includes `tls12`.
 - **Breaking:** `client` and `server` no longer enable `http1`. Enable a protocol and a role together, for example `features = ["http1", "server"]`; a role without a protocol is a compile error.

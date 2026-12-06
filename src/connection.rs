@@ -157,9 +157,10 @@ struct ControlState {
     trace: crate::trace::Scope,
     shutdown: std::cell::Cell<Shutdown>,
     recover_transport: std::cell::Cell<bool>,
-    driver: std::cell::RefCell<Option<std::task::Waker>>,
-    admission: std::cell::RefCell<Option<std::task::Waker>>,
-    idle: std::cell::RefCell<Option<std::task::Waker>>,
+    /// Notified on every shutdown transition. Waiters create `notified()`
+    /// before checking `shutdown`, so a transition between the check and the
+    /// wait is not lost.
+    changed: karmaio::sync::local::Notify,
 }
 
 /// Control handles request monotonic shutdown transitions. The driver escalates
@@ -241,71 +242,50 @@ impl ConnectionControl {
     }
 
     fn wake(&self) {
-        for slot in [&self.shared.driver, &self.shared.admission, &self.shared.idle] {
-            let wake = slot.borrow_mut().take();
-            if let Some(wake) = wake {
-                wake.wake();
-            }
-        }
+        self.shared.changed.notify_waiters();
     }
 
     pub(crate) fn stopping(&self) -> bool {
         self.shared.shutdown.get() != Shutdown::Running
     }
 
+    /// Returns a wait for the next shutdown transition. Create it before
+    /// checking [`Self::stopping`], then await it if the check was negative.
+    /// Once stopping, the connection never runs again.
     #[cfg(feature = "client")]
-    pub(crate) fn admission_waker(&self, waker: &std::task::Waker) {
-        self.shared.admission.borrow_mut().replace(waker.clone());
+    pub(crate) fn changed(&self) -> karmaio::sync::local::Notified<'_> {
+        self.shared.changed.notified()
     }
 
     #[cfg(feature = "server")]
     pub(crate) async fn stopped(&self) {
-        std::future::poll_fn(|cx| {
+        loop {
+            let changed = self.shared.changed.notified();
             if self.stopping() {
-                return std::task::Poll::Ready(());
+                return;
             }
-            self.shared.idle.borrow_mut().replace(cx.waker().clone());
-            std::task::Poll::Pending
-        })
-        .await
+            changed.await;
+        }
     }
 
     async fn abort_requested(&self) -> ErrorKind {
-        use std::{future::poll_fn, task::Poll};
+        use crate::future::{Race, race};
         loop {
-            let deadline = poll_fn(|cx| {
-                self.shared.driver.borrow_mut().replace(cx.waker().clone());
-                match self.shared.shutdown.get() {
-                    Shutdown::Aborted => Poll::Ready(None),
-                    Shutdown::Graceful {
-                        deadline: Some(deadline),
-                    } => Poll::Ready(Some(deadline)),
-                    Shutdown::Running | Shutdown::Graceful { deadline: None } => Poll::Pending,
+            let changed = std::pin::pin!(self.shared.changed.notified());
+            let deadline = match self.shared.shutdown.get() {
+                Shutdown::Aborted => return ErrorKind::Canceled,
+                Shutdown::Graceful {
+                    deadline: Some(deadline),
+                } => deadline,
+                Shutdown::Running | Shutdown::Graceful { deadline: None } => {
+                    changed.await;
+                    continue;
                 }
-            })
-            .await;
-
-            let Some(deadline) = deadline else {
-                return ErrorKind::Canceled;
             };
-
-            let mut timer = std::pin::pin!(karmaio::time::sleep_until(deadline));
-
-            let changed = poll_fn(|cx| {
-                self.shared.driver.borrow_mut().replace(cx.waker().clone());
-                if self.shared.shutdown.get()
-                    != (Shutdown::Graceful {
-                        deadline: Some(deadline),
-                    })
-                {
-                    return Poll::Ready(true);
-                }
-                use std::future::Future;
-                timer.as_mut().poll(cx).map(|()| false)
-            })
-            .await;
-
-            if !changed {
+            // A transition wins a simultaneous deadline: an abort or an
+            // earlier deadline is re-read before escalating.
+            let timer = std::pin::pin!(karmaio::time::sleep_until(deadline));
+            if let Race::Second(()) = race(changed, timer).await {
                 self.shared.shutdown.set(Shutdown::Aborted);
                 self.wake();
                 return ErrorKind::Timeout;

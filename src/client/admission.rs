@@ -7,13 +7,15 @@ use crate::{
     error::{BusyReason, Error, ErrorDetail, ErrorKind},
     upgrade::PendingUpgrade,
 };
+use karmaio::sync::local::Notified;
 use std::{
     cell::RefCell,
     collections::VecDeque,
     fmt,
-    future::poll_fn,
+    future::{Future, poll_fn},
+    pin::{Pin, pin},
     rc::Rc,
-    task::{Poll, Waker},
+    task::{Context, Poll, Waker},
 };
 
 // This state is allocated once per connection. Keeping the queued request
@@ -185,14 +187,13 @@ impl<B> SendRequest<B> {
             shared: &self.shared,
             id: None,
         };
+        // Every waiter observes shutdown itself; created before the first check.
+        let control = self.shared.borrow().control.clone();
+        let mut stopping = pin!(control.changed());
 
         poll_fn(|cx| {
             let mut state = wait.shared.borrow_mut();
             if state.stopped() {
-                // One waiter may hold the control wake-up; pass closure on to the rest.
-                let wakers = state.take_waiter_wakers();
-                drop(state);
-                wakers.into_iter().for_each(Waker::wake);
                 return Poll::Ready(Err(closed()));
             }
 
@@ -225,8 +226,8 @@ impl<B> SendRequest<B> {
             if let Some(waiter) = state.waiters.iter_mut().find(|waiter| waiter.id == id) {
                 waiter.waker = Some(cx.waker().clone());
             }
-            state.control.admission_waker(cx.waker());
-            Poll::Pending
+            drop(state);
+            poll_stopping(stopping.as_mut(), cx)
         })
         .await
     }
@@ -444,6 +445,8 @@ pub(crate) fn channel<B>(control: crate::connection::ConnectionControl) -> (Send
 
 impl<B> Receiver<B> {
     pub(crate) async fn next(&mut self) -> Option<Job<B>> {
+        let control = self.shared.borrow().control.clone();
+        let mut stopping = pin!(control.changed());
         poll_fn(|cx| {
             let mut state = self.shared.borrow_mut();
             if let Some(job) = state.admission.take_job() {
@@ -454,10 +457,9 @@ impl<B> Receiver<B> {
                 return Poll::Ready(None);
             }
 
-            state.control.admission_waker(cx.waker());
             state.driver = Some(cx.waker().clone());
-
-            Poll::Pending
+            drop(state);
+            poll_stopping(stopping.as_mut(), cx)
         })
         .await
     }
@@ -502,6 +504,16 @@ fn release<B>(shared: &RefCell<State<B>>) {
     };
     wake_one(waiter);
     wake_one(driver);
+}
+
+/// Registers for the next shutdown transition and reports `Pending`. The
+/// caller has just seen the connection running, so a completed wait means a
+/// transition raced the check: ask to be polled again to observe it.
+fn poll_stopping<T>(stopping: Pin<&mut Notified<'_>>, cx: &mut Context<'_>) -> Poll<T> {
+    if stopping.poll(cx).is_ready() {
+        cx.waker().wake_by_ref();
+    }
+    Poll::Pending
 }
 
 fn wake_one(waker: Option<Waker>) {
@@ -550,19 +562,16 @@ mod tests {
             assert!(first.as_mut().poll(&mut Context::from_waker(&wakers[0])).is_pending());
             assert!(second.as_mut().poll(&mut Context::from_waker(&wakers[1])).is_pending());
 
-            // The control handle holds only the latest registration.
+            // Each reservation observes shutdown itself; none relies on another.
             control.graceful_shutdown();
-            assert_eq!(counts[0].0.load(Ordering::Relaxed), 0);
-            assert_eq!(counts[1].0.load(Ordering::Relaxed), 1);
-            let Poll::Ready(Err(error)) = second.as_mut().poll(&mut Context::from_waker(&wakers[1])) else {
-                panic!("stopped admission must fail the reservation");
-            };
-            assert_eq!(error.kind(), ErrorKind::Closed);
             assert_eq!(counts[0].0.load(Ordering::Relaxed), 1);
-            assert!(matches!(
-                first.as_mut().poll(&mut Context::from_waker(&wakers[0])),
-                Poll::Ready(Err(_))
-            ));
+            assert_eq!(counts[1].0.load(Ordering::Relaxed), 1);
+            for (future, waker) in [(second.as_mut(), &wakers[1]), (first.as_mut(), &wakers[0])] {
+                let Poll::Ready(Err(error)) = future.poll(&mut Context::from_waker(waker)) else {
+                    panic!("stopped admission must fail the reservation");
+                };
+                assert_eq!(error.kind(), ErrorKind::Closed);
+            }
         });
     }
 }
