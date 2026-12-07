@@ -14,10 +14,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use karmaio::runtime::{CancellationSource, CancellationToken, TaskTracker};
 use vakya::{
     Request, Response,
     body::{Full, Incoming},
+    connection::GracefulShutdown,
     server::conn::http1::Builder,
     service::service_fn,
 };
@@ -36,8 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = karmaio::net::tcp::TcpListener::bind(addr).await?;
     println!("Listening on http://{addr}; press Ctrl-C to shut down");
 
-    let shutdown = CancellationSource::new();
-    let tracker = TaskTracker::new();
+    let graceful = GracefulShutdown::new();
     let mut ctrl_c = pin!(karmaio::signal::ctrl_c()?);
     loop {
         // Ctrl-C is polled first. Dropping a pending accept on shutdown is fine:
@@ -47,36 +46,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = ctrl_c.as_mut() => break,
             accepted = listener.accept() => {
                 let (socket, remote) = accepted?;
-                tracker.spawn(serve(socket, remote, shutdown.token()));
+                let connection = Builder::new().serve_connection(socket, service_fn(hello));
+                // The watched future joins the group now and drives the
+                // connection on its own task.
+                let watched = graceful.watch(connection);
+                karmaio::runtime::spawn_local(async move {
+                    match watched.await {
+                        Ok(_) => println!("{remote}: connection closed"),
+                        Err(error) => println!("{remote}: connection ended with {error}"),
+                    }
+                });
             }
         }
     }
 
-    println!("shutting down {} connection(s)", tracker.len());
-    shutdown.cancel();
-    tracker.close();
-    tracker.wait().await;
+    println!("shutting down {} connection(s)", graceful.count());
+    // Stop admitting requests on every connection, and abort whatever is
+    // still running once the grace period ends.
+    graceful.shutdown_with_deadline(Instant::now() + GRACE).await;
     println!("all connections finished");
     Ok(())
-}
-
-async fn serve(socket: karmaio::net::tcp::TcpStream, remote: SocketAddr, shutdown: CancellationToken) {
-    let connection = Builder::new().serve_connection(socket, service_fn(hello));
-    let control = connection.control();
-    // The connection future is pinned outside `select!`, so the shutdown
-    // branch winning does not drop it: it keeps running below.
-    let mut run = pin!(connection.run());
-    let result = karmaio::select! {
-        result = run.as_mut() => result,
-        _ = shutdown.cancelled() => {
-            // Stop admitting requests, and abort whatever is still running
-            // once the grace period ends.
-            control.graceful_shutdown_with_deadline(Instant::now() + GRACE);
-            run.await
-        }
-    };
-    match result {
-        Ok(_) => println!("{remote}: connection closed"),
-        Err(error) => println!("{remote}: connection ended with {error}"),
-    }
 }

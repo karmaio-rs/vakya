@@ -5,7 +5,7 @@ use karmaio::stream::Stream;
 use std::{cell::Cell, collections::VecDeque, convert::Infallible};
 use vakya::{
     HeaderMap, HeaderValue, Response,
-    body::{Body, BodyExt, BoxBody, Frame, Full, ReaderBody, StreamBody, TrailerHint},
+    body::{Body, BodyExt, BoxBody, Frame, Full, ReaderBody, StreamBody, TrailerHint, channel},
 };
 
 struct Chunks(VecDeque<Vec<u8>>);
@@ -73,6 +73,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     reader.recycle(first);
     let collected = reader.collect(6).await?;
     assert_eq!(collected.as_ref(), b"der");
+
+    // A bounded channel lets another local task produce the body. The sender
+    // waits while two frames are queued, and recycled buffers come back to it.
+    let (mut sender, body) = channel::<Vec<u8>, Infallible>(2);
+    let producer = karmaio::runtime::spawn_local(async move {
+        for word in ["one ", "two ", "three"] {
+            let mut buffer = sender.take_recycled().unwrap_or_default();
+            buffer.clear();
+            buffer.extend_from_slice(word.as_bytes());
+            if sender.send_data(buffer).await.is_err() {
+                return;
+            }
+        }
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-words", HeaderValue::from_static("3"));
+        let _ = sender.send_trailers(trailers).await;
+    });
+    let collected = body.collect(64).await?;
+    assert_eq!(collected.as_ref(), b"one two three");
+    assert_eq!(collected.trailers().unwrap()["x-words"], "3");
+    producer.await?;
 
     for streaming in [false, true] {
         let response = Response::new(response_body(streaming));

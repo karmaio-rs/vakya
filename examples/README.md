@@ -28,9 +28,11 @@ Pass program arguments after `--`. Applications own listening, dialing, name res
 
 * [`gateway`](gateway.rs) - A reverse proxy that forwards to the `hello` service above.
 
-* [`graceful_shutdown`](graceful_shutdown.rs) - A server that times out incoming connections and shuts them down through `connection.control()`.
+* [`graceful_shutdown`](graceful_shutdown.rs) - A server that drains every connection on Ctrl-C through a `GracefulShutdown` group, aborting connections still busy after a grace period.
 
 * [`http_proxy`](http_proxy.rs) - A simple HTTP proxy that forwards ordinary requests and tunnels `CONNECT`.
+
+* [`multi_server`](multi_server.rs) - A server that listens on two different ports, a different `Service` per port, sharing one runtime thread.
 
 * [`params`](params.rs) - A server that accepts a form with a name and a number, checks that the fields are present, and validates the input.
 

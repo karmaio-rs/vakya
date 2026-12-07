@@ -77,6 +77,10 @@ name = "http_proxy"
 required-features = ["http1", "client", "server"]
 
 [[example]]
+name = "multi_server"
+required-features = ["http1", "server"]
+
+[[example]]
 name = "params"
 required-features = ["http1", "server"]
 
