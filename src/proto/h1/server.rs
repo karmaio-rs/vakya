@@ -6,7 +6,6 @@ use super::{
     encode::{BodyEncoder, BodyMetadata, prepare_response_head},
     exchange::{ActivityEnd, ExchangePolicy, Outcome},
     head::{HeadError, HeadParser, RequestHead, RequestRole, ValidatedRequestHead},
-    header_case::HeaderCaseMap,
 };
 use crate::{
     body::{Body, Incoming, SizeHint, TrailerHint, incoming::IncomingProducer},
@@ -101,12 +100,23 @@ where
             break;
         }
 
-        let deadline = crate::io::deadline::after(config.h1.head_timeout);
+        // The connection idles until the next request's first byte arrives,
+        // then the head budget starts. Buffered pipelined input starts it now.
+        let mut receiving_head = !buffer.bytes().is_empty();
+        let mut deadline = crate::io::deadline::after(if receiving_head {
+            config.h1.head_timeout
+        } else {
+            config.idle_timeout
+        });
 
         let head = loop {
             if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-                return Err(Error::new(ErrorKind::Timeout, "HTTP head deadline exceeded")
-                    .with_detail(ErrorDetail::Timeout(TimeoutPhase::Head)));
+                if !receiving_head {
+                    break 'connection;
+                }
+                let failure = Error::new(ErrorKind::Timeout, "HTTP head deadline exceeded")
+                    .with_detail(ErrorDetail::Timeout(TimeoutPhase::Head));
+                return Err(reply_and_close(&mut writer, StatusCode::REQUEST_TIMEOUT, failure, &config, shutdown).await);
             }
 
             match parser.head_len(buffer.bytes()) {
@@ -147,7 +157,24 @@ where
 
                     buffer = returned;
 
-                    if result? == ReadStatus::Eof {
+                    let status = match result {
+                        Ok(status) => Some(status),
+                        // An expired idle wait closes cleanly, unless input
+                        // arrived as it expired; that input starts a head.
+                        Err(error) if error.kind() == ErrorKind::Timeout && !receiving_head => {
+                            if buffer.bytes().is_empty() {
+                                break 'connection;
+                            }
+                            None
+                        }
+                        Err(error) if error.kind() == ErrorKind::Timeout => {
+                            let status = StatusCode::REQUEST_TIMEOUT;
+                            return Err(reply_and_close(&mut writer, status, error, &config, shutdown).await);
+                        }
+                        Err(error) => return Err(error),
+                    };
+
+                    if status == Some(ReadStatus::Eof) {
                         if !buffer.bytes().is_empty() {
                             return Err(Error::new(
                                 ErrorKind::InvalidMessage,
@@ -155,6 +182,11 @@ where
                             ));
                         }
                         break 'connection;
+                    }
+
+                    if !receiving_head && !buffer.bytes().is_empty() {
+                        receiving_head = true;
+                        deadline = crate::io::deadline::after(config.h1.head_timeout);
                     }
                 }
             }
@@ -522,12 +554,11 @@ async fn write_informationals<W: AsyncWrite>(
                     .with_detail(ErrorDetail::OutgoingLimit(LimitKind::InformationalResponses)));
             }
             let (parts, ()) = response.into_parts();
-            let original_case = parts.extensions.get::<HeaderCaseMap>();
             let head = prepare_response_head(
                 parts.status,
                 parts.version,
                 parts.headers,
-                original_case,
+                Some(&parts.extensions),
                 BodyMetadata {
                     size: SizeHint::with_exact(0),
                     trailers: TrailerHint::None,
@@ -607,12 +638,11 @@ where
         size: body.size_hint(),
         trailers: body.trailer_hint(),
     };
-    let original_case = parts.extensions.get::<HeaderCaseMap>();
     let plan = prepare_response_head(
         parts.status,
         version,
         parts.headers,
-        original_case,
+        Some(&parts.extensions),
         metadata,
         state.method(),
         encoding,
@@ -655,7 +685,19 @@ async fn reply_illegal_head<W: AsyncWrite>(
         HeadError::Limit(_) => StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
         _ => StatusCode::BAD_REQUEST,
     };
-    let failure = Error::from(error);
+    reply_and_close(writer, status, Error::from(error), config, shutdown).await
+}
+
+/// Writes a bodyless `status` response with `Connection: close` when automatic
+/// error responses are enabled, shuts the transport down, and returns `failure`.
+/// Write failures are ignored: the original failure is what the driver reports.
+async fn reply_and_close<W: AsyncWrite>(
+    writer: &mut W,
+    status: StatusCode,
+    failure: Error,
+    config: &ServerConfig,
+    shutdown: &CancellationSource,
+) -> Error {
     if !config.auto_error_response {
         return failure;
     }

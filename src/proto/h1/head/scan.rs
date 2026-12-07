@@ -2,6 +2,7 @@
 //! All lifetime-erased httparse workspace slots remain in this module.
 use super::super::header_case::HeaderCaseMap;
 use super::{HeadError, HeadLimit, HeadLimits, RequestHead, ResponseHead};
+use crate::ext::ReasonPhrase;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version};
 use std::{marker::PhantomData, mem::MaybeUninit, slice};
@@ -254,11 +255,17 @@ fn build_shared_response_head(
         return Err(HeadError::InvalidStatus);
     }
     let status = StatusCode::from_u16(code).map_err(|_| HeadError::InvalidStatus)?;
+    // httparse reports a missing or non-ASCII phrase as empty; neither is recorded.
+    let reason = response
+        .reason
+        .filter(|reason| !reason.is_empty() && Some(*reason) != status.canonical_reason())
+        .map(|reason| ReasonPhrase::from_parsed(input.slice_ref(reason.as_bytes())));
     let (headers, header_case) = shared_headers(response.headers, input, preserve_header_case)?;
 
     Ok(ResponseHead {
         version,
         status,
+        reason,
         headers,
         header_case,
     })

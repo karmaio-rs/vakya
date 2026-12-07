@@ -12,8 +12,11 @@ The project follows [Semantic Versioning](https://semver.org/). During the `0.1.
 - HTTP/1 builders have a `managed_receive` setting, on by default, that lets connections wait for input with Karmaio managed receives where the transport supports them.
 - `RequestContext::into_parts` separates a `RequestControl` (close and informational responses) from an `UpgradeSlot`, so each can be handed to different code.
 - `body::channel` creates a bounded `Sender` and `ChannelBody` pair for producing a body from other local code, with trailers, abort, and buffer recycling back to the sender. Dropping the sender without `finish` or `send_trailers` fails the body instead of ending it early.
+- `ext::ReasonPhrase` (with the `http1` feature) carries non-canonical HTTP/1 reason phrases. Clients record a received phrase that differs from the canonical one, and servers write a phrase found in a response's extensions, so forwarded responses keep their status line.
 - `BodyExt::with_computed_trailers` appends trailing fields from a future that runs after the payload ends, for example a checksum gathered while streaming. The future is kept across canceled frame waits.
 - `BodyExt::inspect_err` observes body errors without changing them, frames, metadata, or recycling.
+- The HTTP/1 server builder has an `idle_timeout` setting, 60 seconds by default, bounding the wait for the first byte of each request, including the keep-alive wait between requests. Expiry closes the connection cleanly instead of reporting an error.
+- HTTP/1 servers send `408 Request Timeout` before closing when `head_timeout` expires with a request head partly received. `auto_error_response(false)` disables it, as for 400 and 431.
 
 ### Changed
 
@@ -34,6 +37,7 @@ The project follows [Semantic Versioning](https://semver.org/). During the `0.1.
 - **Breaking:** `SizeHint::with_bounds` returns `Option<SizeHint>` instead of a `LocalMessage` error.
 - **Breaking:** removed `BusyReason::ReservationWaiter`; reservations no longer fail while another waits.
 - **Breaking:** `TlsInfo::alpn_protocol` returns the negotiated identifier borrowed from the value (`Option<&[u8]>`) rather than a `'static` slice.
+- **Breaking:** the HTTP/1 server's `head_timeout` starts at a request head's first byte instead of when the driver begins waiting, so it no longer includes idle keep-alive time; use `idle_timeout` for that.
 - **Breaking:** HTTP/1 builder setters are infallible and return `&mut Self`. Zero limits and reversed read-buffer limits panic; timeouts too large to represent as a deadline never elapse.
 
 ## [0.1.0-alpha.1] - 2026-09-18

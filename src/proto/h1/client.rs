@@ -526,6 +526,9 @@ async fn receive<R: karmaio::io::AsyncRead>(
                         if let Some(header_case) = head.head.header_case {
                             message.extensions_mut().insert(header_case);
                         }
+                        if let Some(reason) = head.head.reason {
+                            message.extensions_mut().insert(reason);
+                        }
                         *message.status_mut() = head.head.status;
                         *message.version_mut() = head.head.version;
                         *message.headers_mut() = head.head.headers;
@@ -577,6 +580,9 @@ async fn receive<R: karmaio::io::AsyncRead>(
     }
     if let Some(header_case) = head.head.header_case {
         message.extensions_mut().insert(header_case);
+    }
+    if let Some(reason) = head.head.reason {
+        message.extensions_mut().insert(reason);
     }
     *message.status_mut() = head.head.status;
     *message.version_mut() = head.head.version;

@@ -5,6 +5,7 @@ use super::{
     header_case::HeaderCaseMap,
 };
 use crate::body::{SizeHint, TrailerHint};
+use crate::ext::ReasonPhrase;
 use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind};
 use bytes::Bytes;
 use http::{
@@ -177,11 +178,13 @@ pub(super) fn encode_response_head(
     prepare_response_head(status, version, headers, None, metadata, request_method, config)
 }
 
+/// Encodes a response head. `extensions` supplies the optional
+/// [`HeaderCaseMap`] and [`ReasonPhrase`] of the outgoing response.
 pub(super) fn prepare_response_head(
     status: StatusCode,
     version: Version,
     mut headers: HeaderMap,
-    original_case: Option<&HeaderCaseMap>,
+    extensions: Option<&http::Extensions>,
     metadata: BodyMetadata,
     request_method: &Method,
     config: EncodeConfig,
@@ -190,6 +193,7 @@ pub(super) fn prepare_response_head(
     let validated = ResponseHead {
         version,
         status,
+        reason: None,
         headers,
         header_case: None,
     }
@@ -199,8 +203,14 @@ pub(super) fn prepare_response_head(
         return Err(EncodeError::InvalidFraming);
     }
 
+    let original_case = extensions.and_then(|extensions| extensions.get::<HeaderCaseMap>());
+    let reason = extensions.and_then(|extensions| extensions.get::<ReasonPhrase>());
+    let reason = reason.map_or_else(
+        || status.canonical_reason().unwrap_or("").as_bytes(),
+        ReasonPhrase::as_bytes,
+    );
     // "HTTP/1.1 " + status + " " + reason + CRLF.
-    let start_line = 15 + status.canonical_reason().map_or(0, str::len);
+    let start_line = 15 + reason.len();
     let mut writer = BoundedWriter::with_estimate(
         config.max_head_bytes,
         start_line + fields_len(&validated.head.headers),
@@ -209,7 +219,7 @@ pub(super) fn prepare_response_head(
     writer.push(b" ")?;
     writer.push(status.as_str().as_bytes())?;
     writer.push(b" ")?;
-    writer.push(status.canonical_reason().unwrap_or("").as_bytes())?;
+    writer.push(reason)?;
     writer.push(b"\r\n")?;
     write_headers(
         &mut writer,

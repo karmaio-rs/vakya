@@ -3,6 +3,7 @@ mod scan;
 mod validate;
 
 use super::header_case::HeaderCaseMap;
+use crate::ext::ReasonPhrase;
 use super::{BodyMode, Expectation, Persistence, TargetForm, UpgradeKind};
 use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind};
 use http::{HeaderMap, Method, StatusCode, Uri, Version};
@@ -96,6 +97,8 @@ pub(super) struct RequestHead {
 pub(super) struct ResponseHead {
     pub(super) version: Version,
     pub(super) status: StatusCode,
+    /// A received non-canonical reason phrase. Encoding takes it separately.
+    pub(super) reason: Option<ReasonPhrase>,
     pub(super) headers: HeaderMap,
     pub(super) header_case: Option<HeaderCaseMap>,
 }

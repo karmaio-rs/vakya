@@ -59,6 +59,43 @@ fn http10_expectation_and_upgrade_reach_service_without_informational_or_handoff
 }
 
 #[test]
+fn response_reason_phrase_extension_replaces_the_canonical_phrase() {
+    use vakya::{StatusCode, ext::ReasonPhrase};
+
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let service = with_context(async |_request, mut context| {
+            let mut hints = Response::new(());
+            *hints.status_mut() = StatusCode::EARLY_HINTS;
+            hints.extensions_mut().insert(ReasonPhrase::from_static(b"Hints Ahead"));
+            context.send_informational(hints).await.unwrap();
+
+            let mut response = Response::new(Empty::new());
+            *response.status_mut() = StatusCode::from_u16(299).unwrap();
+            response
+                .extensions_mut()
+                .insert(ReasonPhrase::try_from("All Good").unwrap());
+            Ok::<_, Infallible>(response)
+        });
+        let (writer, bytes) = ObservedWriter::new();
+        Builder::new()
+            .auto_date(false)
+            .serve_connection(
+                (
+                    reader(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"),
+                    writer,
+                ),
+                service,
+            )
+            .run()
+            .await
+            .unwrap();
+        let wire = output(&bytes);
+        assert!(wire.starts_with("HTTP/1.1 103 Hints Ahead\r\n"), "{wire}");
+        assert!(wire.contains("\r\n\r\nHTTP/1.1 299 All Good\r\n"), "{wire}");
+    });
+}
+
+#[test]
 fn keep_alive_preserves_buffered_requests_and_borrowed_local_service() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let calls = Cell::new(0);
@@ -571,4 +608,101 @@ fn illegal_request_heads_reject_admission_and_send_errors_unless_disabled() {
             }
         }
     });
+}
+
+/// Serves one TCP connection while `peer` drives the client side on a thread.
+fn serve_tcp<T: Send + 'static>(
+    configure: impl FnOnce(&mut Builder),
+    peer: impl FnOnce(std::net::TcpStream) -> T + Send + 'static,
+) -> (
+    Result<vakya::connection::ConnectionOutcome<impl Sized, impl Sized>, Error>,
+    T,
+) {
+    karmaio::Runtime::new().unwrap().block_on(async move {
+        let listener = karmaio::net::tcp::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || peer(std::net::TcpStream::connect(address).unwrap()));
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut builder = Builder::new();
+        builder.auto_date(false);
+        configure(&mut builder);
+        let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Empty::new())));
+        let result = builder.serve_connection(stream, service).run().await;
+        (result, peer.join().unwrap())
+    })
+}
+
+fn read_to_end(mut stream: std::net::TcpStream) -> String {
+    use std::io::Read;
+    let mut output = String::new();
+    stream.read_to_string(&mut output).unwrap();
+    output
+}
+
+#[test]
+fn expired_idle_timeout_closes_the_connection_cleanly() {
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    let (result, wire) = serve_tcp(
+        |builder| {
+            builder.idle_timeout(Some(Duration::from_millis(20)));
+        },
+        read_to_end,
+    );
+    assert!(matches!(result.unwrap(), vakya::connection::ConnectionOutcome::Closed));
+    assert_eq!(wire, "", "an idle close sends no response");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn head_timeout_starts_at_the_first_byte_not_during_idle() {
+    use std::{io::Write, time::Duration};
+    let (result, wire) = serve_tcp(
+        |builder| {
+            builder
+                .idle_timeout(Some(Duration::from_secs(10)))
+                .head_timeout(Some(Duration::from_millis(50)));
+        },
+        |mut stream| {
+            // Idle for longer than the head budget before sending a prompt head.
+            std::thread::sleep(Duration::from_millis(150));
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            read_to_end(stream)
+        },
+    );
+    result.unwrap();
+    assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"), "{wire}");
+}
+
+#[test]
+fn trickled_head_gets_408_and_fails_with_a_head_timeout() {
+    use std::{io::Write, time::Duration};
+    for auto_error_response in [true, false] {
+        let (result, wire) = serve_tcp(
+            move |builder| {
+                builder
+                    .idle_timeout(Some(Duration::from_secs(10)))
+                    .head_timeout(Some(Duration::from_millis(30)))
+                    .auto_error_response(auto_error_response);
+            },
+            |mut stream| {
+                stream.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+                read_to_end(stream)
+            },
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Timeout);
+        assert_eq!(
+            error.detail(),
+            Some(vakya::error::ErrorDetail::Timeout(vakya::error::TimeoutPhase::Head))
+        );
+        if auto_error_response {
+            assert!(wire.starts_with("HTTP/1.1 408 Request Timeout\r\n"), "{wire}");
+            assert!(wire.contains("connection: close\r\n"), "{wire}");
+        } else {
+            assert_eq!(wire, "");
+        }
+    }
 }

@@ -106,6 +106,77 @@ fn preserved_response_header_case_is_reused_when_forwarded() {
 }
 
 #[test]
+fn non_canonical_reason_phrases_are_recorded_on_responses() {
+    use vakya::ext::ReasonPhrase;
+
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let input = Reader::new(
+            [
+                &b"HTTP/1.1 200 Fine By Me\r\nContent-Length: 0\r\n\r\n"[..],
+                b"HTTP/1.1 299 Custom\r\nContent-Length: 0\r\n\r\n",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+                b"HTTP/1.1 204\r\nConnection: close\r\n\r\n",
+            ]
+            .map(|step| ReadStep::Data(Bytes::from_static(step))),
+        );
+        let (writer, _) = ObservedWriter::new();
+        let (sender, driver) = Builder::new().handshake((input, writer));
+        let app = async {
+            let mut phrases = Vec::new();
+            for _ in 0..4 {
+                let response = sender.send_request(request(Empty::new())).await.unwrap();
+                phrases.push(
+                    response
+                        .extensions()
+                        .get::<ReasonPhrase>()
+                        .map(|phrase| phrase.as_bytes().to_vec()),
+                );
+                response.into_body().collect(0).await.unwrap();
+            }
+            phrases
+        };
+        let (result, phrases) = pair(driver.run(), app).await;
+        result.unwrap();
+        assert_eq!(
+            phrases,
+            [Some(b"Fine By Me".to_vec()), Some(b"Custom".to_vec()), None, None]
+        );
+    });
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn forwarded_reason_phrase_is_written_by_the_server() {
+    use vakya::{body::Incoming, server::conn::http1::Builder as ServerBuilder, service::service_fn};
+
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let upstream = reader(b"HTTP/1.1 418 Short And Stout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let (writer, _) = ObservedWriter::new();
+        let (sender, driver) = Builder::new().handshake((upstream, writer));
+        let service = service_fn(async |_request: vakya::Request<Incoming>| {
+            let (parts, body) = sender.send_request(request(Empty::new())).await.unwrap().into_parts();
+            body.collect(0).await.unwrap();
+            Ok::<_, Infallible>(Response::from_parts(parts, Empty::new()))
+        });
+        let (downstream, bytes) = ObservedWriter::new();
+        let server = ServerBuilder::new()
+            .auto_date(false)
+            .serve_connection(
+                (
+                    reader(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"),
+                    downstream,
+                ),
+                service,
+            )
+            .run();
+        let (client, server) = pair(driver.run(), server).await;
+        client.unwrap();
+        server.unwrap();
+        assert!(output(&bytes).starts_with("HTTP/1.1 418 Short And Stout\r\n"));
+    });
+}
+
+#[test]
 fn title_case_headers_applies_to_generated_fields_and_trailers() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let input = reader(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");

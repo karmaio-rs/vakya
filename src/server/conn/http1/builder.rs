@@ -23,11 +23,30 @@ impl Builder {
 
     crate::proto::h1::config::shared_builder_setters!();
 
-    /// Set the total deadline for a request head, including idle keep-alive.
-    /// Defaults to 30 seconds; `None` disables it. Incremental bytes do not
-    /// reset this budget. The clock starts when the driver awaits the head.
-    /// Zero is an immediately expired budget; a duration too large to
-    /// represent as a deadline never elapses.
+    /// Set how long a connection may wait for the first byte of a request.
+    ///
+    /// This bounds the wait for the first request on a new connection and the
+    /// keep-alive wait between requests. When it expires the connection closes
+    /// cleanly, like a peer EOF between requests, and `run()` returns success.
+    /// Once a byte arrives, [`Self::head_timeout`] applies instead.
+    /// Defaults to 60 seconds; `None` disables it. Zero is an immediately
+    /// expired budget; a duration too large to represent as a deadline never
+    /// elapses.
+    pub fn idle_timeout(&mut self, timeout: Option<std::time::Duration>) -> &mut Self {
+        self.config.idle_timeout = timeout;
+        self
+    }
+
+    /// Set the total deadline for receiving a request head, starting at its first byte.
+    ///
+    /// Idle time before the first byte is bounded by [`Self::idle_timeout`]
+    /// instead. Incremental bytes do not reset this budget, which bounds peers
+    /// that trickle a head slowly. Pipelined input already buffered starts the
+    /// budget as soon as the previous exchange ends. Expiry sends 408 Request
+    /// Timeout when [`Self::auto_error_response`] is enabled, then fails
+    /// `run()` with `Timeout`. Defaults to 30 seconds; `None` disables it. Zero is an
+    /// immediately expired budget; a duration too large to represent as a
+    /// deadline never elapses.
     pub fn head_timeout(&mut self, timeout: Option<std::time::Duration>) -> &mut Self {
         self.config.h1.head_timeout = timeout;
         self
@@ -39,9 +58,12 @@ impl Builder {
         self
     }
 
-    /// Send 400 or 431 before closing when a request head is illegal or exceeds
-    /// configured limits. Defaults to `true`. Partial heads that end at EOF
-    /// still close without a response.
+    /// Send an error response before closing when a request head fails.
+    ///
+    /// Illegal heads get 400, heads that exceed configured limits get 431, and
+    /// heads still incomplete when [`Self::head_timeout`] expires get 408.
+    /// Defaults to `true`. Partial heads that end at EOF, and connections closed
+    /// by [`Self::idle_timeout`], still close without a response.
     pub fn auto_error_response(&mut self, enabled: bool) -> &mut Self {
         self.config.auto_error_response = enabled;
         self
@@ -169,6 +191,15 @@ mod timeout_tests {
     #[test]
     fn head_timeout_defaults_to_thirty_seconds() {
         assert_eq!(Builder::new().config.h1.head_timeout, Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn idle_timeout_defaults_to_sixty_seconds() {
+        let mut builder = Builder::new();
+        assert_eq!(builder.config.idle_timeout, Some(Duration::from_secs(60)));
+        builder.idle_timeout(None);
+        assert_eq!(builder.config.idle_timeout, None);
+        assert_eq!(builder.config.h1.head_timeout, Some(Duration::from_secs(30)));
     }
 
     #[test]
