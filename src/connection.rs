@@ -3,6 +3,10 @@ use crate::error::{Error, ErrorDetail, ErrorKind, TimeoutPhase};
 use crate::upgrade::{UpgradeKind, Upgraded};
 use std::{fmt, future::Future, pin::Pin};
 
+mod graceful;
+
+pub use graceful::{GracefulShutdown, Watcher};
+
 /// Concrete transport halves and unconsumed read-ahead after HTTP settlement.
 /// Recovery avoids local shutdown; it does not promise that the peer kept the
 /// transport open. Received bytes from a canceled idle read are preserved.
