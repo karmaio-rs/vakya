@@ -11,9 +11,13 @@ The project follows [Semantic Versioning](https://semver.org/). During the `0.1.
 - `Connection` implements `IntoFuture`, so a connection can be awaited or spawned directly.
 - HTTP/1 builders have a `managed_receive` setting, on by default, that lets connections wait for input with Karmaio managed receives where the transport supports them.
 - `RequestContext::into_parts` separates a `RequestControl` (close and informational responses) from an `UpgradeSlot`, so each can be handed to different code.
+- `body::channel` creates a bounded `Sender` and `ChannelBody` pair for producing a body from other local code, with trailers, abort, and buffer recycling back to the sender. Dropping the sender without `finish` or `send_trailers` fails the body instead of ending it early.
+- `BodyExt::with_computed_trailers` appends trailing fields from a future that runs after the payload ends, for example a checksum gathered while streaming. The future is kept across canceled frame waits.
+- `BodyExt::inspect_err` observes body errors without changing them, frames, metadata, or recycling.
 
 ### Changed
 
+- `collect` returns a single-frame body without copying when its data type converts to `Bytes` without a copy (`Bytes`, `BytesMut`, `Vec<u8>`, `Box<[u8]>`, `String`, and static slices), including an `Incoming` body received in one frame; that buffer is not returned through `Body::recycle`. To tell, the first frame is held while the next one is awaited, unless the body's size bounds show that more data follows. Multi-frame bodies are copied and recycled as before.
 - HTTP/1 submits a message head together with its first ready body frame, and the final chunk together with the chunked terminator, so a small response or request takes one vectored write instead of two or three.
 
 - Ready body frames and partial-write retries yield through Karmaio's per-task cooperative budget, shared with Karmaio's channels and locks, instead of a private per-loop counter.

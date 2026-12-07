@@ -50,9 +50,12 @@ fn observation_preserves_recycling_and_transformation_relinquishes_it() {
         .map_err(|error| error);
         assert_eq!(body.size_hint().exact(), Some(2));
         assert_eq!(body.trailer_hint(), TrailerHint::None);
-        assert_eq!(BodyExt::collect(&mut body, 2).await.unwrap().as_ref(), &[1, 2]);
+        let data = body.next_frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(data, [1, 2]);
+        body.recycle(data);
+        assert!(body.next_frame().await.unwrap().is_none());
         assert_eq!(observed.get(), 2);
-        assert_eq!(recycled.get(), 1);
+        assert_eq!(recycled.get(), 1, "observation forwards recycling to the producer");
         assert!(body.is_end_stream());
 
         let body = Reusing {
@@ -67,6 +70,7 @@ fn observation_preserves_recycling_and_transformation_relinquishes_it() {
         });
         assert_eq!(body.size_hint(), SizeHint::new());
         assert_eq!(body.trailer_hint(), TrailerHint::MayHave);
+        // Collection shares a single transformed Vec instead of copying it.
         assert_eq!(body.collect(3).await.unwrap().as_ref(), &[3, 4, 5]);
         assert_eq!(recycled.get(), 1);
     });

@@ -1,5 +1,6 @@
 use super::{Body, Frame, SizeHint, TrailerHint};
 use karmaio::buf::IoBuf;
+use std::{fmt, future::Future, pin::Pin};
 
 /// One of two statically dispatched body types.
 ///
@@ -231,6 +232,57 @@ impl<B: Body, F: FnMut(&Frame<B::Data>)> Body for InspectFrame<B, F> {
     }
 }
 
+/// A body that observes errors without changing them.
+///
+/// The observer is called once with each error the inner body returns, for
+/// example to log or count failures. Frames, metadata, and recycling pass
+/// through unchanged.
+#[derive(Clone, Copy, Debug)]
+pub struct InspectError<B, F> {
+    body: B,
+    inspect: F,
+}
+
+impl<B, F> InspectError<B, F> {
+    /// Wraps a body with a synchronous error observer.
+    #[inline]
+    pub const fn new(body: B, inspect: F) -> Self {
+        Self { body, inspect }
+    }
+
+    /// Removes this wrapper and returns the inner body.
+    #[inline]
+    pub fn into_inner(self) -> B {
+        self.body
+    }
+}
+
+impl<B: Body, F: FnMut(&B::Error)> Body for InspectError<B, F> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    async fn next_frame(&mut self) -> Result<Option<Frame<Self::Data>>, Self::Error> {
+        self.body.next_frame().await.inspect_err(&mut self.inspect)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+    #[inline]
+    fn trailer_hint(&self) -> TrailerHint {
+        self.body.trailer_hint()
+    }
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    #[inline]
+    fn recycle(&mut self, data: Self::Data) {
+        self.body.recycle(data);
+    }
+}
+
 /// A body that transforms each frame and invalidates its original metadata.
 ///
 /// The mapping function must preserve valid data/trailer ordering. Size is
@@ -338,15 +390,7 @@ impl<B: Body> Body for WithTrailers<B> {
                 if let super::frame::Kind::Trailers(fields) = &mut frame.kind
                     && let Some(pending) = self.pending.take()
                 {
-                    let mut name = None;
-                    for (next_name, value) in pending {
-                        if next_name.is_some() {
-                            name = next_name;
-                        }
-                        // HeaderMap's owned iterator uses None only for
-                        // subsequent values of the preceding field name.
-                        fields.append(name.as_ref().expect("trailer value has a field name"), value);
-                    }
+                    append_fields(fields, pending);
                 }
                 Ok(Some(frame))
             }
@@ -375,6 +419,139 @@ impl<B: Body> Body for WithTrailers<B> {
         if self.done {
             TrailerHint::None
         } else if self.pending.is_some() {
+            TrailerHint::MayHave
+        } else {
+            self.body.trailer_hint()
+        }
+    }
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        self.done
+    }
+    #[inline]
+    fn recycle(&mut self, data: Self::Data) {
+        self.body.recycle(data);
+    }
+}
+
+/// Appends every value of `extra` to `fields`, preserving duplicates.
+fn append_fields(fields: &mut http::HeaderMap, extra: http::HeaderMap) {
+    let mut name = None;
+    for (next_name, value) in extra {
+        if next_name.is_some() {
+            name = next_name;
+        }
+        // HeaderMap's owned iterator uses None only for subsequent values of
+        // the preceding field name.
+        fields.append(name.as_ref().expect("trailer value has a field name"), value);
+    }
+}
+
+/// A body that appends trailing fields computed after its payload ends.
+///
+/// The future is polled only after the source body ends, so it can read state
+/// gathered while the payload streamed, such as a checksum recorded through
+/// [`super::BodyExt::inspect_frame`]. Its fields are appended to the source's
+/// trailers, or emitted as a trailers frame if the source had none. `Ok(None)`
+/// adds nothing.
+///
+/// The future is boxed once, at construction, and kept across dropped
+/// [`Body::next_frame`] calls, so canceling a frame wait loses no progress.
+/// A source error discards the future without polling it. Payload metadata and
+/// recycling are forwarded.
+pub struct WithComputedTrailers<B, F> {
+    body: B,
+    trailers: Option<Pin<Box<F>>>,
+    /// Source trailers held until the computed fields are merged in.
+    held: Option<http::HeaderMap>,
+    source_done: bool,
+    done: bool,
+}
+
+impl<B, F> WithComputedTrailers<B, F> {
+    /// Attaches a future that computes trailing fields after the payload.
+    pub fn new(body: B, trailers: F) -> Self {
+        Self {
+            body,
+            trailers: Some(Box::pin(trailers)),
+            held: None,
+            source_done: false,
+            done: false,
+        }
+    }
+}
+
+impl<B: fmt::Debug, F> fmt::Debug for WithComputedTrailers<B, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WithComputedTrailers")
+            .field("body", &self.body)
+            .field("pending", &self.trailers.is_some())
+            .field("done", &self.done)
+            .finish()
+    }
+}
+
+impl<B, F> Body for WithComputedTrailers<B, F>
+where
+    B: Body,
+    F: Future<Output = Result<Option<http::HeaderMap>, B::Error>>,
+{
+    type Data = B::Data;
+    type Error = B::Error;
+
+    async fn next_frame(&mut self) -> Result<Option<Frame<Self::Data>>, Self::Error> {
+        if self.done {
+            return Ok(None);
+        }
+        if !self.source_done {
+            match self.body.next_frame().await {
+                Ok(Some(frame)) => match frame.kind {
+                    super::frame::Kind::Trailers(fields) => {
+                        self.held = Some(fields);
+                        self.source_done = true;
+                    }
+                    super::frame::Kind::Data(_) => return Ok(Some(frame)),
+                },
+                Ok(None) => self.source_done = true,
+                Err(error) => {
+                    self.done = true;
+                    self.trailers = None;
+                    self.held = None;
+                    return Err(error);
+                }
+            }
+        }
+
+        let computed = match self.trailers.as_mut() {
+            Some(trailers) => trailers.as_mut().await,
+            None => Ok(None),
+        };
+        self.trailers = None;
+        self.done = true;
+        let held = self.held.take();
+        let fields = match (held, computed?) {
+            (Some(mut fields), Some(extra)) => {
+                append_fields(&mut fields, extra);
+                Some(fields)
+            }
+            (held, extra) => held.or(extra),
+        };
+        Ok(fields.map(Frame::trailers))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        if self.source_done {
+            SizeHint::with_exact(0)
+        } else {
+            self.body.size_hint()
+        }
+    }
+    #[inline]
+    fn trailer_hint(&self) -> TrailerHint {
+        if self.done {
+            TrailerHint::None
+        } else if self.trailers.is_some() || self.held.is_some() {
             TrailerHint::MayHave
         } else {
             self.body.trailer_hint()
@@ -563,5 +740,128 @@ mod tests {
         borrowed.recycle(data);
         assert!(borrowed.is_end_stream());
         assert!(complete(borrowed.next_frame()).unwrap().is_none());
+    }
+
+    fn fields(name: &'static str, value: &'static str) -> http::HeaderMap {
+        let mut fields = http::HeaderMap::new();
+        fields.insert(name, http::HeaderValue::from_static(value));
+        fields
+    }
+
+    #[test]
+    fn test_computed_trailers_run_after_payload_and_follow_the_data() {
+        use super::WithComputedTrailers;
+
+        let recycled = Rc::new(Cell::new(0));
+        let seen = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&seen);
+        let mut body = WithComputedTrailers::new(TestBody::data(b"abc", Rc::clone(&recycled)), async move {
+            Ok(Some(fields(
+                "x-seen",
+                if observed.get() == 3 { "all" } else { "partial" },
+            )))
+        });
+        assert_eq!(body.size_hint(), SizeHint::with_exact(3));
+        assert_eq!(body.trailer_hint(), crate::body::TrailerHint::MayHave);
+
+        let data = complete(body.next_frame()).unwrap().unwrap().into_data().unwrap();
+        seen.set(data.len());
+        body.recycle(data);
+        assert_eq!(recycled.get(), 1);
+
+        let trailers = complete(body.next_frame()).unwrap().unwrap().into_trailers().unwrap();
+        assert_eq!(trailers["x-seen"], "all");
+        assert!(body.is_end_stream());
+        assert_eq!(body.trailer_hint(), crate::body::TrailerHint::None);
+        assert!(complete(body.next_frame()).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_computed_trailers_merge_into_source_trailers() {
+        use super::{WithComputedTrailers, WithTrailers};
+
+        let source = WithTrailers::new(Empty::new(), fields("x-source", "1"));
+        let mut body = WithComputedTrailers::new(source, async { Ok(Some(fields("x-computed", "2"))) });
+        let trailers = complete(body.next_frame()).unwrap().unwrap().into_trailers().unwrap();
+        assert_eq!(trailers["x-source"], "1");
+        assert_eq!(trailers["x-computed"], "2");
+        assert!(complete(body.next_frame()).unwrap().is_none());
+
+        let mut body = WithComputedTrailers::new(Empty::new(), async { Ok(None) });
+        assert!(complete(body.next_frame()).unwrap().is_none());
+        assert!(body.is_end_stream());
+    }
+
+    #[test]
+    fn test_computed_trailers_error_replaces_trailers_and_source_error_skips_future() {
+        use super::WithComputedTrailers;
+
+        let empty = TestBody {
+            state: TestState::Done,
+            length: SizeHint::with_exact(0),
+            recycled: Rc::new(Cell::new(0)),
+        };
+        let mut body = WithComputedTrailers::new(empty, async { Err("checksum failed") });
+        assert_eq!(complete(body.next_frame()).unwrap_err(), "checksum failed");
+        assert!(complete(body.next_frame()).unwrap().is_none());
+
+        let polled = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&polled);
+        let mut body = WithComputedTrailers::new(TestBody::error("source failed"), async move {
+            flag.set(true);
+            Ok(None)
+        });
+        assert_eq!(complete(body.next_frame()).unwrap_err(), "source failed");
+        assert!(complete(body.next_frame()).unwrap().is_none());
+        assert!(!polled.get());
+    }
+
+    #[test]
+    fn test_canceled_trailer_wait_resumes_the_same_future() {
+        use super::WithComputedTrailers;
+
+        let gate = Rc::new(Cell::new(false));
+        let polls = Rc::new(Cell::new(0));
+        let (open, count) = (Rc::clone(&gate), Rc::clone(&polls));
+        let trailers = std::future::poll_fn(move |_| {
+            count.set(count.get() + 1);
+            if open.get() {
+                Poll::Ready(Ok(Some(fields("x-late", "yes"))))
+            } else {
+                Poll::Pending
+            }
+        });
+        let mut body = WithComputedTrailers::new(Empty::new(), trailers);
+        {
+            let mut wait = pin!(body.next_frame());
+            assert!(wait.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        }
+        gate.set(true);
+        let trailers = complete(body.next_frame()).unwrap().unwrap().into_trailers().unwrap();
+        assert_eq!(trailers["x-late"], "yes");
+        assert_eq!(polls.get(), 2);
+    }
+
+    #[test]
+    fn test_inspect_error_observes_errors_and_forwards_recycling() {
+        use super::InspectError;
+
+        let recycled = Rc::new(Cell::new(0));
+        let errors = Cell::new(0);
+        let mut body = InspectError::new(TestBody::data(b"ok", Rc::clone(&recycled)), |_: &&str| {
+            errors.set(errors.get() + 1)
+        });
+        assert_eq!(body.size_hint(), SizeHint::with_exact(2));
+        let data = complete(body.next_frame()).unwrap().unwrap().into_data().unwrap();
+        body.recycle(data);
+        assert_eq!(recycled.get(), 1);
+        assert_eq!(errors.get(), 0);
+
+        let mut body = InspectError::new(TestBody::error("broken"), |error: &&str| {
+            assert_eq!(*error, "broken");
+            errors.set(errors.get() + 1);
+        });
+        assert_eq!(complete(body.next_frame()).unwrap_err(), "broken");
+        assert_eq!(errors.get(), 1);
     }
 }

@@ -1,6 +1,7 @@
 //! Completion-native streaming bodies and payload metadata.
 
 mod boxed;
+mod channel;
 mod collect;
 mod combinator;
 mod exact_length;
@@ -19,8 +20,9 @@ mod stream;
 use karmaio::buf::IoBuf;
 
 pub use boxed::BoxBody;
+pub use channel::{ChannelBody, ChannelError, SendError, Sender, TrySendError, channel};
 pub use collect::{CollectError, Collected, collect};
-pub use combinator::{Either, InspectFrame, MapError, MapFrame, WithTrailers};
+pub use combinator::{Either, InspectError, InspectFrame, MapError, MapFrame, WithComputedTrailers, WithTrailers};
 pub use exact_length::{ExactLength, ExactLengthError};
 #[cfg(feature = "fs")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fs")))]
@@ -203,6 +205,16 @@ pub trait BodyExt: Body {
         MapError::new(self, map)
     }
 
+    /// Observes errors without changing them, frames, metadata, or recycling.
+    #[inline]
+    fn inspect_err<F>(self, inspect: F) -> InspectError<Self, F>
+    where
+        Self: Sized,
+        F: FnMut(&Self::Error),
+    {
+        InspectError::new(self, inspect)
+    }
+
     /// Observes frames without changing metadata or recycling.
     #[inline]
     fn inspect_frame<F>(self, inspect: F) -> InspectFrame<Self, F>
@@ -233,6 +245,46 @@ pub trait BodyExt: Body {
         Self: Sized,
     {
         WithTrailers::new(self, trailers)
+    }
+
+    /// Appends fields computed by `trailers` after the payload ends.
+    ///
+    /// The future runs only once the source body has ended, so it can read
+    /// state gathered while the payload streamed. It returns `Ok(None)` to add
+    /// nothing, or an error to fail the body in place of trailers. The future
+    /// is boxed once. See [`WithComputedTrailers`].
+    ///
+    /// ```
+    /// use std::{cell::Cell, rc::Rc};
+    /// use vakya::{HeaderMap, body::{BodyExt, Full}};
+    ///
+    /// async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    ///     let length = Rc::new(Cell::new(0));
+    ///     let observed = Rc::clone(&length);
+    ///     let body = Full::new(b"payload".to_vec())
+    ///         .inspect_frame(move |frame| {
+    ///             if let Some(data) = frame.data_ref() {
+    ///                 observed.set(observed.get() + data.len());
+    ///             }
+    ///         })
+    ///         .with_computed_trailers(async move {
+    ///             let mut trailers = HeaderMap::new();
+    ///             trailers.insert("x-length", length.get().into());
+    ///             Ok(Some(trailers))
+    ///         });
+    ///
+    ///     let collected = body.collect(64).await?;
+    ///     assert_eq!(collected.trailers().unwrap()["x-length"], "7");
+    ///     Ok(())
+    /// }
+    /// ```
+    #[inline]
+    fn with_computed_trailers<F>(self, trailers: F) -> WithComputedTrailers<Self, F>
+    where
+        Self: Sized,
+        F: std::future::Future<Output = Result<Option<http::HeaderMap>, Self::Error>>,
+    {
+        WithComputedTrailers::new(self, trailers)
     }
 
     /// Converts to a Karmaio frame stream, preserving trailers and errors.
