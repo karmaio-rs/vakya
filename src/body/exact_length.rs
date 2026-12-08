@@ -21,9 +21,8 @@ pub struct ExactLength<B> {
 }
 
 impl<B> ExactLength<B> {
-    /// Attach an exact payload contract and independently supplied trailer policy.
     #[inline]
-    pub const fn new(body: B, bytes: u64, trailer_hint: TrailerHint) -> Self {
+    pub(super) const fn new(body: B, bytes: u64, trailer_hint: TrailerHint) -> Self {
         Self {
             body: Some(body),
             remaining: bytes,
@@ -51,7 +50,7 @@ impl<B: Body> Body for ExactLength<B> {
         let frame = match next {
             Err(error) => {
                 self.done = true;
-                return Err(ExactLengthError::Source(error));
+                return Err(ExactLengthError::Body(error));
             }
             Ok(None) => {
                 self.done = true;
@@ -124,7 +123,7 @@ impl<B: Body> Body for ExactLength<B> {
 #[non_exhaustive]
 pub enum ExactLengthError<E> {
     /// The source body's original error.
-    Source(E),
+    Body(E),
     /// The source ended before supplying all promised payload bytes.
     TooShort {
         /// Payload bytes still required when the source ended.
@@ -147,7 +146,7 @@ pub enum ExactLengthError<E> {
 impl<E> fmt::Display for ExactLengthError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Source(_) => "exact-length body source failed",
+            Self::Body(_) => "exact-length body source failed",
             Self::TooShort { .. } => "body ended before its exact payload length",
             Self::TooLong { .. } => "body exceeded its exact payload length",
             Self::UnexpectedTrailers => "body produced forbidden trailers",
@@ -159,7 +158,7 @@ impl<E> fmt::Display for ExactLengthError<E> {
 impl<E: StdError + 'static> StdError for ExactLengthError<E> {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
-            Self::Source(error) => Some(error),
+            Self::Body(error) => Some(error),
             _ => None,
         }
     }

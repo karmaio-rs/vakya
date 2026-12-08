@@ -67,7 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(bytes, 11);
 
     // Owned readers retain a submitted read if its frame wait is dropped.
-    let mut reader = ReaderBody::with_chunk_size(std::io::Cursor::new(b"reader".to_vec()), 3)?;
+    let mut reader = ReaderBody::new(std::io::Cursor::new(b"reader".to_vec())).with_chunk_size(3);
     let first = reader.next_frame().await?.unwrap().into_data().unwrap();
     assert_eq!(&first[..], b"rea");
     reader.recycle(first);

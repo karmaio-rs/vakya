@@ -14,9 +14,8 @@ pub struct MapData<B, F> {
     done: bool,
 }
 impl<B, F> MapData<B, F> {
-    /// Wrap a body with a synchronous payload transformation.
     #[inline]
-    pub const fn new(body: B, map: F) -> Self {
+    pub(super) const fn new(body: B, map: F) -> Self {
         Self { body, map, done: false }
     }
 }

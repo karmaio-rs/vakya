@@ -5,6 +5,7 @@ use crate::{
     body::{Body, Incoming},
     service::Service,
 };
+use std::rc::Rc;
 
 /// An asynchronous HTTP handler driven by a server connection.
 ///
@@ -98,6 +99,32 @@ where
     }
 }
 
+/// Implements [`HttpService`] for a shared handle to a [`WithContext`].
+///
+/// A blanket implementation over every handle type would overlap the one for
+/// [`Service`], so each handle is listed here.
+macro_rules! forward_with_context {
+    ($($handle:ty),*) => {
+        $(
+            impl<F, B, E> HttpService for $handle
+            where
+                F: AsyncFn(Request<Incoming>, RequestContext) -> Result<Response<B>, E>,
+                B: Body,
+            {
+                type ResBody = B;
+                type Error = E;
+
+                #[inline]
+                async fn call(&self, request: Request<Incoming>, context: RequestContext) -> Result<Response<B>, E> {
+                    (self.function)(request, context).await
+                }
+            }
+        )*
+    };
+}
+
+forward_with_context!(&WithContext<F>, Box<WithContext<F>>, Rc<WithContext<F>>);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,7 +138,6 @@ mod tests {
         convert::Infallible,
         future::Future,
         pin::pin,
-        rc::Rc,
         task::{Context, Poll, Waker},
     };
 
@@ -147,6 +173,17 @@ mod tests {
                 Poll::Ready(Ok(()))
             ));
         });
+    }
+
+    #[test]
+    fn test_shared_handles_to_context_aware_services_are_http_services() {
+        fn assert_http_service<S: HttpService>(_: &S) {}
+        let service = with_context(async |_request, _context| Ok::<_, Infallible>(Response::new(crate::body::Empty)));
+        assert_http_service(&&service);
+        assert_http_service(&Box::new(service));
+        assert_http_service(&Rc::new(with_context(async |_request, _context| {
+            Ok::<_, Infallible>(Response::new(crate::body::Empty))
+        })));
     }
 
     #[test]

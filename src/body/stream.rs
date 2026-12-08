@@ -85,9 +85,8 @@ pub struct BodyStream<B> {
 }
 
 impl<B> BodyStream<B> {
-    /// Creates a native frame stream without allocating.
     #[inline]
-    pub const fn new(body: B) -> Self {
+    pub(super) const fn new(body: B) -> Self {
         Self { body, done: false }
     }
 
@@ -123,9 +122,8 @@ pub struct BodyDataStream<B> {
 }
 
 impl<B> BodyDataStream<B> {
-    /// Creates a native data stream without allocating.
     #[inline]
-    pub const fn new(body: B) -> Self {
+    pub(super) const fn new(body: B) -> Self {
         Self {
             frames: BodyStream::new(body),
         }

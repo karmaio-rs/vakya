@@ -9,52 +9,11 @@ use std::{
     fmt,
 };
 
-/// Collects remaining body data up to an explicit payload-byte limit.
-///
-/// A body that produces a single data frame is collected without copying when
-/// its buffer converts to [`Bytes`] without copying: `Bytes`, `BytesMut`,
-/// `Vec<u8>`, `Box<[u8]>`, `String`, or a `'static` byte or string slice. The
-/// result then shares that buffer, and it is not returned through
-/// [`Body::recycle`]. Otherwise data is copied into contiguous storage and each
-/// buffer is recycled as soon as it is copied.
-///
-/// To find out whether a frame is the only one, the first such frame is held
-/// while the next frame is awaited, unless the body's size bounds already
-/// show that more data follows. If more data arrives, the held frame is
-/// copied and recycled, and collection continues by copying. At most that one
-/// frame is held across an await, so memory beyond the payload stays within
-/// one producer buffer.
-///
-/// Trailers are retained separately. The byte limit covers payload only, not
-/// the producer's storage or trailer metadata; HTTP receivers enforce their
-/// own trailer limits. Allocation requests stay within the payload limit,
-/// although allocator bookkeeping and rounding are external.
-///
-/// Initial size bounds and trailer capability are validated against produced
-/// frames. A lower bound above the limit rejects the body without polling it.
-/// Collection yields cooperatively between bounded groups of ready frames.
-///
-/// # Errors
-///
-/// Returns a typed error for producer failure, invalid metadata/ordering,
-/// excess payload, overflow, or allocation failure. No further frames are
-/// requested after an error. Any data frame already obtained is recycled.
-///
-/// Dropping the collection future discards the partial result, including a
-/// held frame, and may cancel a pending producer call. It does not promise
-/// that collection can be retried without losing data.
-///
-/// ```
-/// use vakya::body::{Full, collect};
-///
-/// async fn example() -> Result<(), Box<dyn std::error::Error>> {
-///     let mut body = Full::new(b"hello".to_vec());
-///     let collected = collect(&mut body, 5).await?;
-///     assert_eq!(collected.as_ref(), b"hello");
-///     Ok(())
-/// }
-/// ```
-pub async fn collect<B: Body + ?Sized>(body: &mut B, max_bytes: usize) -> Result<Collected, CollectError<B::Error>> {
+/// Implements [`super::BodyExt::collect`], which documents the contract.
+pub(crate) async fn collect<B: Body + ?Sized>(
+    body: &mut B,
+    max_bytes: usize,
+) -> Result<Collected, CollectError<B::Error>> {
     let mut held = None;
     let result = collect_into(body, max_bytes, &mut held).await;
     // Success consumes the held frame; an error returns it to the producer.
@@ -270,6 +229,7 @@ impl AsRef<[u8]> for Collected {
 
 /// An error produced while collecting a bounded body.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum CollectError<E> {
     /// The source body failed while producing its next frame.
     Body(E),

@@ -1,5 +1,5 @@
-use super::{Connection, config::Config};
-use crate::connection::{ConnectionControl, ConnectionOutcome};
+use super::config::Config;
+use crate::connection::{Connection, ConnectionControl, ConnectionOutcome};
 use crate::{body::Body, error::Error, proto::h1::server, server::HttpService};
 use karmaio::io::IntoOwnedSplit;
 use std::future::Future;

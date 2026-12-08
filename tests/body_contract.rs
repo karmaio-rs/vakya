@@ -89,7 +89,7 @@ fn exact_zero_observes_empty_frames_trailers_and_source_failure() {
         assert!(!body.is_end_stream());
         assert!(body.next_frame().await.unwrap().unwrap().data_ref().unwrap().is_empty());
         assert!(body.next_frame().await.unwrap().unwrap().trailers_ref().is_some());
-        assert_eq!(body.next_frame().await.unwrap_err(), ExactLengthError::Source("origin"));
+        assert_eq!(body.next_frame().await.unwrap_err(), ExactLengthError::Body("origin"));
         assert!(body.is_end_stream());
         assert!(body.next_frame().await.unwrap().is_none());
     });
@@ -215,7 +215,7 @@ fn streaming_limit_preserves_source_failure_and_conservative_metadata() {
         assert_eq!(oversized.exact(), None);
         let (source, state) = source([Err("source"), data(b"later")]);
         let mut body = source.limit(u64::MAX);
-        assert_eq!(body.next_frame().await.unwrap_err(), LimitError::Source("source"));
+        assert_eq!(body.next_frame().await.unwrap_err(), LimitError::Body("source"));
         assert!(body.next_frame().await.unwrap().is_none());
         assert_eq!(state.polls.get(), 1);
     });

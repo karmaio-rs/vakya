@@ -80,6 +80,14 @@ pub struct ExchangeCompletion {
     finished: bool,
 }
 
+impl std::fmt::Debug for ExchangeCompletion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExchangeCompletion")
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ExchangeCompletion {
     pub(crate) fn take(control: &Rc<Control>) -> Option<Self> {
         let mut state = control.completion.borrow_mut();

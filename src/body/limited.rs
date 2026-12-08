@@ -18,9 +18,8 @@ pub struct Limited<B> {
     done: bool,
 }
 impl<B> Limited<B> {
-    /// Bound total payload consumption without charging trailers or wire framing.
     #[inline]
-    pub const fn new(body: B, max_bytes: u64) -> Self {
+    pub(super) const fn new(body: B, max_bytes: u64) -> Self {
         Self {
             body: Some(body),
             limit: max_bytes,
@@ -39,7 +38,7 @@ impl<B: Body> Body for Limited<B> {
         let frame = match self.body.as_mut().expect("active limited source").next_frame().await {
             Err(error) => {
                 self.done = true;
-                return Err(LimitError::Source(error));
+                return Err(LimitError::Body(error));
             }
             Ok(None) => {
                 self.done = true;
@@ -103,7 +102,7 @@ impl<B: Body> Body for Limited<B> {
 #[non_exhaustive]
 pub enum LimitError<E> {
     /// The source body's original terminal error.
-    Source(E),
+    Body(E),
     /// A whole frame would exceed the configured total payload allowance.
     LimitExceeded {
         /// Maximum payload bytes accepted by this wrapper.
@@ -113,7 +112,7 @@ pub enum LimitError<E> {
 impl<E> fmt::Display for LimitError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Source(_) => f.write_str("limited body source failed"),
+            Self::Body(_) => f.write_str("limited body source failed"),
             Self::LimitExceeded { .. } => f.write_str("body exceeded its streaming payload limit"),
         }
     }
@@ -121,7 +120,7 @@ impl<E> fmt::Display for LimitError<E> {
 impl<E: StdError + 'static> StdError for LimitError<E> {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
-            Self::Source(error) => Some(error),
+            Self::Body(error) => Some(error),
             _ => None,
         }
     }

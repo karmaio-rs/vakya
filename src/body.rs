@@ -20,9 +20,10 @@ mod stream;
 use karmaio::buf::IoBuf;
 
 pub use boxed::BoxBody;
-pub use channel::{ChannelBody, ChannelError, SendError, Sender, TrySendError, channel};
-pub use collect::{CollectError, Collected, collect};
-pub use combinator::{Either, InspectError, InspectFrame, MapError, MapFrame, WithComputedTrailers, WithTrailers};
+pub use channel::{ChannelBody, ChannelError, ChannelSendError, ChannelSender, ChannelTrySendError, channel};
+pub(crate) use collect::collect;
+pub use collect::{CollectError, Collected};
+pub use combinator::{Either, InspectFrame, MapError, WithTrailers};
 pub use exact_length::{ExactLength, ExactLengthError};
 #[cfg(feature = "fs")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fs")))]
@@ -185,9 +186,52 @@ pub trait BodyExt: Body {
         BoxBody::new(self)
     }
 
-    /// Collects this body within an explicit payload-byte limit.
+    /// Collects remaining body data up to an explicit payload-byte limit.
     ///
-    /// See [`collect()`] for errors, trailer preservation, and cancellation.
+    /// A body that produces a single data frame is collected without copying when
+    /// its buffer converts to [`Bytes`](bytes::Bytes) without copying: `Bytes`, `BytesMut`,
+    /// `Vec<u8>`, `Box<[u8]>`, `String`, or a `'static` byte or string slice. The
+    /// result then shares that buffer, and it is not returned through
+    /// [`Body::recycle`]. Otherwise data is copied into contiguous storage and each
+    /// buffer is recycled as soon as it is copied.
+    ///
+    /// To find out whether a frame is the only one, the first such frame is held
+    /// while the next frame is awaited, unless the body's size bounds already
+    /// show that more data follows. If more data arrives, the held frame is
+    /// copied and recycled, and collection continues by copying. At most that one
+    /// frame is held across an await, so memory beyond the payload stays within
+    /// one producer buffer.
+    ///
+    /// Trailers are retained separately. The byte limit covers payload only, not
+    /// the producer's storage or trailer metadata; HTTP receivers enforce their
+    /// own trailer limits. Allocation requests stay within the payload limit,
+    /// although allocator bookkeeping and rounding are external.
+    ///
+    /// Initial size bounds and trailer capability are validated against produced
+    /// frames. A lower bound above the limit rejects the body without polling it.
+    /// Collection yields cooperatively between bounded groups of ready frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for producer failure, invalid metadata/ordering,
+    /// excess payload, overflow, or allocation failure. No further frames are
+    /// requested after an error. Any data frame already obtained is recycled.
+    ///
+    /// Dropping the collection future discards the partial result, including a
+    /// held frame, and may cancel a pending producer call. It does not promise
+    /// that collection can be retried without losing data.
+    ///
+    /// ```
+    /// use vakya::body::{BodyExt, Full};
+    ///
+    /// async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    ///     let mut body = Full::new(b"hello".to_vec());
+    ///     // Borrow with `&mut` to keep the producer available afterwards.
+    ///     let collected = (&mut body).collect(5).await?;
+    ///     assert_eq!(collected.as_ref(), b"hello");
+    ///     Ok(())
+    /// }
+    /// ```
     async fn collect(mut self, max_bytes: usize) -> Result<Collected, CollectError<Self::Error>>
     where
         Self: Sized,
@@ -205,16 +249,6 @@ pub trait BodyExt: Body {
         MapError::new(self, map)
     }
 
-    /// Observes errors without changing them, frames, metadata, or recycling.
-    #[inline]
-    fn inspect_err<F>(self, inspect: F) -> InspectError<Self, F>
-    where
-        Self: Sized,
-        F: FnMut(&Self::Error),
-    {
-        InspectError::new(self, inspect)
-    }
-
     /// Observes frames without changing metadata or recycling.
     #[inline]
     fn inspect_frame<F>(self, inspect: F) -> InspectFrame<Self, F>
@@ -225,66 +259,17 @@ pub trait BodyExt: Body {
         InspectFrame::new(self, inspect)
     }
 
-    /// Transforms frames, resetting size/trailer hints and dropping recycled output.
-    ///
-    /// The transformation must preserve valid data/trailer ordering.
-    #[inline]
-    fn map_frame<F, D>(self, map: F) -> MapFrame<Self, F>
-    where
-        Self: Sized,
-        F: FnMut(Frame<Self::Data>) -> Frame<D>,
-        D: IoBuf,
-    {
-        MapFrame::new(self, map)
-    }
-
     /// Appends fields to existing trailers or emits them after successful EOF.
+    ///
+    /// Field values are not copied, though merging into existing trailers can
+    /// grow that map. HTTP execution is responsible for validating trailer
+    /// fields and wire-size limits.
     #[inline]
     fn with_trailers(self, trailers: http::HeaderMap) -> WithTrailers<Self>
     where
         Self: Sized,
     {
         WithTrailers::new(self, trailers)
-    }
-
-    /// Appends fields computed by `trailers` after the payload ends.
-    ///
-    /// The future runs only once the source body has ended, so it can read
-    /// state gathered while the payload streamed. It returns `Ok(None)` to add
-    /// nothing, or an error to fail the body in place of trailers. The future
-    /// is boxed once. See [`WithComputedTrailers`].
-    ///
-    /// ```
-    /// use std::{cell::Cell, rc::Rc};
-    /// use vakya::{HeaderMap, body::{BodyExt, Full}};
-    ///
-    /// async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    ///     let length = Rc::new(Cell::new(0));
-    ///     let observed = Rc::clone(&length);
-    ///     let body = Full::new(b"payload".to_vec())
-    ///         .inspect_frame(move |frame| {
-    ///             if let Some(data) = frame.data_ref() {
-    ///                 observed.set(observed.get() + data.len());
-    ///             }
-    ///         })
-    ///         .with_computed_trailers(async move {
-    ///             let mut trailers = HeaderMap::new();
-    ///             trailers.insert("x-length", length.get().into());
-    ///             Ok(Some(trailers))
-    ///         });
-    ///
-    ///     let collected = body.collect(64).await?;
-    ///     assert_eq!(collected.trailers().unwrap()["x-length"], "7");
-    ///     Ok(())
-    /// }
-    /// ```
-    #[inline]
-    fn with_computed_trailers<F>(self, trailers: F) -> WithComputedTrailers<Self, F>
-    where
-        Self: Sized,
-        F: std::future::Future<Output = Result<Option<http::HeaderMap>, Self::Error>>,
-    {
-        WithComputedTrailers::new(self, trailers)
     }
 
     /// Converts to a Karmaio frame stream, preserving trailers and errors.

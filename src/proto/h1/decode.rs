@@ -35,9 +35,17 @@ impl DecodeLimits {
         }
     }
 
-    /// Replace ordinary framing bounds without resetting the independent budget.
-    pub(super) const fn with_framing_limits(self, chunk_line: usize, trailer_bytes: usize, trailers: usize) -> Self {
-        Self::new(chunk_line, trailer_bytes, trailers).with_chunk_extension_limit(self.max_chunk_extension_bytes)
+    pub(super) const fn with_chunk_line_limit(mut self, bytes: usize) -> Self {
+        assert!(bytes > 0, "decoder limits must be nonzero");
+        self.max_chunk_line_bytes = bytes;
+        self
+    }
+
+    pub(super) const fn with_trailer_limits(mut self, bytes: usize, fields: usize) -> Self {
+        assert!(bytes > 0 && fields > 0, "decoder limits must be nonzero");
+        self.max_trailer_bytes = bytes;
+        self.max_trailers = fields;
+        self
     }
 
     pub(super) const fn with_chunk_extension_limit(mut self, bytes: usize) -> Self {

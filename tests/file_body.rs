@@ -62,7 +62,7 @@ fn file_snapshot_zero_partial_chunks_and_growth_preserve_exact_remaining_length(
             assert!(body.is_end_stream());
             assert!(body.next_frame().await.unwrap().is_none());
             let parts = body.into_parts().await;
-            assert_eq!(parts.snapshot_len, length as u64);
+            assert_eq!(parts.end_offset, length as u64);
             assert_eq!(parts.offset, length as u64);
             assert!(parts.result.is_none());
         }
@@ -92,7 +92,7 @@ fn file_shrinkage_reports_premature_eof_and_remains_terminal() {
         assert!(body.next_frame().await.unwrap().is_none());
         let parts = body.into_parts().await;
         assert_eq!(parts.offset, 2);
-        assert_eq!(parts.snapshot_len, 8);
+        assert_eq!(parts.end_offset, 8);
     });
 }
 
@@ -129,7 +129,7 @@ fn file_decomposition_preserves_a_pending_or_raced_read_without_further_io() {
             }
         };
         let parts = body.into_parts().await;
-        assert_eq!(parts.snapshot_len, 18);
+        assert_eq!(parts.end_offset, 18);
         match parts.result {
             Some(Ok(count)) => {
                 assert_eq!(count, parts.buffer.len());
@@ -169,7 +169,7 @@ fn file_extent_reads_configured_offset_and_length() {
         assert_eq!(received, b"456789");
         assert!(body.is_end_stream());
         let parts = body.into_parts().await;
-        assert_eq!(parts.snapshot_len, 10);
+        assert_eq!(parts.end_offset, 10);
         assert_eq!(parts.offset, 10);
         assert_eq!(observer.stream_position().unwrap(), 5);
     });
@@ -194,7 +194,7 @@ fn file_extent_chunk_size_bounds_frames() {
         let expected: Vec<u8> = (0..40).collect();
         let fixture = Fixture::new(&expected);
         let file = karmaio::fs::File::open(&fixture.0).await.unwrap();
-        let mut body = FileBody::from_range(file, 0, 40).unwrap().with_chunk_size(8).unwrap();
+        let mut body = FileBody::from_range(file, 0, 40).unwrap().with_chunk_size(8);
         let mut received = Vec::new();
         while let Some(frame) = body.next_frame().await.unwrap() {
             let bytes = frame.into_data().unwrap();
@@ -207,25 +207,12 @@ fn file_extent_chunk_size_bounds_frames() {
 }
 
 #[test]
-fn file_extent_rejects_invalid_chunk_sizes() {
+#[should_panic(expected = "invalid body chunk size")]
+fn file_extent_rejects_a_zero_chunk_size() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let fixture = Fixture::new(b"chunk");
-
         let file = karmaio::fs::File::open(&fixture.0).await.unwrap();
-        let body = FileBody::from_range(file, 0, 5).unwrap();
-        let error = match body.with_chunk_size(0) {
-            Ok(_) => panic!("zero chunk size must fail"),
-            Err(error) => error,
-        };
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-
-        let file = karmaio::fs::File::open(&fixture.0).await.unwrap();
-        let body = FileBody::from_range(file, 0, 5).unwrap();
-        let error = match body.with_chunk_size(isize::MAX as usize + 1) {
-            Ok(_) => panic!("oversized chunk must fail"),
-            Err(error) => error,
-        };
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        let _ = FileBody::from_range(file, 0, 5).unwrap().with_chunk_size(0);
     });
 }
 
@@ -239,7 +226,7 @@ fn zero_length_extent_is_immediately_complete() {
         assert!(body.is_end_stream());
         assert!(body.next_frame().await.unwrap().is_none());
         let parts = body.into_parts().await;
-        assert_eq!(parts.snapshot_len, 3);
+        assert_eq!(parts.end_offset, 3);
         assert_eq!(parts.offset, 3);
     });
 }

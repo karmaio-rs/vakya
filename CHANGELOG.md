@@ -10,13 +10,14 @@ The project follows [Semantic Versioning](https://semver.org/). During the `0.1.
 
 - `Connection` implements `IntoFuture`, so a connection can be awaited or spawned directly.
 - HTTP/1 builders have a `managed_receive` setting, on by default, that lets connections wait for input with Karmaio managed receives where the transport supports them.
-- `RequestContext::into_parts` separates a `RequestControl` (close and informational responses) from an `UpgradeSlot`, so each can be handed to different code.
-- `body::channel` creates a bounded `Sender` and `ChannelBody` pair for producing a body from other local code, with trailers, abort, and buffer recycling back to the sender. Dropping the sender without `finish` or `send_trailers` fails the body instead of ending it early.
+- `RequestContext::into_parts` separates a `RequestControl` (close and informational responses) from a `server::UpgradeSlot`, so each can be handed to different code.
+- `body::channel` creates a bounded `ChannelSender` and `ChannelBody` pair for producing a body from other local code, with trailers, abort, and buffer recycling back to the sender. Dropping the sender without `finish` or `send_trailers` fails the body instead of ending it early.
 - `ext::ReasonPhrase` (with the `http1` feature) carries non-canonical HTTP/1 reason phrases. Clients record a received phrase that differs from the canonical one, and servers write a phrase found in a response's extensions, so forwarded responses keep their status line.
 - `connection::GracefulShutdown` coordinates graceful shutdown across many connections: `watch` drives a connection as a group member, and `shutdown` or `shutdown_with_deadline` stops every member, including ones watched later, then waits for all of them to return.
-- `BodyExt::with_computed_trailers` appends trailing fields from a future that runs after the payload ends, for example a checksum gathered while streaming. The future is kept across canceled frame waits.
-- `BodyExt::inspect_err` observes body errors without changing them, frames, metadata, or recycling.
 - The HTTP/1 server builder has an `idle_timeout` setting, 60 seconds by default, bounding the wait for the first byte of each request, including the keep-alive wait between requests. Expiry closes the connection cleanly instead of reporting an error.
+- `Error` is also exported from the crate root.
+- `Connection`, `SendRequest`, `RequestPermit`, `PendingResponse`, `UploadControl`, and `ExchangeCompletion` implement `Debug`.
+- `&WithContext`, `Box<WithContext>`, and `Rc<WithContext>` implement `HttpService`, so one context-aware service can be shared.
 - HTTP/1 servers send `408 Request Timeout` before closing when `head_timeout` expires with a request head partly received. `auto_error_response(false)` disables it, as for 400 and 431.
 
 ### Changed
@@ -27,6 +28,12 @@ The project follows [Semantic Versioning](https://semver.org/). During the `0.1.
 - Ready body frames and partial-write retries yield through Karmaio's per-task cooperative budget, shared with Karmaio's channels and locks, instead of a private per-loop counter.
 - Vakya enables Karmaio's `sync` feature. Connection shutdown wakes every waiting reservation and the driver through a Karmaio `Notify`, rather than one remembered waker that relayed the wake-up.
 - **Breaking:** requires Karmaio 0.2 and Rustls 0.23.48.
+- **Breaking:** `Connection` and `BoxedConnection` are exported only from `connection`; the `client::conn::http1` and `server::conn::http1` paths are removed.
+- **Breaking:** `ConnectionOutcome`, `ConnectionParts`, `UpgradeKind`, `ResponseEvent`, and `CollectError` are `#[non_exhaustive]`.
+- **Breaking:** `incoming_body_limits` is replaced by the `incoming_chunk_line_limit` and `incoming_trailer_limits` builder settings.
+- **Breaking:** removed the free `body::collect` function; use `BodyExt::collect`, borrowing with `&mut body` to keep the producer.
+- **Breaking:** removed `BodyExt::map_frame` and `MapFrame`; use `map_data` to transform payloads.
+- **Breaking:** body adapters are created only through `BodyExt`. Removed the `new` constructors of `BoxBody`, `MapError`, `InspectFrame`, `WithTrailers`, `BodyStream`, and `BodyDataStream`, and `MapError`'s `get_ref`, `get_mut`, and `into_inner`.
 - **Breaking:** `tls` no longer selects Rustls's `ring` provider or enables TLS 1.2, following Karmaio 0.2. Pass a crypto provider to `builder_with_provider`, for example from `rustls-graviola` or Rustls with `aws-lc-rs`, and enable the new `tls12` feature for TLS 1.2. `full` includes `tls12`.
 - **Breaking:** `client` and `server` no longer enable `http1`. Enable a protocol and a role together, for example `features = ["http1", "server"]`; a role without a protocol is a compile error.
 - **Breaking:** concurrent `SendRequest::reserve` calls now wait in arrival order instead of failing with `Busy`.

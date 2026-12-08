@@ -2,7 +2,7 @@
 use crate::{
     Response,
     error::{BusyReason, Error, ErrorDetail, ErrorKind},
-    upgrade::{self, OnUpgrade, PendingUpgrade, UpgradeSlot, UpgradeState, UpgradeStorage},
+    upgrade::{self, OnUpgrade, PendingUpgrade, UpgradeClaim, UpgradeState, UpgradeStorage},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -66,6 +66,36 @@ impl RequestContext {
     #[inline]
     pub fn into_parts(self) -> (RequestControl, UpgradeSlot) {
         (self.control, self.upgrade)
+    }
+}
+
+/// The one place a request's upgrade can be claimed from.
+///
+/// A slot is separated from a [`RequestContext`] with
+/// [`RequestContext::into_parts`], so an upgrade can be claimed apart from the
+/// other request controls. It is not cloneable and does not require `Send` or
+/// `Sync`. Dropping an unclaimed slot leaves the transport to
+/// [`crate::connection::ConnectionOutcome::Upgraded`].
+pub struct UpgradeSlot {
+    claim: UpgradeClaim,
+}
+
+impl std::fmt::Debug for UpgradeSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpgradeSlot").finish_non_exhaustive()
+    }
+}
+
+impl UpgradeSlot {
+    /// Claim upgraded I/O, delivered after HTTP hands off the transport.
+    ///
+    /// Claim before handoff. A duplicate claim fails with `Upgrade`, as do
+    /// claims after the driver retires or transfers the transport. Dropping
+    /// the claim before delivery returns the transport through
+    /// [`crate::connection::ConnectionOutcome::Upgraded`] instead.
+    #[inline]
+    pub fn on_upgrade(&mut self) -> OnUpgrade {
+        self.claim.on_upgrade()
     }
 }
 
@@ -226,7 +256,7 @@ pub(crate) fn channel(close: bool) -> (RequestContext, InformationalReceiver, Pe
     (
         RequestContext {
             control: RequestControl { shared: shared.clone() },
-            upgrade: upgrade_slot,
+            upgrade: UpgradeSlot { claim: upgrade_slot },
         },
         InformationalReceiver { shared },
         upgrade,

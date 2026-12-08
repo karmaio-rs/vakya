@@ -51,8 +51,7 @@ pub struct BoxBody<'a, D, E> {
 }
 
 impl<'a, D: IoBuf, E> BoxBody<'a, D, E> {
-    /// Erases a native producer without imposing thread-safety bounds.
-    pub fn new<B>(body: B) -> Self
+    pub(super) fn new<B>(body: B) -> Self
     where
         B: Body<Data = D, Error = E> + 'a,
     {

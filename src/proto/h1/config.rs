@@ -54,8 +54,12 @@ impl Config {
         self.encode.max_head_bytes = bytes;
     }
 
-    pub(crate) fn set_incoming_framing_limits(&mut self, chunk_line: usize, trailer_bytes: usize, trailers: usize) {
-        self.decode = self.decode.with_framing_limits(chunk_line, trailer_bytes, trailers);
+    pub(crate) fn set_incoming_chunk_line_limit(&mut self, bytes: usize) {
+        self.decode = self.decode.with_chunk_line_limit(bytes);
+    }
+
+    pub(crate) fn set_incoming_trailer_limits(&mut self, bytes: usize, fields: usize) {
+        self.decode = self.decode.with_trailer_limits(bytes, fields);
     }
 
     pub(crate) fn set_incoming_chunk_extension_limit(&mut self, bytes: usize) {
@@ -105,21 +109,23 @@ macro_rules! shared_builder_setters {
             self
         }
 
-        /// Set incoming chunk-line, trailer-byte, and trailer-field limits independently.
-        /// The total chunk-extension budget is preserved; configure it separately
-        /// with [`Self::incoming_chunk_extension_limit`].
+        /// Set the longest incoming chunk-size line, including its extensions.
+        /// The total chunk-extension budget is separate; configure it with
+        /// [`Self::incoming_chunk_extension_limit`].
         ///
         /// # Panics
-        /// Panics if any limit is zero.
-        pub fn incoming_framing_limits(
-            &mut self,
-            chunk_line: usize,
-            trailer_bytes: usize,
-            trailer_fields: usize,
-        ) -> &mut Self {
-            self.config
-                .h1
-                .set_incoming_framing_limits(chunk_line, trailer_bytes, trailer_fields);
+        /// Panics if `bytes` is zero.
+        pub fn incoming_chunk_line_limit(&mut self, bytes: usize) -> &mut Self {
+            self.config.h1.set_incoming_chunk_line_limit(bytes);
+            self
+        }
+
+        /// Set incoming trailer bytes and field count without changing outgoing limits.
+        ///
+        /// # Panics
+        /// Panics if either limit is zero.
+        pub fn incoming_trailer_limits(&mut self, bytes: usize, fields: usize) -> &mut Self {
+            self.config.h1.set_incoming_trailer_limits(bytes, fields);
             self
         }
 

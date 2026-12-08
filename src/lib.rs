@@ -67,6 +67,7 @@ macro_rules! cfg_proto {
     };
 }
 
+pub use error::Error;
 #[doc(no_inline)]
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version};
 

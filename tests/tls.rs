@@ -183,6 +183,7 @@ fn assert_closed<R, W>(result: Result<ConnectionOutcome<R, W>, vakya::error::Err
         Ok(ConnectionOutcome::UpgradeClaimed(_)) => {
             panic!("{role}, ALPN {alpn:?}: unexpected claimed upgrade")
         }
+        Ok(outcome) => panic!("{role}, ALPN {alpn:?}: unexpected outcome {outcome:?}"),
         Err(error) => {
             // Public error formatting deliberately hides external source details.
             // Include them explicitly here to diagnose platform-specific failures.

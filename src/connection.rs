@@ -10,6 +10,7 @@ pub use graceful::{GracefulShutdown, Watcher};
 /// Concrete transport halves and unconsumed read-ahead after HTTP settlement.
 /// Recovery avoids local shutdown; it does not promise that the peer kept the
 /// transport open. Received bytes from a canceled idle read are preserved.
+#[non_exhaustive]
 pub struct ConnectionParts<R, W> {
     /// The original settled read half.
     pub reader: R,
@@ -29,6 +30,7 @@ impl<R, W> fmt::Debug for ConnectionParts<R, W> {
 
 /// Ownership returned after all retained HTTP operations have settled.
 /// The caller continues driving an upgraded transport using its concrete halves.
+#[non_exhaustive]
 pub enum ConnectionOutcome<R, W> {
     /// HTTP completed and the connection was closed.
     Closed,
@@ -65,9 +67,23 @@ pub struct Connection<F> {
     control: ConnectionControl,
 }
 
+impl<F> fmt::Debug for Connection<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("control", &self.control)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A nameable local connection with one boxed driver future.
 /// Concrete transport outcomes and borrowed application lifetimes are retained.
 /// No `Send` bound is added; use [`Connection::boxed`] to opt into erasure.
+///
+/// ```compile_fail
+/// use vakya::connection::BoxedConnection;
+/// fn require_send<T: Send>() {}
+/// require_send::<BoxedConnection<'static, (), ()>>();
+/// ```
 pub type BoxedConnection<'a, R, W> =
     Connection<Pin<Box<dyn Future<Output = Result<ConnectionOutcome<R, W>, Error>> + 'a>>>;
 

@@ -7,11 +7,12 @@ use crate::{
         pipe::{self, Consumer, Producer, TakeError},
     },
     error::{Error, ErrorDetail, ErrorKind},
-    upgrade::{self, OnUpgrade, PendingUpgrade, UpgradeSlot, UpgradeState, UpgradeStorage},
+    upgrade::{self, OnUpgrade, PendingUpgrade, UpgradeClaim, UpgradeState, UpgradeStorage},
 };
 use karmaio::runtime::CancellationSource;
 use std::{
     cell::{Cell, RefCell},
+    fmt,
     future::poll_fn,
     rc::Rc,
     task::{Poll, Waker},
@@ -89,8 +90,15 @@ impl UploadControl {
     }
 }
 
+impl fmt::Debug for UploadControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UploadControl").finish_non_exhaustive()
+    }
+}
+
 /// One informational head or the final response of an accepted request.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ResponseEvent {
     /// A bodyless informational response, including peer 100 Continue.
     Informational(Response<()>),
@@ -109,7 +117,16 @@ pub struct PendingResponse {
     control: UploadControl,
     delivered: bool,
     finished: bool,
-    upgrade: UpgradeSlot,
+    upgrade: UpgradeClaim,
+}
+
+impl fmt::Debug for PendingResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingResponse")
+            .field("delivered", &self.delivered)
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PendingResponse {

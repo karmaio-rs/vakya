@@ -115,6 +115,12 @@ pub struct SendRequest<B> {
     shared: Rc<RefCell<State<B>>>,
 }
 
+impl<B> fmt::Debug for SendRequest<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendRequest").finish_non_exhaustive()
+    }
+}
+
 impl<B> Clone for SendRequest<B> {
     fn clone(&self) -> Self {
         self.shared.borrow_mut().senders += 1;
@@ -295,6 +301,12 @@ impl<B> Drop for Reservation<'_, B> {
 pub struct RequestPermit<B> {
     shared: Rc<RefCell<State<B>>>,
     active: bool,
+}
+
+impl<B> fmt::Debug for RequestPermit<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestPermit").finish_non_exhaustive()
+    }
 }
 
 impl<B> RequestPermit<B> {

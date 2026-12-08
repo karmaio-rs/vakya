@@ -49,7 +49,7 @@ fn both_roles_enforce_total_extension_budgets_after_other_limit_updates() {
         ] {
             let mut client = Client::new();
             client.incoming_chunk_extension_limit(budget);
-            client.incoming_framing_limits(128, 256, 8);
+            client.incoming_chunk_line_limit(128).incoming_trailer_limits(256, 8);
             client.incoming_head_limits(512, 8);
             client.outgoing_head_limit(256);
             client.outgoing_trailer_limit(256);
@@ -76,7 +76,7 @@ fn both_roles_enforce_total_extension_budgets_after_other_limit_updates() {
 
             let mut server = Server::new();
             server.incoming_chunk_extension_limit(budget);
-            server.incoming_framing_limits(128, 256, 8);
+            server.incoming_chunk_line_limit(128).incoming_trailer_limits(256, 8);
             server.incoming_head_limits(512, 8);
             server.outgoing_head_limit(256);
             server.outgoing_trailer_limit(256);
@@ -100,8 +100,14 @@ fn both_roles_enforce_total_extension_budgets_after_other_limit_updates() {
 
 #[test]
 #[should_panic(expected = "decoder limits must be nonzero")]
-fn zero_framing_limits_panic() {
-    Client::new().incoming_framing_limits(0, 900, 4);
+fn zero_chunk_line_limit_panics() {
+    Client::new().incoming_chunk_line_limit(0);
+}
+
+#[test]
+#[should_panic(expected = "decoder limits must be nonzero")]
+fn zero_trailer_limit_panics() {
+    Server::new().incoming_trailer_limits(900, 0);
 }
 
 #[test]

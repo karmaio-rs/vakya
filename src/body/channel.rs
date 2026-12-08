@@ -13,19 +13,19 @@ use std::{
 
 /// Creates a bounded body channel for producing a body from other local code.
 ///
-/// The [`Sender`] queues up to `capacity` frames before
-/// [`Sender::send_data`] waits for the [`ChannelBody`] to consume one, so a
+/// The [`ChannelSender`] queues up to `capacity` frames before
+/// [`ChannelSender::send_data`] waits for the [`ChannelBody`] to consume one, so a
 /// slow consumer applies backpressure to the producer. Both halves are local to
 /// the runtime thread; neither requires or provides `Send`.
 ///
-/// A body ends successfully only through [`Sender::finish`] or
-/// [`Sender::send_trailers`]. Dropping the sender without either delivers the
+/// A body ends successfully only through [`ChannelSender::finish`] or
+/// [`ChannelSender::send_trailers`]. Dropping the sender without either delivers the
 /// frames already queued and then fails with [`ChannelError::SenderDropped`],
 /// so truncated output is never mistaken for a complete body.
-/// [`Sender::abort`] fails the body immediately, discarding queued frames.
+/// [`ChannelSender::abort`] fails the body immediately, discarding queued frames.
 ///
 /// Buffers that the consumer recycles are returned to the sender, which can
-/// reuse them through [`Sender::take_recycled`].
+/// reuse them through [`ChannelSender::take_recycled`].
 ///
 /// # Panics
 ///
@@ -46,7 +46,7 @@ use std::{
 ///     Ok(())
 /// }
 /// ```
-pub fn channel<D, E>(capacity: usize) -> (Sender<D, E>, ChannelBody<D, E>)
+pub fn channel<D, E>(capacity: usize) -> (ChannelSender<D, E>, ChannelBody<D, E>)
 where
     D: IoBuf,
 {
@@ -61,7 +61,7 @@ where
         sender_waker: None,
     }));
     (
-        Sender {
+        ChannelSender {
             shared: Rc::clone(&shared),
             ended: false,
         },
@@ -122,12 +122,12 @@ impl<D, E> State<D, E> {
 ///
 /// Sends take `&mut self`, so at most one send is pending at a time and frame
 /// order is the call order. Dropping a pending send drops its owned data.
-pub struct Sender<D, E> {
+pub struct ChannelSender<D, E> {
     shared: Rc<RefCell<State<D, E>>>,
     ended: bool,
 }
 
-impl<D, E> Sender<D, E>
+impl<D, E> ChannelSender<D, E>
 where
     D: IoBuf,
 {
@@ -135,10 +135,10 @@ where
     ///
     /// # Errors
     ///
-    /// Returns the data in [`SendError`] if the body has been dropped.
-    pub async fn send_data(&mut self, data: D) -> Result<(), SendError<D>> {
+    /// Returns the data in [`ChannelSendError`] if the body has been dropped.
+    pub async fn send_data(&mut self, data: D) -> Result<(), ChannelSendError<D>> {
         if !poll_fn(|cx| self.shared.borrow_mut().poll_capacity(cx)).await {
-            return Err(SendError(data));
+            return Err(ChannelSendError(data));
         }
         self.push(Frame::data(data));
         Ok(())
@@ -148,15 +148,15 @@ where
     ///
     /// # Errors
     ///
-    /// Returns the data in [`TrySendError::Full`] when the channel is at
-    /// capacity, or in [`TrySendError::Closed`] if the body has been dropped.
-    pub fn try_send_data(&mut self, data: D) -> Result<(), TrySendError<D>> {
+    /// Returns the data in [`ChannelTrySendError::Full`] when the channel is at
+    /// capacity, or in [`ChannelTrySendError::Closed`] if the body has been dropped.
+    pub fn try_send_data(&mut self, data: D) -> Result<(), ChannelTrySendError<D>> {
         let state = self.shared.borrow();
         if !state.receiver_alive {
-            return Err(TrySendError::Closed(data));
+            return Err(ChannelTrySendError::Closed(data));
         }
         if state.queue.len() >= state.capacity {
-            return Err(TrySendError::Full(data));
+            return Err(ChannelTrySendError::Full(data));
         }
         drop(state);
         self.push(Frame::data(data));
@@ -167,10 +167,10 @@ where
     ///
     /// # Errors
     ///
-    /// Returns the trailers in [`SendError`] if the body has been dropped.
-    pub async fn send_trailers(mut self, trailers: HeaderMap) -> Result<(), SendError<HeaderMap>> {
+    /// Returns the trailers in [`ChannelSendError`] if the body has been dropped.
+    pub async fn send_trailers(mut self, trailers: HeaderMap) -> Result<(), ChannelSendError<HeaderMap>> {
         if !poll_fn(|cx| self.shared.borrow_mut().poll_capacity(cx)).await {
-            return Err(SendError(trailers));
+            return Err(ChannelSendError(trailers));
         }
         self.push(Frame::trailers(trailers));
         self.end(End::Finished);
@@ -231,7 +231,7 @@ where
     }
 }
 
-impl<D, E> Sender<D, E> {
+impl<D, E> ChannelSender<D, E> {
     fn end(&mut self, end: End<E>) {
         self.ended = true;
         let mut state = self.shared.borrow_mut();
@@ -240,7 +240,7 @@ impl<D, E> Sender<D, E> {
     }
 }
 
-impl<D, E> Drop for Sender<D, E> {
+impl<D, E> Drop for ChannelSender<D, E> {
     fn drop(&mut self) {
         if !self.ended {
             self.end(End::Dropped);
@@ -248,10 +248,10 @@ impl<D, E> Drop for Sender<D, E> {
     }
 }
 
-impl<D, E> fmt::Debug for Sender<D, E> {
+impl<D, E> fmt::Debug for ChannelSender<D, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = self.shared.borrow();
-        f.debug_struct("Sender")
+        f.debug_struct("ChannelSender")
             .field("queued", &state.queue.len())
             .field("capacity", &state.capacity)
             .field("closed", &!state.receiver_alive)
@@ -368,7 +368,7 @@ impl<D, E> fmt::Debug for ChannelBody<D, E> {
 #[derive(Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ChannelError<E> {
-    /// The sender failed the body through [`Sender::abort`].
+    /// The sender failed the body through [`ChannelSender::abort`].
     Aborted(E),
     /// The sender was dropped without finishing the body.
     SenderDropped,
@@ -394,11 +394,11 @@ impl<E: StdError + 'static> StdError for ChannelError<E> {
 
 /// A send failed because the [`ChannelBody`] was dropped.
 ///
-/// The unsent value is returned through [`SendError::into_inner`].
+/// The unsent value is returned through [`ChannelSendError::into_inner`].
 #[derive(Eq, PartialEq)]
-pub struct SendError<T>(T);
+pub struct ChannelSendError<T>(T);
 
-impl<T> SendError<T> {
+impl<T> ChannelSendError<T> {
     /// Returns the value that could not be sent.
     #[inline]
     pub fn into_inner(self) -> T {
@@ -406,30 +406,30 @@ impl<T> SendError<T> {
     }
 }
 
-impl<T> fmt::Debug for SendError<T> {
+impl<T> fmt::Debug for ChannelSendError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SendError").finish_non_exhaustive()
+        f.debug_struct("ChannelSendError").finish_non_exhaustive()
     }
 }
 
-impl<T> fmt::Display for SendError<T> {
+impl<T> fmt::Display for ChannelSendError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("body channel is closed")
     }
 }
 
-impl<T> StdError for SendError<T> {}
+impl<T> StdError for ChannelSendError<T> {}
 
 /// A non-waiting send failed; the unsent value is returned.
 #[derive(Eq, PartialEq)]
-pub enum TrySendError<T> {
+pub enum ChannelTrySendError<T> {
     /// The channel is at capacity.
     Full(T),
     /// The [`ChannelBody`] was dropped.
     Closed(T),
 }
 
-impl<T> TrySendError<T> {
+impl<T> ChannelTrySendError<T> {
     /// Returns the value that could not be sent.
     #[inline]
     pub fn into_inner(self) -> T {
@@ -439,7 +439,7 @@ impl<T> TrySendError<T> {
     }
 }
 
-impl<T> fmt::Debug for TrySendError<T> {
+impl<T> fmt::Debug for ChannelTrySendError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Full(_) => f.write_str("Full(..)"),
@@ -448,7 +448,7 @@ impl<T> fmt::Debug for TrySendError<T> {
     }
 }
 
-impl<T> fmt::Display for TrySendError<T> {
+impl<T> fmt::Display for ChannelTrySendError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Full(_) => f.write_str("body channel is full"),
@@ -457,7 +457,7 @@ impl<T> fmt::Display for TrySendError<T> {
     }
 }
 
-impl<T> StdError for TrySendError<T> {}
+impl<T> StdError for ChannelTrySendError<T> {}
 
 #[cfg(test)]
 mod tests {
@@ -525,7 +525,10 @@ mod tests {
     fn test_full_channel_applies_backpressure_until_a_frame_is_consumed() {
         let (mut sender, mut body) = channel::<Bytes, ()>(1);
         ready(sender.send_data(bytes("first"))).unwrap();
-        assert!(matches!(sender.try_send_data(bytes("x")), Err(TrySendError::Full(_))));
+        assert!(matches!(
+            sender.try_send_data(bytes("x")),
+            Err(ChannelTrySendError::Full(_))
+        ));
 
         let counter = Arc::new(CountingWaker::default());
         let waker = Waker::from(Arc::clone(&counter));
@@ -607,7 +610,10 @@ mod tests {
         }
         assert!(sender.is_closed());
         ready(sender.closed());
-        assert!(matches!(sender.try_send_data(bytes("x")), Err(TrySendError::Closed(_))));
+        assert!(matches!(
+            sender.try_send_data(bytes("x")),
+            Err(ChannelTrySendError::Closed(_))
+        ));
     }
 
     #[test]

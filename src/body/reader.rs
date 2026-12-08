@@ -34,8 +34,18 @@ pub struct ReaderBody<R> {
     done: bool,
 }
 
+impl<R> std::fmt::Debug for ReaderBody<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReaderBody")
+            .field("chunk_size", &self.chunk_size)
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A reader and its buffer after cancellation and settlement of any retained read.
 /// On a raced successful completion, initialized bytes are preserved in `buffer`.
+#[non_exhaustive]
 pub struct ReaderParts<R> {
     /// The original reader after its operation settled.
     pub reader: R,
@@ -43,6 +53,15 @@ pub struct ReaderParts<R> {
     pub buffer: BytesMut,
     /// The pending operation's validated result; `None` when no read was retained.
     pub result: Option<io::Result<usize>>,
+}
+
+impl<R> std::fmt::Debug for ReaderParts<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReaderParts")
+            .field("buffered", &self.buffer.len())
+            .field("result", &self.result)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<R: AsyncRead + 'static> ReaderBody<R> {
@@ -56,33 +75,17 @@ impl<R: AsyncRead + 'static> ReaderBody<R> {
         }
     }
 
-    /// Stream with a nonzero chunk size that fits an owned buffer allocation.
+    /// Sets the maximum bytes read per frame.
     ///
-    /// # Errors
-    /// Returns `InvalidInput` for zero or sizes greater than `isize::MAX`.
-    pub fn with_chunk_size(reader: R, chunk_size: usize) -> io::Result<Self> {
-        let mut body = Self {
-            reads: OwnedRead::new(reader),
-            chunk_size: DEFAULT_CHUNK,
-            done: false,
-        };
-        body.set_chunk_size(chunk_size)?;
-        Ok(body)
-    }
-
-    /// Updates the maximum read and recycling bound.
-    ///
-    /// # Errors
-    /// Returns `InvalidInput` for zero or sizes greater than `isize::MAX`.
-    pub(super) fn set_chunk_size(&mut self, chunk_size: usize) -> io::Result<()> {
-        if chunk_size == 0 || chunk_size > isize::MAX as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid reader body chunk size",
-            ));
-        }
+    /// # Panics
+    /// Panics if `chunk_size` is zero or greater than `isize::MAX`.
+    pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
+        assert!(
+            chunk_size > 0 && chunk_size <= isize::MAX as usize,
+            "invalid body chunk size"
+        );
         self.chunk_size = chunk_size;
-        Ok(())
+        self
     }
 
     /// Cancel and settle any retained read, returning the original reader and buffer.
@@ -318,7 +321,7 @@ mod tests {
             let reader = reader(b"abcdef", true);
             let pointers = reader.pointers.clone();
             let widths = reader.widths.clone();
-            let mut body = ReaderBody::with_chunk_size(reader, 2).unwrap();
+            let mut body = ReaderBody::new(reader).with_chunk_size(2);
             assert_eq!(body.size_hint(), SizeHint::new());
             assert_eq!(body.trailer_hint(), TrailerHint::None);
             let first = body.next_frame().await.unwrap().unwrap().into_data().unwrap();
@@ -403,14 +406,24 @@ mod tests {
     }
 
     #[test]
-    fn invalid_sizes_and_inconsistent_progress_are_rejected_and_errors_fuse() {
-        assert!(ReaderBody::with_chunk_size(reader(b"", true), 0).is_err());
-        assert!(ReaderBody::with_chunk_size(reader(b"", true), usize::MAX).is_err());
+    #[should_panic(expected = "invalid body chunk size")]
+    fn test_zero_chunk_size_panics() {
+        let _ = ReaderBody::new(reader(b"", true)).with_chunk_size(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid body chunk size")]
+    fn test_oversized_chunk_size_panics() {
+        let _ = ReaderBody::new(reader(b"", true)).with_chunk_size(usize::MAX);
+    }
+
+    #[test]
+    fn inconsistent_progress_is_rejected_and_errors_fuse() {
         karmaio::Runtime::new().unwrap().block_on(async {
             for report in [0, 2, 3] {
                 let mut reader = reader(b"x", true);
                 reader.report = Some(report);
-                let mut body = ReaderBody::with_chunk_size(reader, 2).unwrap();
+                let mut body = ReaderBody::new(reader).with_chunk_size(2);
                 assert_eq!(body.next_frame().await.unwrap_err().kind(), io::ErrorKind::InvalidData);
                 assert!(body.next_frame().await.unwrap().is_none());
                 assert!(body.is_end_stream());

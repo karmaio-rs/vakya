@@ -23,6 +23,7 @@ pub type BoxedUpgraded = Upgraded<BoxedReadHalf, BoxedWriteHalf>;
 
 /// The HTTP transition that transferred transport ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum UpgradeKind {
     /// A validated 101 protocol switch.
     Protocol,
@@ -146,31 +147,13 @@ pub(crate) trait UpgradeStorage {
     fn upgrade_state(&self) -> &RefCell<UpgradeState>;
 }
 
-/// The one place an exchange's upgrade can be claimed from.
-///
-/// A slot is separated from a server's request context with
-/// [`crate::server::RequestContext::into_parts`], so an upgrade can be claimed
-/// apart from the other request controls. It is not cloneable and does not
-/// require `Send` or `Sync`. Dropping an unclaimed slot leaves the transport to
-/// [`crate::connection::ConnectionOutcome::Upgraded`].
-pub struct UpgradeSlot {
+/// The crate-private claim endpoint behind both roles' `on_upgrade` methods.
+pub(crate) struct UpgradeClaim {
     shared: Rc<dyn UpgradeStorage>,
 }
 
-impl fmt::Debug for UpgradeSlot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UpgradeSlot").finish_non_exhaustive()
-    }
-}
-
-impl UpgradeSlot {
-    /// Claim upgraded I/O, delivered after HTTP hands off the transport.
-    ///
-    /// Claim before handoff. A duplicate claim fails with `Upgrade`, as do
-    /// claims after the driver retires or transfers the transport. Dropping
-    /// the claim before delivery returns the transport through
-    /// [`crate::connection::ConnectionOutcome::Upgraded`] instead.
-    pub fn on_upgrade(&mut self) -> OnUpgrade {
+impl UpgradeClaim {
+    pub(crate) fn on_upgrade(&mut self) -> OnUpgrade {
         let mut state = self.shared.upgrade_state().borrow_mut();
         match state.phase {
             ClaimPhase::Unclaimed => state.phase = ClaimPhase::Claimed { alive: true },
@@ -249,13 +232,13 @@ impl Drop for PendingUpgrade {
     }
 }
 
-pub(crate) fn channel(shared: Rc<dyn UpgradeStorage>) -> (PendingUpgrade, UpgradeSlot) {
+pub(crate) fn channel(shared: Rc<dyn UpgradeStorage>) -> (PendingUpgrade, UpgradeClaim) {
     (
         PendingUpgrade {
             shared: shared.clone(),
             settled: false,
         },
-        UpgradeSlot { shared },
+        UpgradeClaim { shared },
     )
 }
 
@@ -498,7 +481,7 @@ mod tests {
         }
     }
 
-    fn channel() -> (PendingUpgrade, UpgradeSlot) {
+    fn channel() -> (PendingUpgrade, UpgradeClaim) {
         struct Owner(RefCell<UpgradeState>);
         impl UpgradeStorage for Owner {
             fn upgrade_state(&self) -> &RefCell<UpgradeState> {

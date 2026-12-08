@@ -23,19 +23,30 @@ const DEFAULT_CHUNK: usize = 16 * 1024;
 /// Karmaio runtime.
 pub struct FileBody {
     reader: ReaderBody<PositionalFile>,
-    snapshot_len: u64,
+    end_offset: u64,
     remaining: u64,
     chunk_size: usize,
     done: bool,
 }
 
+impl std::fmt::Debug for FileBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileBody")
+            .field("remaining", &self.remaining)
+            .field("chunk_size", &self.chunk_size)
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A file recovered after cancellation and settlement of its retained read.
+#[non_exhaustive]
 pub struct FileParts {
     /// The originally supplied file, with its descriptor seek position untouched.
     pub file: File,
-    /// The body boundary: the metadata length for [`FileBody::new`], or
-    /// `offset + length` for [`FileBody::from_range`].
-    pub snapshot_len: u64,
+    /// The file offset where the body ends: the metadata length for
+    /// [`FileBody::new`], or `offset + length` for [`FileBody::from_range`].
+    pub end_offset: u64,
     /// Next positional offset after successful reads, including raced completion.
     pub offset: u64,
     /// The pending read's initialized bytes, or an empty idle cache.
@@ -44,14 +55,25 @@ pub struct FileParts {
     pub result: Option<io::Result<usize>>,
 }
 
+impl std::fmt::Debug for FileParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileParts")
+            .field("offset", &self.offset)
+            .field("end_offset", &self.end_offset)
+            .field("buffered", &self.buffer.len())
+            .field("result", &self.result)
+            .finish_non_exhaustive()
+    }
+}
+
 impl FileBody {
     /// Snapshot a supplied file's metadata length and stream from offset zero.
     ///
     /// # Errors
     /// Returns the original metadata error. On failure the supplied file is dropped.
     pub async fn new(file: File) -> io::Result<Self> {
-        let snapshot_len = file.metadata().await?.len();
-        Self::from_range(file, 0, snapshot_len)
+        let length = file.metadata().await?.len();
+        Self::from_range(file, 0, length)
     }
 
     /// Stream `length` bytes starting at `offset` without querying metadata.
@@ -67,10 +89,10 @@ impl FileBody {
         let end = offset
             .checked_add(length)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file body extent overflow"))?;
-        let reader = ReaderBody::with_chunk_size(PositionalFile { file, offset }, DEFAULT_CHUNK)?;
+        let reader = ReaderBody::new(PositionalFile { file, offset }).with_chunk_size(DEFAULT_CHUNK);
         Ok(Self {
             reader,
-            snapshot_len: end,
+            end_offset: end,
             remaining: length,
             chunk_size: DEFAULT_CHUNK,
             done: false,
@@ -79,12 +101,12 @@ impl FileBody {
 
     /// Sets the maximum bytes read per frame.
     ///
-    /// # Errors
-    /// Returns `InvalidInput` for zero or sizes greater than `isize::MAX`.
-    pub fn with_chunk_size(mut self, chunk_size: usize) -> io::Result<Self> {
-        self.reader.set_chunk_size(chunk_size)?;
+    /// # Panics
+    /// Panics if `chunk_size` is zero or greater than `isize::MAX`.
+    pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
+        self.reader = self.reader.with_chunk_size(chunk_size);
         self.chunk_size = chunk_size;
-        Ok(self)
+        self
     }
 
     /// Cancel and settle a retained positional read and recover the supplied file.
@@ -96,7 +118,7 @@ impl FileBody {
         FileParts {
             file: parts.reader.file,
             offset: parts.reader.offset,
-            snapshot_len: self.snapshot_len,
+            end_offset: self.end_offset,
             buffer: parts.buffer,
             result: parts.result,
         }

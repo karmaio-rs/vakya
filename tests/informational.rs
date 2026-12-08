@@ -379,6 +379,7 @@ fn supplied_tcp_continue_supports_demand_before_and_after_service_return() {
                                     b"upload"
                                 );
                             }
+                            event => panic!("unexpected response event {event:?}"),
                         }
                     }
                     assert_eq!(statuses, if consume_first { vec![103, 100] } else { vec![103] });

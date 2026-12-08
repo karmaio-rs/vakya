@@ -62,14 +62,12 @@ fn observation_preserves_recycling_and_transformation_relinquishes_it() {
             full: Full::new(vec![3]),
             recycled: &recycled,
         }
-        .map_frame(|frame| {
-            frame.map_data(|mut data| {
-                data.extend_from_slice(&[4, 5]);
-                data
-            })
+        .map_data(|mut data| {
+            data.extend_from_slice(&[4, 5]);
+            data
         });
         assert_eq!(body.size_hint(), SizeHint::new());
-        assert_eq!(body.trailer_hint(), TrailerHint::MayHave);
+        assert_eq!(body.trailer_hint(), TrailerHint::None);
         // Collection shares a single transformed Vec instead of copying it.
         assert_eq!(body.collect(3).await.unwrap().as_ref(), &[3, 4, 5]);
         assert_eq!(recycled.get(), 1);

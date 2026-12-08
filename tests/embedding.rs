@@ -53,7 +53,7 @@ fn client_recovery_waits_for_flush_preserves_read_ahead_and_avoids_shutdown() {
             ))]),
             CountWriter(flags.clone()),
         ));
-        let connection: vakya::client::conn::http1::BoxedConnection<'_, Reader, CountWriter> = connection.boxed();
+        let connection: vakya::connection::BoxedConnection<'_, Reader, CountWriter> = connection.boxed();
         let pending = sender
             .start_request(
                 Request::builder()
@@ -107,7 +107,7 @@ fn server_recovery_settles_idle_read_and_preserves_bytes_returned_after_cancel()
             service,
         );
         let control = connection.control();
-        let connection: vakya::server::conn::http1::BoxedConnection<'_, Reader, CountWriter> = connection.boxed();
+        let connection: vakya::connection::BoxedConnection<'_, Reader, CountWriter> = connection.boxed();
         let mut run = pin!(connection.run_without_shutdown());
         assert!(poll(run.as_mut()).is_pending());
         control.graceful_shutdown();
