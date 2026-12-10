@@ -1,6 +1,6 @@
 //! A simple server that returns "Hello World!".
 //!
-//! Run with `cargo run --example hello --features server`.
+//! Run with `cargo run --example hello --features "http1,server"`.
 use std::{convert::Infallible, net::SocketAddr};
 
 use bytes::Bytes;

@@ -1,6 +1,6 @@
 //! Accept a form with a name and a number, then validate the fields.
 //!
-//! Run with `cargo run --example params --features server`.
+//! Run with `cargo run --example params --features "http1,server"`.
 use std::{collections::HashMap, convert::Infallible, io, net::SocketAddr};
 
 use bytes::Bytes;

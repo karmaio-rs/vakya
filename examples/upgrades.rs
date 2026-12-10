@@ -1,6 +1,6 @@
 //! A server and client demonstrating HTTP upgrades.
 //!
-//! Run with `cargo run --example upgrades --features "client,server"`.
+//! Run with `cargo run --example upgrades --features "http1,client,server"`.
 use std::{convert::Infallible, io, net::SocketAddr, str};
 
 use bytes::Bytes;

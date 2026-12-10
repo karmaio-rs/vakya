@@ -1,7 +1,7 @@
 //! A reverse proxy that forwards requests to another HTTP service.
 //!
 //! Run the [`hello`](hello.rs) example in another terminal, then:
-//! `cargo run --example gateway --features "client,server"`.
+//! `cargo run --example gateway --features "http1,client,server"`.
 use std::{io, net::SocketAddr};
 
 use vakya::{

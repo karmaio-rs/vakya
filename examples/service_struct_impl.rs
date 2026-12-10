@@ -1,6 +1,6 @@
 //! A struct that implements `Service` and shares a counter across requests.
 //!
-//! Run with `cargo run --example service_struct_impl --features server`.
+//! Run with `cargo run --example service_struct_impl --features "http1,server"`.
 use std::{cell::Cell, convert::Infallible, net::SocketAddr, rc::Rc};
 
 use bytes::Bytes;

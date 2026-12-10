@@ -1,6 +1,6 @@
 //! A JSON API plus a route that calls that API over a client connection.
 //!
-//! Run with `cargo run --example web_api --features "client,server"`.
+//! Run with `cargo run --example web_api --features "http1,client,server"`.
 use std::{convert::Infallible, io, net::SocketAddr};
 
 use bytes::Bytes;

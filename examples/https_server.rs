@@ -1,6 +1,6 @@
 //! Application-owned certificates, accepting, and TLS establishment.
 //!
-//! Usage: `cargo run --example https_server --features "server,tls" -- <address:port> <certificate.der> <pkcs8-key.der>`
+//! Usage: `cargo run --example https_server --features "http1,server,tls" -- <address:port> <certificate.der> <pkcs8-key.der>`
 use std::{net::SocketAddr, sync::Arc};
 
 use bytes::Bytes;

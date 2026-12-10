@@ -1,6 +1,6 @@
 //! An echo server that copies POST bodies back to the client.
 //!
-//! Run with `cargo run --example echo --features server`.
+//! Run with `cargo run --example echo --features "http1,server"`.
 use std::{convert::Infallible, io, net::SocketAddr};
 
 use bytes::Bytes;

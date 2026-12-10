@@ -1,6 +1,6 @@
 //! GET JSON, collect the body, and parse it with serde.
 //!
-//! Run with `cargo run --example client_json --features client`.
+//! Run with `cargo run --example client_json --features "http1,client"`.
 use serde::Deserialize;
 use vakya::{
     Request,

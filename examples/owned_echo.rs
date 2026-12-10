@@ -1,6 +1,6 @@
 //! Echo incoming frames with concrete body dispatch and owned payload forwarding.
 //!
-//! Run with `cargo run --example owned_echo --features server`, then
+//! Run with `cargo run --example owned_echo --features "http1,server"`, then
 //! `curl localhost:3000/echo -X POST -d 'hello'`.
 use bytes::Bytes;
 use std::{convert::Infallible, net::SocketAddr};

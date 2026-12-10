@@ -1,6 +1,6 @@
 //! Serve one application-selected file without path routing or filesystem policy.
 //!
-//! Run `cargo run --example file_server --features server,fs -- ./Cargo.toml`.
+//! Run `cargo run --example file_server --features "http1,server,fs" -- ./Cargo.toml`.
 use std::{io, net::SocketAddr};
 use vakya::{
     Request, Response,

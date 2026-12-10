@@ -1,6 +1,6 @@
 //! Send HTTP 103 Early Hints before the final response.
 //!
-//! Run with `cargo run --example informational --features server`.
+//! Run with `cargo run --example informational --features "http1,server"`.
 use std::net::SocketAddr;
 
 use bytes::Bytes;

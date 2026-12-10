@@ -5,7 +5,7 @@ It provides caller-driven client and server connections, streaming bodies, infor
 
 Applications provide established transports and own dialing, listeners, task supervision, TLS configuration, connection pools, and retries. Vakya handles HTTP framing and connection execution.
 
-> **Alpha:** Vakya is an early release. APIs and behavior may change between prereleases.
+> Vakya is pre-1.0. Breaking changes are made in minor releases (0.1 → 0.2) and listed in the [changelog](CHANGELOG.md).
 
 ## What Vakya provides
 
@@ -24,8 +24,8 @@ Rust **1.95** or newer is required.
 
 ```toml
 [dependencies]
-vakya = { version = "0.1.0-alpha.1", features = ["http1", "client", "server"] }
-karmaio = { version = "0.1.0", default-features = false, features = ["bytes", "net"] }
+vakya = { version = "0.1", features = ["http1", "client", "server"] }
+karmaio = { version = "0.2", features = ["macros", "net"] }
 ```
 
 No Vakya features are enabled by default:

@@ -1,6 +1,6 @@
 //! A simple CLI HTTP client that prints the response status, headers, and body.
 //!
-//! Run with `cargo run --example client --features client -- http://127.0.0.1:3000/`.
+//! Run with `cargo run --example client --features "http1,client" -- http://127.0.0.1:3000/`.
 use std::{
     env,
     io::{self, Write},

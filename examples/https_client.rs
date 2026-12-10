@@ -1,6 +1,6 @@
 //! Application-owned TLS configuration and dialing over an explicit socket address.
 //!
-//! Usage: `cargo run --example https_client --features "client,tls" -- <address:port> <server-name> <ca.der>`
+//! Usage: `cargo run --example https_client --features "http1,client,tls" -- <address:port> <server-name> <ca.der>`
 use std::{
     io::{self, Write},
     net::SocketAddr,

@@ -1,6 +1,6 @@
 //! A simple HTTP proxy that forwards requests and tunnels `CONNECT`.
 //!
-//! 1. `cargo run --example http_proxy --features "client,server"`
+//! 1. `cargo run --example http_proxy --features "http1,client,server"`
 //! 2. `export http_proxy=http://127.0.0.1:8100`
 //! 3. `curl -i http://example.com/`
 use std::{convert::Infallible, io, net::SocketAddr};

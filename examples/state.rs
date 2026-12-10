@@ -1,7 +1,7 @@
 //! Share request-local state across connections with `Rc` and `Cell`.
 //!
 //! Vakya does not require `Send` or `Sync` on application state. Run with
-//! `cargo run --example state --features server`.
+//! `cargo run --example state --features "http1,server"`.
 use std::{cell::Cell, net::SocketAddr, rc::Rc};
 
 use bytes::Bytes;
