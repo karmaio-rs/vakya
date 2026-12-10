@@ -34,6 +34,22 @@ impl Drop for Fixture {
     }
 }
 
+/// Opens a standard-library file that Karmaio can adopt with `File::from_std`.
+///
+/// On Windows, Karmaio attaches the file to its I/O completion port, which
+/// accepts only handles opened for overlapped I/O.
+fn open_std(path: &std::path::Path) -> std::fs::File {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        options.custom_flags(FILE_FLAG_OVERLAPPED);
+    }
+    options.open(path).unwrap()
+}
+
 #[test]
 fn file_snapshot_zero_partial_chunks_and_growth_preserve_exact_remaining_length() {
     karmaio::Runtime::new().unwrap().block_on(async {
@@ -100,7 +116,7 @@ fn file_shrinkage_reports_premature_eof_and_remains_terminal() {
 fn supplied_file_reads_start_at_zero_without_moving_the_descriptor_cursor() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let fixture = Fixture::new(b"contents");
-        let mut file = std::fs::File::open(&fixture.0).unwrap();
+        let mut file = open_std(&fixture.0);
         file.seek(SeekFrom::Start(3)).unwrap();
         let mut observer = file.try_clone().unwrap();
         let file = karmaio::fs::File::from_std(file).unwrap();
@@ -153,7 +169,7 @@ fn file_decomposition_preserves_a_pending_or_raced_read_without_further_io() {
 fn file_extent_reads_configured_offset_and_length() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let fixture = Fixture::new(b"0123456789abcdef");
-        let mut file = std::fs::File::open(&fixture.0).unwrap();
+        let mut file = open_std(&fixture.0);
         file.seek(SeekFrom::Start(5)).unwrap();
         let mut observer = file.try_clone().unwrap();
         let file = karmaio::fs::File::from_std(file).unwrap();
