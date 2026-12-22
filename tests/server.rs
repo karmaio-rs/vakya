@@ -361,6 +361,61 @@ fn a_declared_length_frames_a_mapped_body() {
 }
 
 #[test]
+fn early_responses_survive_an_upload_that_is_never_read() {
+    use std::io::{Read, Write};
+    const UPLOAD: usize = 4 * 1024 * 1024;
+
+    karmaio::Runtime::new().unwrap().block_on(async {
+        for partly_read in [false, true] {
+            let listener = karmaio::net::tcp::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            // This client reads only after it has sent everything.
+            let peer = std::thread::spawn(move || {
+                let head = format!("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: {UPLOAD}\r\n\r\n");
+                peer.write_all(head.as_bytes())?;
+                peer.write_all(&vec![b'x'; UPLOAD])?;
+                let mut response = String::new();
+                peer.read_to_string(&mut response).map(|_| response)
+            });
+            let service = service_fn(async |request: Request<Incoming>| {
+                if partly_read {
+                    request.into_body().next_frame().await.unwrap().unwrap();
+                }
+                Ok::<_, Infallible>(Response::builder().status(413).body(Empty::new()).unwrap())
+            });
+            let result = Builder::new().serve_connection(stream, service).run().await;
+            assert!(matches!(result.unwrap(), vakya::connection::ConnectionOutcome::Closed));
+            let response = peer.join().unwrap().expect("the upload must not be reset");
+            assert!(response.starts_with("HTTP/1.1 413 "));
+            assert!(response.contains("connection: close\r\n"));
+        }
+    });
+}
+
+#[test]
+fn a_peer_that_never_finishes_its_upload_cannot_hold_the_connection() {
+    use std::{
+        io::Write,
+        time::{Duration, Instant},
+    };
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let listener = karmaio::net::tcp::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        peer.write_all(b"POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 9\r\n\r\nsome")
+            .unwrap();
+        let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Empty::new())));
+        let started = Instant::now();
+        let connection = Builder::new().serve_connection(stream, service).run();
+        let result = karmaio::time::timeout(Duration::from_secs(10), connection).await;
+        result.expect("the wait for the peer is bounded").unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        drop(peer);
+    });
+}
+
+#[test]
 fn http10_clients_receive_streamed_bodies_until_close() {
     karmaio::Runtime::new().unwrap().block_on(async {
         for keep_alive in [false, true] {

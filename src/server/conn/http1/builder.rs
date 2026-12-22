@@ -64,6 +64,9 @@ impl Builder {
     /// heads still incomplete when [`Self::head_timeout`] expires get 408.
     /// Defaults to `true`. Partial heads that end at EOF, and connections closed
     /// by [`Self::idle_timeout`], still close without a response.
+    ///
+    /// After the response, the connection discards input until the peer closes,
+    /// for up to one second, so that a peer that is still sending receives it.
     pub fn auto_error_response(&mut self, enabled: bool) -> &mut Self {
         self.config.auto_error_response = enabled;
         self

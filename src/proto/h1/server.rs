@@ -30,7 +30,7 @@ use http::{
     header::{CONNECTION, DATE},
 };
 use karmaio::{
-    io::{AsyncWrite, IntoOwnedSplit},
+    io::{AsyncRead, AsyncWrite, IntoOwnedSplit},
     runtime::{CancellationSource, FutureExt},
 };
 use std::{
@@ -38,8 +38,12 @@ use std::{
     future::poll_fn,
     pin::pin,
     task::Poll,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+/// How long a connection that ends before its peer finished sending keeps
+/// discarding input.
+const LINGER: Duration = Duration::from_secs(1);
 
 pub(crate) async fn run<I, S, B>(
     io: I,
@@ -116,21 +120,21 @@ where
                 }
                 let failure = Error::new(ErrorKind::Timeout, "HTTP head deadline exceeded")
                     .with_detail(ErrorDetail::Timeout(TimeoutPhase::Head));
-                return Err(reply_and_close(&mut writer, StatusCode::REQUEST_TIMEOUT, failure, &config, shutdown).await);
+                break Err((StatusCode::REQUEST_TIMEOUT, failure));
             }
 
             match parser.head_len(buffer.bytes()) {
                 Ok(Some(consumed)) => {
                     let input = buffer.take_shared_prefix(consumed)?;
                     match parser.parse_shared(input).and_then(RequestHead::validate_received) {
-                        Ok(head) => break head,
+                        Ok(head) => break Ok(head),
                         Err(error) => {
-                            return Err(reply_illegal_head(&mut writer, error, &config, shutdown).await);
+                            break Err(illegal_head(error));
                         }
                     }
                 }
                 Err(error) => {
-                    return Err(reply_illegal_head(&mut writer, error, &config, shutdown).await);
+                    break Err(illegal_head(error));
                 }
                 Ok(None) => {
                     let mut read = pin!(
@@ -169,7 +173,7 @@ where
                         }
                         Err(error) if error.kind() == ErrorKind::Timeout => {
                             let status = StatusCode::REQUEST_TIMEOUT;
-                            return Err(reply_and_close(&mut writer, status, error, &config, shutdown).await);
+                            break Err((status, error));
                         }
                         Err(error) => return Err(error),
                     };
@@ -189,6 +193,18 @@ where
                         deadline = crate::io::deadline::after(config.h1.head_timeout);
                     }
                 }
+            }
+        };
+        let head = match head {
+            Ok(head) => head,
+            Err((status, failure)) => {
+                let input = ReceiveResources {
+                    reader: &mut reader,
+                    strategy,
+                    buffer,
+                    parser: (),
+                };
+                return Err(reply_and_close(&mut writer, input, status, failure, &config, shutdown).await);
             }
         };
         let span = exchanges.next();
@@ -249,6 +265,17 @@ where
         }));
     }
     writer.shutdown().with_cancellation(shutdown.token()).await?;
+    // The response came before the end of the request body, which the peer may
+    // still be sending.
+    if !can_recover {
+        let input = ReceiveResources {
+            reader: &mut reader,
+            strategy,
+            buffer,
+            parser: (),
+        };
+        linger(input, shutdown).await;
+    }
     Ok(ConnectionOutcome::Closed)
 }
 
@@ -683,24 +710,22 @@ where
     Ok(())
 }
 
-async fn reply_illegal_head<W: AsyncWrite>(
-    writer: &mut W,
-    error: HeadError,
-    config: &ServerConfig,
-    shutdown: &CancellationSource,
-) -> Error {
+/// The status that answers a head this server cannot accept, with the failure
+/// that its driver reports.
+fn illegal_head(error: HeadError) -> (StatusCode, Error) {
     let status = match error {
         HeadError::Limit(_) => StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
         _ => StatusCode::BAD_REQUEST,
     };
-    reply_and_close(writer, status, Error::from(error), config, shutdown).await
+    (status, Error::from(error))
 }
 
 /// Writes a bodyless `status` response with `Connection: close` when automatic
 /// error responses are enabled, shuts the transport down, and returns `failure`.
 /// Write failures are ignored: the original failure is what the driver reports.
-async fn reply_and_close<W: AsyncWrite>(
+async fn reply_and_close<R: AsyncRead, W: AsyncWrite>(
     writer: &mut W,
+    input: ReceiveResources<'_, R, ()>,
     status: StatusCode,
     failure: Error,
     config: &ServerConfig,
@@ -730,7 +755,7 @@ async fn reply_and_close<W: AsyncWrite>(
         return failure;
     };
 
-    let _ = async {
+    let written = async {
         let (result, _) = write_all(writer, head.bytes, Some(shutdown.token())).await.into_parts();
         result?;
         writer.flush().with_cancellation(shutdown.token()).await?;
@@ -738,7 +763,31 @@ async fn reply_and_close<W: AsyncWrite>(
         Ok::<(), Error>(())
     }
     .await;
+    if written.is_ok() {
+        linger(input, shutdown).await;
+    }
     failure
+}
+
+/// Discards input until the peer closes, for up to [`LINGER`]. Call this after
+/// shutting down the writer. Closing a socket with unread input can reset it and
+/// destroy the response before the peer reads it (RFC 9112, section 9.6).
+/// Failures end the wait and are ignored: the response is already sent.
+async fn linger<R: AsyncRead>(input: ReceiveResources<'_, R, ()>, shutdown: &CancellationSource) {
+    let deadline = crate::io::deadline::after(Some(LINGER));
+    let mut buffer = input.buffer;
+    loop {
+        karmaio::runtime::coop::consume_budget().await;
+        let _ = buffer.take_all();
+        let (status, returned) = input
+            .strategy
+            .read_until(input.reader, buffer, Some(shutdown.token()), deadline)
+            .await;
+        buffer = returned;
+        if !matches!(status, Ok(ReadStatus::Data(_))) {
+            return;
+        }
+    }
 }
 
 thread_local! {

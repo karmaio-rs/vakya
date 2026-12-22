@@ -29,6 +29,7 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 - A server that shuts down gracefully during a request adds `Connection: close` to the response, unless its transport is to be recovered.
 - A `HEAD` response with an empty body no longer gets a synthesized `Content-Length: 0`.
 - The connection decides the HTTP version of the messages it sends. Requests marked HTTP/2 or HTTP/3 are sent as HTTP/1.1, and responses use the version of their request. Before, forwarding an HTTP/2 message failed, and a response marked HTTP/1.0 was sent as such to HTTP/1.1 clients.
+- A server that closes a connection before the client finished sending discards input after its response, until the client closes or for up to one second, so that the client receives the response instead of a connection reset. This applies to services that respond without reading a large body, and to 400, 408, and 431 replies to rejected request heads.
 
 ### Fixed
 
