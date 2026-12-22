@@ -3,6 +3,8 @@ mod support;
 use bytes::Bytes;
 use std::pin::pin;
 use support::future::poll;
+#[cfg(feature = "client")]
+use support::transport::{AnsweringReader, RequestWriter, answering};
 use support::transport::{ReadStep, Reader};
 #[cfg(feature = "server")]
 use vakya::body::Empty;
@@ -47,13 +49,14 @@ fn client_recovery_waits_for_flush_preserves_read_ahead_and_avoids_shutdown() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let flags = flags();
         let mut body = Full::new(Bytes::from_static(b"upload"));
-        let (sender, connection) = vakya::client::conn::http1::Builder::new().handshake((
+        let (sender, connection) = vakya::client::conn::http1::Builder::new().handshake(answering(
             Reader::new([ReadStep::Data(Bytes::from_static(
                 b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\nprefix",
             ))]),
             CountWriter(flags.clone()),
         ));
-        let connection: vakya::connection::BoxedConnection<'_, Reader, CountWriter> = connection.boxed();
+        let connection: vakya::connection::BoxedConnection<'_, AnsweringReader, RequestWriter<CountWriter>> =
+            connection.boxed();
         let pending = sender
             .start_request(
                 Request::builder()
@@ -66,6 +69,7 @@ fn client_recovery_waits_for_flush_preserves_read_ahead_and_avoids_shutdown() {
             .unwrap();
         let mut run = pin!(connection.run_without_shutdown());
         assert!(poll(run.as_mut()).is_pending());
+        assert!(poll(run.as_mut()).is_pending()); // The peer answered.
         pending.response().await.unwrap();
         assert!(poll(run.as_mut()).is_pending());
         assert!(flags.flushing.get());
@@ -76,8 +80,8 @@ fn client_recovery_waits_for_flush_preserves_read_ahead_and_avoids_shutdown() {
         };
         assert_eq!(parts.read_ahead, "prefix");
         assert!(flags.output.borrow().ends_with(b"upload"));
-        assert_eq!(parts.reader.submissions, 1);
-        assert!(std::rc::Rc::ptr_eq(&parts.writer.0, &flags));
+        assert_eq!(parts.reader.reader.submissions, 1);
+        assert!(std::rc::Rc::ptr_eq(&parts.writer.writer.0, &flags));
         assert_eq!(flags.shutdowns.get(), 0);
     });
 }
@@ -212,7 +216,7 @@ fn client_recovery_mode_still_retires_upload_abort_and_body_abandonment() {
             } else {
                 b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n".as_slice()
             };
-            let (sender, connection) = vakya::client::conn::http1::Builder::new().handshake((
+            let (sender, connection) = vakya::client::conn::http1::Builder::new().handshake(answering(
                 Reader::new([ReadStep::Data(Bytes::from_static(wire))]),
                 CountWriter(flags.clone()),
             ));
@@ -229,6 +233,7 @@ fn client_recovery_mode_still_retires_upload_abort_and_body_abandonment() {
             let upload = pending.control();
             let mut run = pin!(connection.run_without_shutdown());
             assert!(poll(run.as_mut()).is_pending());
+            assert!(poll(run.as_mut()).is_pending()); // The peer answered.
             let response = pending.response().await.unwrap();
             if abort {
                 upload.abort();

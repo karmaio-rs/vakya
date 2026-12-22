@@ -4,10 +4,11 @@ use support::future::pair;
 
 use bytes::Bytes;
 use std::convert::Infallible;
-use support::transport::{ReadStep, Reader, Writer};
+use support::transport::{ReadStep, Reader, Writer, answering};
 use vakya::{
     Request, Response,
     body::{Empty, Incoming},
+    client::SendError,
     client::conn::http1::Builder as Client,
     connection::ConnectionOutcome,
     error::{Error, ErrorDetail, ErrorKind, LimitKind},
@@ -55,7 +56,7 @@ fn both_roles_enforce_total_extension_budgets_after_other_limit_updates() {
             client.outgoing_trailer_limit(256);
             let mut wire = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
             wire.extend_from_slice(body);
-            let (sender, connection) = client.handshake::<_, Empty>((fragmented(wire), Writer::limited(3)));
+            let (sender, connection) = client.handshake::<_, Empty>(answering(fragmented(wire), Writer::limited(3)));
             let pending = sender
                 .start_request(
                     Request::builder()
@@ -68,7 +69,8 @@ fn both_roles_enforce_total_extension_budgets_after_other_limit_updates() {
                 .unwrap();
             drop(sender);
             let (run, drain) = pair(connection.run(), async {
-                pending.response().await?.into_body().drain(32).await
+                let response = pending.response().await.map_err(SendError::into_error)?;
+                response.into_body().drain(32).await
             })
             .await;
             check(run, allowed);

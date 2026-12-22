@@ -6,6 +6,15 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 
 ## [Unreleased]
 
+### Added
+
+- Client connections watch the transport between requests. If the peer closes an idle connection or sends unsolicited data, the driver ends and `SendRequest::is_closed` becomes true. `Connection::run_without_shutdown` keeps its earlier behavior and does not watch.
+- `SendError::into_error`.
+
+### Changed (breaking)
+
+- A queued request that the driver never started, because the connection closed first, comes back unchanged in `SendError::Submission`. For this, `PendingResponse` has the request body type as a parameter, and its `response` and `next_event` methods return `SendError` instead of `Error`.
+
 ## [0.1.0] - 2026-12-10
 
 First release of the 0.1 series. Requires Rust 1.95 and Karmaio 0.2.1.

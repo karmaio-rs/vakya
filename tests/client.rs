@@ -7,7 +7,7 @@ use karmaio::{
 };
 use std::{cell::Cell, convert::Infallible, io, pin::pin, rc::Rc, task::Poll};
 use support::future::{pair, poll};
-use support::transport::{Gate, ReadStep, Reader, Writer};
+use support::transport::{Gate, ReadStep, Reader, Writer, answering};
 use support::transport::{ObservedWriter, output};
 #[cfg(feature = "server")]
 use vakya::Response;
@@ -43,7 +43,7 @@ fn unsolicited_read_ahead_never_becomes_a_later_response() {
                 "HTTP/1.1 200 OK\r\n{framing}HTTP/1.1 201 Created\r\nContent-Length: 6\r\n\r\nPOISON"
             ));
             let (writer, output) = ObservedWriter::new();
-            let (sender, driver) = Builder::new().handshake((Reader::new([ReadStep::Data(wire)]), writer));
+            let (sender, driver) = Builder::new().handshake(answering(Reader::new([ReadStep::Data(wire)]), writer));
             let app = async {
                 let mut pending = sender.start_request(request(Empty::new())).await.unwrap();
                 let completion = pending.take_completion().unwrap();
@@ -78,7 +78,9 @@ fn preserved_response_header_case_is_reused_when_forwarded() {
             )),
         ]);
         let (writer, bytes) = ObservedWriter::new();
-        let (sender, driver) = Builder::new().preserve_header_case(true).handshake((input, writer));
+        let (sender, driver) = Builder::new()
+            .preserve_header_case(true)
+            .handshake(answering(input, writer));
         let app = async {
             let response = sender.send_request(request(Empty::new())).await.unwrap();
             let (parts, body) = response.into_parts();
@@ -120,7 +122,7 @@ fn non_canonical_reason_phrases_are_recorded_on_responses() {
             .map(|step| ReadStep::Data(Bytes::from_static(step))),
         );
         let (writer, _) = ObservedWriter::new();
-        let (sender, driver) = Builder::new().handshake((input, writer));
+        let (sender, driver) = Builder::new().handshake(answering(input, writer));
         let app = async {
             let mut phrases = Vec::new();
             for _ in 0..4 {
@@ -152,7 +154,7 @@ fn forwarded_reason_phrase_is_written_by_the_server() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let upstream = reader(b"HTTP/1.1 418 Short And Stout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         let (writer, _) = ObservedWriter::new();
-        let (sender, driver) = Builder::new().handshake((upstream, writer));
+        let (sender, driver) = Builder::new().handshake(answering(upstream, writer));
         let service = service_fn(async |_request: vakya::Request<Incoming>| {
             let (parts, body) = sender.send_request(request(Empty::new())).await.unwrap().into_parts();
             body.collect(0).await.unwrap();
@@ -183,7 +185,7 @@ fn title_case_headers_applies_to_generated_fields_and_trailers() {
         let (writer, bytes) = ObservedWriter::new();
         let mut builder = Builder::new();
         builder.title_case_headers(true);
-        let (sender, driver) = builder.handshake((input, writer));
+        let (sender, driver) = builder.handshake(answering(input, writer));
         let app = async {
             let mut trailers = HeaderMap::new();
             trailers.insert("x-upload-checksum", "complete".parse().unwrap());
@@ -329,7 +331,7 @@ fn early_finals_preserve_borrowed_uploads_and_reuse_waits_for_both_directions() 
             let wire = Bytes::from(format!("HTTP/1.1 {status} Response\r\nContent-Length: 2\r\n\r\nok"));
             let next_response = Gate::default();
             let (writer, bytes) = ObservedWriter::new();
-            let (sender, driver) = Builder::new().handshake((
+            let (sender, driver) = Builder::new().handshake(answering(
                 Reader::new([
                     ReadStep::Data(wire),
                     ReadStep::Wait(next_response.clone()),
@@ -351,6 +353,7 @@ fn early_finals_preserve_borrowed_uploads_and_reuse_waits_for_both_directions() 
             let mut driver = pin!(driver.run());
             let mut response = pin!(pending.response());
             assert!(poll(driver.as_mut()).is_pending());
+            assert!(poll(driver.as_mut()).is_pending()); // The peer answered.
             let Poll::Ready(Ok(response)) = poll(response.as_mut()) else {
                 panic!("early head missing")
             };
@@ -439,7 +442,7 @@ fn request_resources_outlive_completed_upload_until_receive_settles() {
         let dropped = Cell::new(false);
         let extension_dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gate = Gate::default();
-        let (sender, driver) = Builder::new().handshake((
+        let (sender, driver) = Builder::new().handshake(answering(
             Reader::new([
                 ReadStep::Data(Bytes::from_static(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")),
                 ReadStep::Wait(gate.clone()),
@@ -489,7 +492,7 @@ fn explicit_upload_abort_after_final_delivery_retires_connection() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let produced = Cell::new(false);
         let recycled = Cell::new(0);
-        let (sender, driver) = Builder::new().handshake((
+        let (sender, driver) = Builder::new().handshake(answering(
             reader(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"),
             Writer::limited(128),
         ));
@@ -506,6 +509,7 @@ fn explicit_upload_abort_after_final_delivery_retires_connection() {
         let mut driver = pin!(driver.run());
         let mut response = pin!(pending.response());
         assert!(poll(driver.as_mut()).is_pending());
+        assert!(poll(driver.as_mut()).is_pending()); // The peer answered.
         assert!(matches!(poll(response.as_mut()), Poll::Ready(Ok(_))));
         control.abort();
         driver.await.unwrap();
@@ -524,7 +528,7 @@ fn waiter_and_incoming_abandonment_retire_without_waiting_for_producer() {
         for before in [true, false] {
             let produced = Cell::new(false);
             let recycled = Cell::new(0);
-            let (sender, driver) = Builder::new().handshake((
+            let (sender, driver) = Builder::new().handshake(answering(
                 reader(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
                 Writer::limited(128),
             ));
@@ -544,6 +548,7 @@ fn waiter_and_incoming_abandonment_retire_without_waiting_for_producer() {
                 assert_eq!(driver.await.unwrap_err().kind(), ErrorKind::Canceled);
                 assert_eq!(completion.await.unwrap_err().kind(), ErrorKind::Canceled);
             } else {
+                assert!(poll(driver.as_mut()).is_pending()); // The peer answered.
                 let response = pending.response().await.unwrap();
                 drop(response);
                 driver.await.unwrap();
@@ -561,7 +566,7 @@ fn waiter_and_incoming_abandonment_retire_without_waiting_for_producer() {
 #[test]
 fn last_sender_drop_finishes_accepted_work_and_dropped_permits_wake_idle_driver() {
     karmaio::Runtime::new().unwrap().block_on(async {
-        let (sender, driver) = Builder::new().handshake((
+        let (sender, driver) = Builder::new().handshake(answering(
             reader(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
             Writer::limited(128),
         ));
@@ -570,7 +575,7 @@ fn last_sender_drop_finishes_accepted_work_and_dropped_permits_wake_idle_driver(
         let (result, response) = pair(driver.run(), pending.response()).await;
         result.unwrap();
         response.unwrap();
-        let (sender, driver) = Builder::new().handshake::<_, Empty>((reader(b""), Writer::limited(128)));
+        let (sender, driver) = Builder::new().handshake::<_, Empty>(answering(reader(b""), Writer::limited(128)));
         let permit = sender.reserve().await.unwrap();
         drop(sender);
         let mut driver = pin!(driver.run());
@@ -589,7 +594,7 @@ fn encoding_peer_and_transport_failures_reach_driver_and_waiter() {
             } else {
                 reader(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n")
             };
-            let (sender, driver) = Builder::new().handshake((reader, Writer::limited(128)));
+            let (sender, driver) = Builder::new().handshake(answering(reader, Writer::limited(128)));
             let mut request = request(Empty::new());
             if case == 0 {
                 request.headers_mut().insert("content-length", "5".parse().unwrap());
@@ -603,7 +608,7 @@ fn encoding_peer_and_transport_failures_reach_driver_and_waiter() {
             assert_eq!(driver_error.kind(), expected);
             assert_eq!(receipt_error.kind(), expected);
             assert_eq!(receipt_error.detail(), driver_error.detail());
-            let error = response.unwrap_err();
+            let error = response.unwrap_err().into_error();
             assert_eq!(error.detail(), driver_error.detail());
             assert_eq!(error.kind(), expected);
             if case == 2 {
@@ -651,7 +656,7 @@ fn send_failure_settles_submitted_read_and_preserves_its_source() {
         let (driver, response) = pair(driver, response).await;
         for error in [
             driver.unwrap_err(),
-            response.unwrap_err(),
+            response.unwrap_err().into_error(),
             completion.await.unwrap_err(),
         ] {
             assert_eq!(error.kind(), ErrorKind::Io);
@@ -752,13 +757,16 @@ fn upload_abort_racing_successful_flush_still_retires_connection() {
             gate: gate.clone(),
             submitted: submitted.clone(),
         };
-        let (sender, driver) =
-            Builder::new().handshake((reader(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), writer));
+        let (sender, driver) = Builder::new().handshake(answering(
+            reader(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+            writer,
+        ));
         let mut pending = sender.start_request(request(Empty::new())).await.unwrap();
         let mut completion = pin!(pending.take_completion().unwrap());
         let control = pending.control();
         let mut driver = pin!(driver.run());
         assert!(poll(driver.as_mut()).is_pending());
+        assert!(poll(driver.as_mut()).is_pending()); // The peer answered.
         assert!(submitted.get());
         let response = pending.response().await.unwrap();
         drop(response);

@@ -7,7 +7,7 @@ use karmaio::{
 };
 use std::{cell::Cell, convert::Infallible, io, pin::pin, rc::Rc};
 use support::future::{pair, poll};
-use support::transport::{Gate, ReadStep, Reader, Writer};
+use support::transport::{Gate, ReadStep, Reader, Writer, answering};
 use vakya::{
     Request,
     body::{Body, Empty, Frame, SizeHint, TrailerHint},
@@ -52,8 +52,12 @@ impl Body for TerminalBody {
 fn reuse_waits_for_producer_terminal_checks_and_not_application_owned_payloads() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let gate = Gate::default();
-        let (sender, driver) = Builder::new().handshake((
-            reader(b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\ny"),
+        let (sender, driver) = Builder::new().handshake(answering(
+            // The unused second response keeps the peer's side open while idle.
+            Reader::new([
+                ReadStep::Data(Bytes::from_static(b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\ny")),
+                ReadStep::Data(Bytes::from_static(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")),
+            ]),
             Writer::new([]),
         ));
         let shutdown = driver.control();
@@ -70,6 +74,7 @@ fn reuse_waits_for_producer_terminal_checks_and_not_application_owned_payloads()
         assert!(poll(completion.as_mut()).is_pending()); // Receipt doesn't drive HTTP.
         let mut driver = pin!(driver.run());
         assert!(poll(driver.as_mut()).is_pending());
+        assert!(poll(driver.as_mut()).is_pending()); // The peer answered.
         let mut response = pending.response().await.unwrap();
         assert!(poll(completion.as_mut()).is_pending());
         let frame = {
@@ -127,7 +132,7 @@ fn closing_receipts_wait_for_shutdown_and_outer_failure_composition() {
             } else {
                 b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".as_slice()
             };
-            let (sender, driver) = Builder::new().handshake((
+            let (sender, driver) = Builder::new().handshake(answering(
                 reader(wire),
                 ShutdownWriter {
                     complete: complete.clone(),
@@ -205,13 +210,16 @@ fn closing_receipts_wait_for_shutdown_and_outer_failure_composition() {
 fn receipt_drop_does_not_cancel_and_driver_drop_never_certifies_settlement() {
     karmaio::Runtime::new().unwrap().block_on(async {
         for active in [false, true] {
-            let (sender, driver) =
-                Builder::new().handshake((reader(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"), Writer::new([])));
+            let (sender, driver) = Builder::new().handshake(answering(
+                reader(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"),
+                Writer::new([]),
+            ));
             let mut pending = sender.start_request(request(Empty::new())).await.unwrap();
             let completion = pending.take_completion().unwrap();
             if active {
                 let mut run = Box::pin(driver.run());
                 assert!(poll(run.as_mut()).is_pending());
+                assert!(poll(run.as_mut()).is_pending()); // The peer answered.
                 pending.response().await.unwrap();
                 drop(run);
             } else {
@@ -222,7 +230,7 @@ fn receipt_drop_does_not_cancel_and_driver_drop_never_certifies_settlement() {
             assert_eq!(error.kind(), ErrorKind::Closed);
             assert_eq!(error.detail(), Some(ErrorDetail::DriverLost));
         }
-        let (sender, driver) = Builder::new().handshake((
+        let (sender, driver) = Builder::new().handshake(answering(
             reader(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
             Writer::new([]),
         ));
@@ -245,7 +253,7 @@ fn upgrade_receipts_follow_claimed_and_unclaimed_transport_delivery() {
                 } else {
                     b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: test/1\r\n\r\nraw".as_slice()
                 };
-                let (sender, driver) = Builder::new().handshake((reader(wire), Writer::new([])));
+                let (sender, driver) = Builder::new().handshake(answering(reader(wire), Writer::new([])));
                 let request = if tunnel {
                     Request::builder()
                         .method("CONNECT")
@@ -308,7 +316,7 @@ fn abandoned_body_receipt_waits_for_retained_read_settlement() {
             ReadStep::Wait(complete.clone()),
             ReadStep::Error(karmaio::runtime::operation_canceled()),
         ]);
-        let (sender, driver) = Builder::new().handshake((input, Writer::new([])));
+        let (sender, driver) = Builder::new().handshake(answering(input, Writer::new([])));
         let mut pending = sender.start_request(request(Empty::new())).await.unwrap();
         let mut receipt = pin!(pending.take_completion().unwrap());
         let mut driver = pin!(driver.run());

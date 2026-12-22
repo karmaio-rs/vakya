@@ -422,14 +422,17 @@ fn tls_protocol_failure_retains_the_original_rustls_source() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let (client, server) = connected(Some(HTTP_11_ALPN)).await;
         let (mut raw, _) = server.into_parts().unwrap();
-        raw.write_all(Bytes::from_static(b"HTTP/1.1 200 OK\r\n\r\n"))
-            .await
-            .0
-            .unwrap();
         let (sender, client) = Client::new().handshake_tls::<_, Empty>(client).unwrap();
         let pending = sender.start_request(request(Empty::new())).await.unwrap();
-        let (driver, response) = pair(client.run(), pending.response()).await;
-        for error in [driver.err().unwrap(), response.err().unwrap()] {
+        let peer = async {
+            assert_ne!(raw.read(Vec::with_capacity(1024)).await.0.unwrap(), 0);
+            raw.write_all(Bytes::from_static(b"HTTP/1.1 200 OK\r\n\r\n"))
+                .await
+                .0
+                .unwrap();
+        };
+        let (driver, (response, ())) = pair(client.run(), pair(pending.response(), peer)).await;
+        for error in [driver.err().unwrap(), response.err().unwrap().into_error()] {
             assert_eq!(error.kind(), ErrorKind::Tls);
             let source = std::error::Error::source(&error)
                 .unwrap()
@@ -562,5 +565,62 @@ fn graceful_server_completion_sends_tls_close_notification() {
         assert!(matches!(result.unwrap(), ConnectionOutcome::Closed));
         assert!(received.starts_with(b"HTTP/1.1 200"));
         assert!(received.ends_with(b"\r\n\r\n"));
+    });
+}
+
+/// Exchange one request, then return the settled pieces of an idle connection.
+async fn exchange_once(sender: &vakya::client::SendRequest<Empty>, server: &mut ServerTlsStream<TcpStream>) {
+    let peer = async {
+        assert_ne!(server.read(Vec::with_capacity(1024)).await.0.unwrap(), 0);
+        let response = Bytes::from_static(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        server.write_all(response).await.0.unwrap();
+        server.flush().await.unwrap();
+    };
+    let (response, ()) = pair(sender.send_request(request(Empty::new())), peer).await;
+    assert_eq!(response.unwrap().status(), 200);
+}
+
+#[test]
+fn idle_tls_connections_observe_the_peer_closing_and_close_cleanly_themselves() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        for peer_closes in [true, false] {
+            let (client, mut server) = connected(Some(HTTP_11_ALPN)).await;
+            let (sender, client) = Client::new().handshake_tls::<_, Empty>(client).unwrap();
+            let driver = spawn_local(client.run());
+            exchange_once(&sender, &mut server).await;
+            if peer_closes {
+                server.shutdown().await.unwrap();
+                let result = driver.await.unwrap();
+                assert!(sender.is_closed());
+                assert_closed(result, "client", Some(HTTP_11_ALPN));
+            } else {
+                drop(sender);
+                assert_closed(driver.await.unwrap(), "client", Some(HTTP_11_ALPN));
+                // A close alert reads as a clean end; without one this fails.
+                assert_eq!(server.read(Vec::with_capacity(8)).await.0.unwrap(), 0);
+            }
+        }
+    });
+}
+
+#[test]
+fn recovery_from_an_idle_tls_connection_returns_a_usable_session() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let (client, mut server) = connected(Some(HTTP_11_ALPN)).await;
+        let (sender, client) = Client::new().handshake_tls::<_, Empty>(client).unwrap();
+        let driver = spawn_local(client.run_without_shutdown());
+        exchange_once(&sender, &mut server).await;
+        drop(sender);
+        let ConnectionOutcome::Recovered(mut parts) = driver.await.unwrap().unwrap() else {
+            panic!("missing recovered transport")
+        };
+        parts.writer.write_all(Bytes::from_static(b"ping")).await.0.unwrap();
+        parts.writer.flush().await.unwrap();
+        let (count, bytes) = server.read(Vec::with_capacity(8)).await.into_parts();
+        assert_eq!((count.unwrap(), bytes.as_slice()), (4, b"ping".as_slice()));
+        server.write_all(Bytes::from_static(b"pong")).await.0.unwrap();
+        server.flush().await.unwrap();
+        let (count, bytes) = parts.reader.read(Vec::with_capacity(8)).await.into_parts();
+        assert_eq!((count.unwrap(), bytes.as_slice()), (4, b"pong".as_slice()));
     });
 }

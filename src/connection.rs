@@ -118,9 +118,12 @@ where
     ///
     /// This selects recovery before driving starts and avoids local transport
     /// shutdown on clean closure. Pending reads and flushes still settle, and
-    /// unread input is preserved. Upgrade outcomes remain unchanged. Protocol,
-    /// body, and I/O failures, explicit abort, and unfinished body abandonment
-    /// do not return recovered parts. The peer may already have closed its side.
+    /// unread input is preserved. A client in this mode does not watch an idle
+    /// transport for closure by the peer: canceling that read would leave some
+    /// transports, such as TLS, unusable after recovery. Upgrade outcomes remain
+    /// unchanged. Protocol, body, and I/O failures, explicit abort, and
+    /// unfinished body abandonment do not return recovered parts. The peer may
+    /// already have closed its side.
     ///
     /// # Errors
     /// Returns the same originating failures and settled cancellation as [`Self::run`].

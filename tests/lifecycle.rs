@@ -14,7 +14,7 @@ use std::{
     rc::Rc,
 };
 use support::future::{pair, poll};
-use support::transport::{Gate, ReadStep, Reader, Writer};
+use support::transport::{Gate, ReadStep, Reader, Writer, answering};
 use support::transport::{ObservedWriter, output};
 use vakya::{
     Request, Response,
@@ -33,8 +33,10 @@ fn reader(bytes: &'static [u8]) -> Reader {
 fn graceful_stops_client_admission_but_finishes_accepted_work() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let (writer, wire) = ObservedWriter::new();
-        let (sender, connection) =
-            Client::new().handshake::<_, Empty>((reader(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"), writer));
+        let (sender, connection) = Client::new().handshake::<_, Empty>(answering(
+            reader(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"),
+            writer,
+        ));
         let pending = sender
             .start_request(
                 Request::builder()
@@ -133,18 +135,34 @@ fn write_progress_timeout_excludes_waiting_for_application_frames() {
     });
 }
 
+/// Read one bodyless request, then send `response`.
+fn answer(peer: &mut std::net::TcpStream, response: &[u8]) {
+    use std::io::{Read, Write};
+    let mut request = Vec::new();
+    let mut chunk = [0; 256];
+    while !request.ends_with(b"\r\n\r\n") {
+        let count = peer.read(&mut chunk).unwrap();
+        assert_ne!(count, 0, "the client closed before its request");
+        request.extend_from_slice(&chunk[..count]);
+    }
+    peer.write_all(response).unwrap();
+}
+
 #[test]
 fn tcp_head_and_demanded_body_timeouts_cancel_real_reads() {
     use karmaio::net::tcp::TcpListener;
-    use std::{io::Write, time::Duration};
+    use std::time::Duration;
     karmaio::Runtime::new().unwrap().block_on(async {
         for body in [false, true] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (stream, _) = listener.accept().await.unwrap();
-            if body {
-                peer.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n").unwrap();
-            }
+            let peer = std::thread::spawn(move || {
+                if body {
+                    answer(&mut peer, b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n");
+                }
+                peer
+            });
             let mut builder = Client::new();
             if body {
                 builder.body_progress_timeout(Some(Duration::from_millis(2)));
@@ -181,6 +199,7 @@ fn tcp_head_and_demanded_body_timeouts_cancel_real_reads() {
                     }
                     Err(error) => {
                         assert!(!body);
+                        let error = error.into_error();
                         assert_eq!(error.kind(), ErrorKind::Timeout);
                         assert_eq!(
                             error.detail(),
@@ -195,6 +214,7 @@ fn tcp_head_and_demanded_body_timeouts_cancel_real_reads() {
             };
             let (result, ()) = pair(connection.run(), app).await;
             assert_eq!(result.unwrap_err().kind(), ErrorKind::Timeout);
+            drop(peer.join().unwrap());
         }
     });
 }
@@ -319,12 +339,14 @@ fn head_deadline_does_not_reset_on_incremental_progress() {
 
 #[test]
 fn drain_deadline_abandons_and_settles_a_stalled_tcp_body() {
-    use std::io::Write;
     karmaio::Runtime::new().unwrap().block_on(async {
         let listener = karmaio::net::tcp::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().await.unwrap();
-        peer.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n").unwrap();
+        let peer = std::thread::spawn(move || {
+            answer(&mut peer, b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n");
+            peer
+        });
         let mut builder = Client::new();
         builder.drain_timeout(std::time::Duration::from_millis(10));
         let (sender, connection) = builder.handshake::<_, Empty>(stream);
@@ -348,6 +370,7 @@ fn drain_deadline_abandons_and_settles_a_stalled_tcp_body() {
         let (result, ()) = pair(connection.run(), app).await;
         assert!(matches!(result.unwrap(), ConnectionOutcome::Closed));
         assert!(sender.reserve().await.is_err());
+        drop(peer.join().unwrap());
     });
 }
 
@@ -537,13 +560,13 @@ fn both_roles_flush_heads_and_streamed_data_before_production_finishes() {
             TrailerHint::None
         }
     }
-    async fn observe<F>(
+    async fn observe<F, R, W>(
         run: F,
         control: vakya::connection::ConnectionControl,
         visible: Rc<RefCell<Vec<u8>>>,
         produce: Gate,
     ) where
-        F: Future<Output = Result<ConnectionOutcome<Reader, Buffered>, Error>>,
+        F: Future<Output = Result<ConnectionOutcome<R, W>, Error>>,
     {
         let mut run = pin!(run);
         assert!(poll(run.as_mut()).is_pending());
@@ -563,7 +586,7 @@ fn both_roles_flush_heads_and_streamed_data_before_production_finishes() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let visible = Rc::new(RefCell::new(Vec::new()));
         let produce = Gate::default();
-        let (sender, connection) = Client::new().handshake((
+        let (sender, connection) = Client::new().handshake(answering(
             reader(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"),
             Buffered {
                 staged: Vec::new(),
@@ -637,8 +660,10 @@ fn draining_enforces_payload_and_wire_budgets_in_both_roles() {
             .concat();
             let mut client = Client::new();
             client.drain_wire_allowance(allowance);
-            let (sender, connection) =
-                client.handshake::<_, Empty>((Reader::new([ReadStep::Data(Bytes::from(input))]), Writer::new([])));
+            let (sender, connection) = client.handshake::<_, Empty>(answering(
+                Reader::new([ReadStep::Data(Bytes::from(input))]),
+                Writer::new([]),
+            ));
             let pending = sender
                 .start_request(
                     Request::builder()
@@ -709,8 +734,10 @@ fn asymmetric_head_limits_are_enforced_in_both_roles() {
             let response = format!("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n{peer_header}\r\n");
             let mut client = Client::new();
             client.incoming_head_limits(incoming, 10).outgoing_head_limit(outgoing);
-            let (sender, connection) =
-                client.handshake::<_, Empty>((Reader::new([ReadStep::Data(Bytes::from(response))]), Writer::new([])));
+            let (sender, connection) = client.handshake::<_, Empty>(answering(
+                Reader::new([ReadStep::Data(Bytes::from(response))]),
+                Writer::new([]),
+            ));
             let app = sender.send_request(
                 Request::builder()
                     .uri("/")

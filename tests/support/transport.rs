@@ -9,7 +9,7 @@ use karmaio::{
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    future::poll_fn,
+    future::{Future, poll_fn},
     io,
     rc::Rc,
     task::{Poll, Waker},
@@ -284,4 +284,125 @@ impl AsyncWrite for ObservedWriter {
 
 pub fn output(bytes: &Rc<RefCell<Vec<u8>>>) -> String {
     String::from_utf8(bytes.borrow().clone()).unwrap()
+}
+
+/// Join scripted halves so that input arrives as it would from a server: nothing
+/// before the first request, and no final response before its own request.
+/// Without this, a scripted response is unsolicited data on an idle connection.
+pub fn answering<W>(reader: Reader, writer: W) -> (AnsweringReader, RequestWriter<W>) {
+    let requests = Rc::new(RefCell::new(Requests::default()));
+    (
+        AnsweringReader {
+            reader,
+            requests: requests.clone(),
+            answered: 0,
+        },
+        RequestWriter {
+            writer,
+            requests,
+            output: Vec::new(),
+        },
+    )
+}
+
+#[derive(Default)]
+struct Requests {
+    written: usize,
+    waker: Option<Waker>,
+}
+
+pub struct AnsweringReader {
+    pub reader: Reader,
+    requests: Rc<RefCell<Requests>>,
+    answered: usize,
+}
+
+impl AnsweringReader {
+    /// Wait for the request numbered `needed`. A socket read that never completes
+    /// stands in for the idle wait, so canceling it behaves as on a real transport.
+    async fn request(&self, needed: usize) -> io::Result<()> {
+        let idle = karmaio::net::udp::UdpSocket::bind("127.0.0.1:0").await?;
+        let mut idle = std::pin::pin!(idle.recv_from(vec![0; 1]));
+        poll_fn(|cx| {
+            let mut requests = self.requests.borrow_mut();
+            if requests.written >= needed {
+                return Poll::Ready(Ok(()));
+            }
+            requests.waker = Some(cx.waker().clone());
+            idle.as_mut().poll(cx).map(|BufResult(result, _)| result.map(drop))
+        })
+        .await
+    }
+}
+
+impl AsyncRead for AnsweringReader {
+    async fn read<B: IoBufMut>(&mut self, buffer: B) -> BufResult<usize, B> {
+        let answer = matches!(
+            self.reader.steps.front(),
+            Some(ReadStep::Data(bytes)) if bytes.starts_with(b"HTTP/1.") && bytes.get(9) != Some(&b'1')
+        );
+        self.answered += usize::from(answer);
+        if self.requests.borrow().written < self.answered.max(1)
+            && let Err(error) = self.request(self.answered.max(1)).await
+        {
+            return BufResult(Err(error), buffer);
+        }
+        self.reader.read(buffer).await
+    }
+}
+
+pub struct RequestWriter<W> {
+    pub writer: W,
+    requests: Rc<RefCell<Requests>>,
+    output: Vec<u8>,
+}
+
+impl<W> RequestWriter<W> {
+    fn record(&mut self, bytes: &[u8]) {
+        self.output.extend_from_slice(bytes);
+        let line_end = b" HTTP/1.1\r\n";
+        let written = self
+            .output
+            .windows(line_end.len())
+            .filter(|end| end == line_end)
+            .count();
+        let waker = {
+            let mut requests = self.requests.borrow_mut();
+            if requests.written == written {
+                return;
+            }
+            requests.written = written;
+            requests.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+impl<W: AsyncWrite> AsyncWrite for RequestWriter<W> {
+    async fn write<B: IoBuf>(&mut self, buffer: B) -> BufResult<usize, B> {
+        let BufResult(result, buffer) = self.writer.write(buffer).await;
+        if let Ok(count) = &result {
+            self.record(&buffer.as_init()[..*count]);
+        }
+        BufResult(result, buffer)
+    }
+
+    async fn write_vectored<V: IoVectoredBuf>(&mut self, buffers: V) -> BufResult<usize, V> {
+        let BufResult(result, buffers) = self.writer.write_vectored(buffers).await;
+        if let Ok(count) = &result {
+            let written: Vec<u8> = buffers.iter_slice().flatten().copied().take(*count).collect();
+            self.record(&written);
+        }
+        BufResult(result, buffers)
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush().await
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        self.writer.shutdown().await
+    }
 }

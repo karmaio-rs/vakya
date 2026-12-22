@@ -180,7 +180,7 @@ mod tests {
     #[test]
     fn late_receipt_uses_the_existing_control_and_keeps_its_terminal_result() {
         karmaio::Runtime::new().unwrap().block_on(async {
-            let (_, mut pending, control, _upgrade) = super::super::response::channel();
+            let (_, mut pending, control, _upgrade) = super::super::response::channel::<()>();
             CompletionGuard::new(control.clone()).finish(Ok(ExchangeOutcome::Reusable));
             let receipt = pending.take_completion().unwrap();
             assert!(Rc::ptr_eq(&receipt.control, &control));

@@ -1,6 +1,6 @@
 use super::{
     BodyMode, Expectation,
-    activity::{ReceiveResources, TransmitResources},
+    activity::TransmitResources,
     body_io::{ReceiveEnd, incoming, map_send_error, receive_body_configured, send_body},
     decode::BodyDecoder,
     encode::{BodyEncoder, BodyMetadata, EncodeConfig, MessagePlan, prepare_request_head},
@@ -13,7 +13,7 @@ use crate::{
     body::Body,
     body::pipe::Producer,
     client::{
-        CloseReason, ExchangeOutcome,
+        CloseReason, ExchangeOutcome, SendError,
         admission::{Job, Receiver},
         completion::CompletionGuard,
         conn::http1::config::Config as ClientConfig,
@@ -30,10 +30,14 @@ use crate::{
     upgrade::Upgraded,
 };
 use karmaio::{
-    io::{AsyncWrite, IntoOwnedSplit},
-    runtime::FutureExt,
+    io::{AsyncRead, AsyncWrite, IntoOwnedSplit},
+    runtime::{CancellationSource, CancellationToken, FutureExt},
 };
-use std::pin::pin;
+use std::{
+    future::Future,
+    pin::{Pin, pin},
+    time::Instant,
+};
 
 pub(crate) async fn run<I, B>(
     io: I,
@@ -105,10 +109,57 @@ where
     let mut buffer = RecvBuffer::new(config.h1.preferred_read, config.h1.max_retained)?;
     let mut parser = HeadParser::<ResponseRole>::response(config.h1.head)
         .with_preserved_header_case(config.h1.preserve_header_case);
+    // Canceled only when the connection ends: a canceled read may leave the
+    // transport unusable.
+    let idle_read = CancellationSource::new();
 
     let mut can_recover = true;
     let mut exchanges = crate::trace::Exchanges::default();
-    while let Some(job) = requests.next().await {
+    loop {
+        // One read spans the idle wait and the start of the next response, so
+        // no input is lost and reuse cancels nothing.
+        let mut read =
+            pin!(read_owned(reader, strategy, buffer, idle_read.token()).with_cancellation(shutdown.token()));
+        // Input is checked first: a connection that has already closed never
+        // starts a queued request, which goes back to its sender instead.
+        let next = if connection.recovering() {
+            Race::Second(requests.next().await)
+        } else {
+            race(read.as_mut(), pin!(requests.next())).await
+        };
+        let job = match next {
+            Race::Second(Some(job)) => job,
+            Race::Second(None) => {
+                drop(requests);
+                if connection.recovering() {
+                    // This read was never submitted, so canceling it only
+                    // returns the untouched transport and buffer.
+                    idle_read.cancel();
+                    let (_, reader, mut buffer) = read.await;
+                    return Ok(ConnectionOutcome::Recovered(ConnectionParts {
+                        reader,
+                        writer: writer.inner,
+                        read_ahead: buffer.take_all(),
+                    }));
+                }
+                // Shut down while the read is still pending, because canceling
+                // it first would fail a TLS session before its close alert.
+                let closed = writer.shutdown().with_cancellation(shutdown.token()).await;
+                idle_read.cancel();
+                let _ = read.await;
+                closed?;
+                return Ok(ConnectionOutcome::Closed);
+            }
+            Race::First((result, ..)) => {
+                // Settle admission before awaiting transport shutdown.
+                drop(requests);
+                if result? != ReadStatus::Eof {
+                    return Err(unsolicited());
+                }
+                writer.shutdown().with_cancellation(shutdown.token()).await?;
+                return Ok(ConnectionOutcome::Closed);
+            }
+        };
         karmaio::runtime::coop::consume_budget().await;
         let Job {
             request,
@@ -121,11 +172,11 @@ where
         let span = exchanges.next();
         let settled = span
             .instrument(exchange(
-                ReceiveResources {
-                    reader: &mut reader,
+                Receiving {
+                    first: read,
+                    idle_read: &idle_read,
                     strategy,
                     parser: &mut parser,
-                    buffer,
                 },
                 TransmitResources {
                     writer: &mut writer,
@@ -143,6 +194,7 @@ where
             Outcome::Close => "close",
             Outcome::Reusable => "reusable",
         });
+        reader = settled.reader;
         buffer = settled.buffer;
 
         match settled.outcome {
@@ -168,10 +220,7 @@ where
                 // No other request has been sent: read-ahead cannot belong to
                 // a later response. Only handoff may transfer this prefix.
                 if !buffer.bytes().is_empty() {
-                    return Err(Error::new(
-                        ErrorKind::InvalidMessage,
-                        "unsolicited data after completed HTTP response",
-                    ));
+                    return Err(unsolicited());
                 }
             }
         }
@@ -205,15 +254,90 @@ where
     Ok(ConnectionOutcome::Closed)
 }
 
-struct SettledExchange {
+fn unsolicited() -> Error {
+    Error::new(
+        ErrorKind::InvalidMessage,
+        "unsolicited data on an idle HTTP connection",
+    )
+}
+
+/// One transport read that owns its half, so it can outlive the idle wait it
+/// was submitted in. Nothing is submitted until it is first polled.
+async fn read_owned<R: AsyncRead>(
+    mut reader: R,
+    strategy: ReceivePolicy,
+    buffer: RecvBuffer,
+    cancellation: CancellationToken,
+) -> OwnedRead<R> {
+    let (result, buffer) = strategy.read(&mut reader, buffer, Some(cancellation)).await;
+    (result, reader, buffer)
+}
+
+type OwnedRead<R> = (Result<ReadStatus, Error>, R, RecvBuffer);
+
+/// The receive direction of one exchange. `first` is the read carried over from
+/// the idle wait; it returns the read half and buffer that later reads use.
+struct Receiving<'a, F> {
+    first: Pin<&'a mut F>,
+    idle_read: &'a CancellationSource,
+    strategy: ReceivePolicy,
+    parser: &'a mut HeadParser<ResponseRole>,
+}
+
+/// Settle a read submitted before this exchange, applying the exchange's
+/// cancellation and head deadline to it.
+async fn finish_first_read<F, R>(
+    mut read: Pin<&mut F>,
+    idle_read: &CancellationSource,
+    exchange: CancellationToken,
+    deadline: Option<Instant>,
+) -> OwnedRead<R>
+where
+    F: Future<Output = OwnedRead<R>>,
+{
+    let ended = async {
+        let canceled = pin!(exchange.cancelled());
+        match deadline {
+            Some(deadline) => {
+                let timer = pin!(karmaio::time::sleep_until(deadline));
+                matches!(race(canceled, timer).await, Race::Second(()))
+            }
+            None => {
+                canceled.await;
+                false
+            }
+        }
+    };
+    match race(read.as_mut(), pin!(ended)).await {
+        Race::First(settled) => settled,
+        Race::Second(elapsed) => {
+            idle_read.cancel();
+            let (result, reader, buffer) = read.await;
+            let result = match result {
+                Ok(_) if elapsed => Err(head_timeout()),
+                Err(error) if elapsed && error.is_canceled() => Err(head_timeout()),
+                result => result,
+            };
+            (result, reader, buffer)
+        }
+    }
+}
+
+fn head_timeout() -> Error {
+    Error::new(ErrorKind::Timeout, "HTTP head deadline exceeded").with_detail(ErrorDetail::Timeout(TimeoutPhase::Head))
+}
+
+struct SettledExchange<R> {
+    reader: R,
     buffer: RecvBuffer,
     outcome: Outcome,
     close_reason: CloseReason,
 }
 
 /// Receive returns policy with its recovered input only after body I/O settles.
-struct ReceivedResponse {
+struct ReceivedResponse<R> {
     end: ReceiveEnd,
+    reader: R,
     buffer: RecvBuffer,
     policy: ExchangePolicy,
 }
@@ -316,24 +440,25 @@ where
     Ok(())
 }
 
-async fn exchange<R, W, B>(
-    receive_resources: ReceiveResources<'_, R, &mut HeadParser<ResponseRole>>,
+async fn exchange<F, R, W, B>(
+    receiving: Receiving<'_, F>,
     transmit: TransmitResources<'_, W>,
     request: crate::Request<B>,
-    response: Producer<ResponseEvent, Error>,
+    response: Producer<ResponseEvent, SendError<B>>,
     control: std::rc::Rc<Control>,
     config: &ClientConfig,
     shutdown: &karmaio::runtime::CancellationSource,
-) -> Result<SettledExchange, Error>
+) -> Result<SettledExchange<R>, Error>
 where
+    F: Future<Output = OwnedRead<R>>,
     W: AsyncWrite,
     B: Body,
     B::Error: std::error::Error + 'static,
-    R: karmaio::io::AsyncRead,
+    R: AsyncRead,
 {
     let mut response = Some(response);
 
-    let work = exchange_inner(receive_resources, transmit, request, &mut response, &control, config);
+    let work = exchange_inner(receiving, transmit, request, &mut response, &control, config);
     let result = {
         let mut work = pin!(work);
         let mut canceled = pin!(shutdown.token().cancelled());
@@ -351,7 +476,7 @@ where
         Err(error) => {
             if let Some(response) = response {
                 let (driver, observer) = error.split();
-                response.fail(observer);
+                response.fail(SendError::Exchange(observer));
                 Err(driver)
             } else {
                 Err(error)
@@ -361,22 +486,30 @@ where
     }
 }
 
-async fn exchange_inner<R, W, B>(
-    receive_resources: ReceiveResources<'_, R, &mut HeadParser<ResponseRole>>,
+async fn exchange_inner<F, R, W, B>(
+    receiving: Receiving<'_, F>,
     transmit: TransmitResources<'_, W>,
     request: http::Request<B>,
-    response: &mut Option<Producer<ResponseEvent, Error>>,
+    response: &mut Option<Producer<ResponseEvent, SendError<B>>>,
     control: &Control,
     config: &ClientConfig,
-) -> Result<SettledExchange, Error>
+) -> Result<SettledExchange<R>, Error>
 where
+    F: Future<Output = OwnedRead<R>>,
     W: AsyncWrite,
     B: Body,
     B::Error: std::error::Error + 'static,
-    R: karmaio::io::AsyncRead,
+    R: AsyncRead,
 {
     let TransmitResources { writer, encoding } = transmit;
-    let (upload, policy) = RequestUpload::prepare(request, encoding, config.h1.max_informational)?;
+    let (upload, policy) = match RequestUpload::prepare(request, encoding, config.h1.max_informational) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            receiving.idle_read.cancel();
+            let _ = receiving.first.await;
+            return Err(error);
+        }
+    };
     // Keep request-owned resources in their original scope and drop order.
     let _extensions = upload.extensions;
     let mut body = upload.body;
@@ -392,7 +525,7 @@ where
         config.continue_wait,
     )
     .with_cancellation(control.exchange.token());
-    let receive = receive(receive_resources, policy, response, control, config);
+    let receive = receive(receiving, policy, response, control, config);
     let mut send = pin!(send);
     let mut receive = pin!(receive);
 
@@ -426,13 +559,18 @@ where
 }
 
 /// Pure composition of already-settled results; cancellation happens above.
-fn finish_exchange(
+fn finish_exchange<R>(
     sent: Result<(), Error>,
-    received: Result<ReceivedResponse, Error>,
+    received: Result<ReceivedResponse<R>, Error>,
     upload_aborted: bool,
-) -> Result<SettledExchange, Error> {
+) -> Result<SettledExchange<R>, Error> {
     // Prefer the originating failure over the other half's cancellation.
-    let ReceivedResponse { end, buffer, policy } = match received {
+    let ReceivedResponse {
+        end,
+        reader,
+        buffer,
+        policy,
+    } = match received {
         Ok(result) => result,
         Err(error) => {
             return Err(match sent {
@@ -451,6 +589,7 @@ fn finish_exchange(
                 return Err(error);
             }
             return Ok(SettledExchange {
+                reader,
                 buffer,
                 outcome: policy.finish(ActivityEnd::Retired, ActivityEnd::Retired)?,
                 close_reason: CloseReason::BodyAbandonment,
@@ -468,6 +607,7 @@ fn finish_exchange(
         Ok(()) => ActivityEnd::Complete,
     };
     Ok(SettledExchange {
+        reader,
         buffer,
         outcome: policy.finish(request_end, response_end)?,
         close_reason: if upload_aborted {
@@ -482,24 +622,30 @@ fn explicit_abort(control: &Control) -> bool {
     control.aborted.get()
 }
 
-async fn receive<R: karmaio::io::AsyncRead>(
-    resources: ReceiveResources<'_, R, &mut HeadParser<ResponseRole>>,
+async fn receive<F, R, B>(
+    receiving: Receiving<'_, F>,
     mut state: ExchangePolicy,
-    response: &mut Option<Producer<ResponseEvent, Error>>,
+    response: &mut Option<Producer<ResponseEvent, SendError<B>>>,
     control: &Control,
     config: &ClientConfig,
-) -> Result<ReceivedResponse, Error> {
-    let ReceiveResources {
-        reader,
+) -> Result<ReceivedResponse<R>, Error>
+where
+    F: Future<Output = OwnedRead<R>>,
+    R: AsyncRead,
+{
+    let Receiving {
+        first,
+        idle_read,
         strategy,
         parser,
-        mut buffer,
-    } = resources;
+    } = receiving;
     let deadline = crate::io::deadline::after(config.h1.head_timeout);
+    let (result, mut reader, mut buffer) =
+        finish_first_read(first, idle_read, control.exchange.token(), deadline).await;
+    let mut status = result?;
     let head = loop {
-        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-            return Err(Error::new(ErrorKind::Timeout, "HTTP head deadline exceeded")
-                .with_detail(ErrorDetail::Timeout(TimeoutPhase::Head)));
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(head_timeout());
         }
 
         match parser.head_len(buffer.bytes())? {
@@ -551,12 +697,7 @@ async fn receive<R: karmaio::io::AsyncRead>(
                 }
             }
             None => {
-                let (result, returned) = strategy
-                    .read_until(reader, buffer, Some(control.exchange.token()), deadline)
-                    .await;
-                buffer = returned;
-
-                if result? == ReadStatus::Eof {
+                if status == ReadStatus::Eof {
                     return Err(Error::new(
                         if buffer.bytes().is_empty() {
                             ErrorKind::Closed
@@ -566,6 +707,11 @@ async fn receive<R: karmaio::io::AsyncRead>(
                         "connection ended before a final response head",
                     ));
                 }
+                let (result, returned) = strategy
+                    .read_until(&mut reader, buffer, Some(control.exchange.token()), deadline)
+                    .await;
+                buffer = returned;
+                status = result?;
             }
         }
     };
@@ -594,7 +740,7 @@ async fn receive<R: karmaio::io::AsyncRead>(
     let (end, buffer) = match producer {
         Some(producer) => {
             receive_body_configured(
-                reader,
+                &mut reader,
                 strategy,
                 buffer,
                 BodyDecoder::with_limits(head.body, config.h1.decode),
@@ -611,14 +757,15 @@ async fn receive<R: karmaio::io::AsyncRead>(
         ReceiveEnd::Failed(error) => Err(error),
         end => Ok(ReceivedResponse {
             end,
+            reader,
             buffer,
             policy: state,
         }),
     }
 }
 
-async fn offer_event(
-    response: &mut Option<Producer<ResponseEvent, Error>>,
+async fn offer_event<E>(
+    response: &mut Option<Producer<ResponseEvent, E>>,
     event: ResponseEvent,
     control: &Control,
 ) -> Result<(), Error> {

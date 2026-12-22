@@ -1,5 +1,8 @@
 //! Response observation and upload control for accepted client requests.
-use super::completion::{CompletionState, ExchangeCompletion};
+use super::{
+    admission::SendError,
+    completion::{CompletionState, ExchangeCompletion},
+};
 use crate::{
     Response,
     body::{
@@ -110,17 +113,18 @@ pub enum ResponseEvent {
 ///
 /// Dropping this before final delivery cancels the exchange and retires the
 /// connection. After delivery, the returned body's lifetime controls receiving;
-/// the upload continues independently. Submission does not imply retry safety.
+/// the upload continues independently. Only [`SendError::Submission`] implies
+/// that sending the request again is safe.
 #[must_use = "dropping a pending response abandons the exchange"]
-pub struct PendingResponse {
-    receiver: Consumer<ResponseEvent, Error>,
+pub struct PendingResponse<B> {
+    receiver: Consumer<ResponseEvent, SendError<B>>,
     control: UploadControl,
     delivered: bool,
     finished: bool,
     upgrade: UpgradeClaim,
 }
 
-impl fmt::Debug for PendingResponse {
+impl<B> fmt::Debug for PendingResponse<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingResponse")
             .field("delivered", &self.delivered)
@@ -129,7 +133,7 @@ impl fmt::Debug for PendingResponse {
     }
 }
 
-impl PendingResponse {
+impl<B> PendingResponse<B> {
     /// Take this accepted request's settlement receipt once.
     ///
     /// Dropping the receipt does not cancel work. Drive the connection and
@@ -165,8 +169,11 @@ impl PendingResponse {
     /// whole pending response before final delivery abandons the exchange.
     ///
     /// # Errors
-    /// Returns the original exchange failure, or `Closed` if its driver is dropped.
-    pub async fn next_event(&mut self) -> Result<Option<ResponseEvent>, Error> {
+    /// Returns the unchanged request in [`SendError::Submission`] if the
+    /// connection closed before the driver started it. Otherwise returns the
+    /// original exchange failure, or `Closed` if its driver is dropped, in
+    /// [`SendError::Exchange`].
+    pub async fn next_event(&mut self) -> Result<Option<ResponseEvent>, SendError<B>> {
         if self.finished {
             return Ok(None);
         }
@@ -185,7 +192,9 @@ impl PendingResponse {
             }
             _ => {
                 self.finished = true;
-                Err(Error::new(ErrorKind::Closed, "response driver closed").with_detail(ErrorDetail::DriverLost))
+                Err(SendError::Exchange(
+                    Error::new(ErrorKind::Closed, "response driver closed").with_detail(ErrorDetail::DriverLost),
+                ))
             }
         }
     }
@@ -194,19 +203,23 @@ impl PendingResponse {
     /// the connection driver progresses independently.
     ///
     /// # Errors
-    /// Returns an exchange failure, or `Closed` if no final response remains.
-    pub async fn response(mut self) -> Result<Response<Incoming>, Error> {
+    /// Fails like [`Self::next_event`], or with `Closed` in
+    /// [`SendError::Exchange`] if no final response remains.
+    pub async fn response(mut self) -> Result<Response<Incoming>, SendError<B>> {
         while let Some(event) = self.next_event().await? {
             if let ResponseEvent::Final(response) = event {
                 return Ok(response);
             }
         }
 
-        Err(Error::new(ErrorKind::Closed, "final response already consumed"))
+        Err(SendError::Exchange(Error::new(
+            ErrorKind::Closed,
+            "final response already consumed",
+        )))
     }
 }
 
-impl Drop for PendingResponse {
+impl<B> Drop for PendingResponse<B> {
     fn drop(&mut self) {
         if !self.delivered {
             self.control.inner.cancel();
@@ -214,12 +227,15 @@ impl Drop for PendingResponse {
     }
 }
 
-pub(crate) fn channel() -> (
-    Producer<ResponseEvent, Error>,
-    PendingResponse,
+/// The driver's and the application's ends of one accepted request.
+type Channel<B> = (
+    Producer<ResponseEvent, SendError<B>>,
+    PendingResponse<B>,
     Rc<Control>,
     PendingUpgrade,
-) {
+);
+
+pub(crate) fn channel<B>() -> Channel<B> {
     let (sender, receiver) = pipe::channel();
     let control = Rc::new(Control {
         upload: CancellationSource::new(),
@@ -253,7 +269,7 @@ mod tests {
     #[test]
     fn upgrade_endpoints_share_the_existing_client_control_allocation() {
         karmaio::Runtime::new().unwrap().block_on(async {
-            let (_, mut pending, control, upgrade) = channel();
+            let (_, mut pending, control, upgrade) = channel::<()>();
             assert!(upgrade.uses_storage(control.as_ref()));
             let claim = pending.on_upgrade();
             assert!(Rc::ptr_eq(&pending.control.inner, &control));

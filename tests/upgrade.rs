@@ -13,7 +13,7 @@ use std::{
     rc::Rc,
 };
 use support::future::{pair, poll};
-use support::transport::{Gate, ReadStep, Reader, Writer};
+use support::transport::{AnsweringReader, Gate, ReadStep, Reader, RequestWriter, Writer, answering};
 use support::transport::{ObservedWriter, output};
 use vakya::{
     Request, Response,
@@ -175,7 +175,7 @@ fn retained_context_cannot_claim_an_already_returned_transport() {
 #[test]
 fn retained_pending_response_cannot_claim_after_transport_transfer() {
     karmaio::Runtime::new().unwrap().block_on(async {
-        let (sender, driver) = Client::new().handshake((reader(response_wire(false)), Writer::limited(128)));
+        let (sender, driver) = Client::new().handshake(answering(reader(response_wire(false)), Writer::limited(128)));
         let mut pending = sender.start_request(request(Empty::new(), false)).await.unwrap();
         let (outcome, event) = pair(driver.run(), pending.next_event()).await;
         assert!(matches!(event.unwrap(), Some(vakya::client::ResponseEvent::Final(_))));
@@ -262,7 +262,8 @@ fn client_claims_preserve_transport() {
             BeforeResponse,
         }
         for claim_source in [ClaimSource::Pending, ClaimSource::BeforeResponse] {
-            let (sender, driver) = Client::new().handshake((reader(response_wire(false)), Writer::limited(128)));
+            let (sender, driver) =
+                Client::new().handshake(answering(reader(response_wire(false)), Writer::limited(128)));
             let (outcome, response, claim) = match claim_source {
                 ClaimSource::BeforeResponse => {
                     let (outcome, result) = pair(driver.run(), async {
@@ -287,11 +288,12 @@ fn client_claims_preserve_transport() {
                 outcome.unwrap(),
                 ConnectionOutcome::UpgradeClaimed(UpgradeKind::Protocol)
             ));
-            let upgraded = claim.receive().await;
+            let upgraded = claim.0.await.unwrap();
+            let upgraded = upgraded.downcast::<AnsweringReader, RequestWriter<Writer>>().unwrap();
             assert_eq!(upgraded.kind(), UpgradeKind::Protocol);
             assert_eq!(upgraded.read_ahead(), b"raw");
             let (_, writer, _, _) = upgraded.into_parts();
-            assert!(writer.output.ends_with(b"\r\n\r\n"));
+            assert!(writer.writer.output.ends_with(b"\r\n\r\n"));
         }
     });
 }
@@ -300,7 +302,8 @@ fn client_claims_preserve_transport() {
 fn client_delivers_final_head_and_retires_admission_on_handoff() {
     karmaio::Runtime::new().unwrap().block_on(async {
         for tunnel in [false, true] {
-            let (sender, driver) = Client::new().handshake((reader(response_wire(tunnel)), Writer::limited(128)));
+            let (sender, driver) =
+                Client::new().handshake(answering(reader(response_wire(tunnel)), Writer::limited(128)));
             let pending = sender.start_request(request(Empty::new(), tunnel)).await.unwrap();
             let (outcome, response) = pair(driver.run(), pending.response()).await;
             let response = response.unwrap();
@@ -334,7 +337,7 @@ fn upgrade_future_fails_when_the_response_does_not_upgrade() {
                 403,
             ),
         ] {
-            let (sender, driver) = Client::new().handshake((reader(wire), Writer::limited(128)));
+            let (sender, driver) = Client::new().handshake(answering(reader(wire), Writer::limited(128)));
             let (outcome, response) = pair(driver.run(), async {
                 let mut pending = sender.start_request(request(Empty::new(), false)).await?;
                 let claim = pending.on_upgrade();
@@ -372,14 +375,14 @@ fn mismatched_switches_fail_before_server_writes_or_client_handoff() {
         assert_eq!(error.kind(), ErrorKind::Upgrade);
         assert!(bytes.borrow().is_empty());
         for tunnel in [false, true] {
-            let (sender, driver) = Client::new().handshake((
+            let (sender, driver) = Client::new().handshake(answering(
                 reader(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: other\r\n\r\nraw"),
                 Writer::limited(128),
             ));
             let pending = sender.start_request(request(Empty::new(), tunnel)).await.unwrap();
             let (driver, response) = pair(driver.run(), pending.response()).await;
             assert_eq!(driver.unwrap_err().kind(), ErrorKind::Upgrade);
-            assert_eq!(response.unwrap_err().kind(), ErrorKind::Upgrade);
+            assert_eq!(response.unwrap_err().error().kind(), ErrorKind::Upgrade);
         }
     });
 }
@@ -421,7 +424,8 @@ fn early_switch_waits_for_upload_and_failure_never_transfers_io() {
         for fail in [false, true] {
             let gate = Gate::default();
             let recycled = Rc::new(Cell::new(0));
-            let (sender, driver) = Client::new().handshake((reader(response_wire(false)), Writer::limited(128)));
+            let (sender, driver) =
+                Client::new().handshake(answering(reader(response_wire(false)), Writer::limited(128)));
             let pending = sender
                 .start_request(request(
                     Upload {
@@ -436,6 +440,7 @@ fn early_switch_waits_for_upload_and_failure_never_transfers_io() {
                 .unwrap();
             let mut driver = pin!(driver.run());
             assert!(poll(driver.as_mut()).is_pending());
+            assert!(poll(driver.as_mut()).is_pending()); // The peer answered.
             assert_eq!(pending.response().await.unwrap().status(), 101);
             assert!(poll(driver.as_mut()).is_pending());
             gate.open();
@@ -528,7 +533,7 @@ fn supplied_tcp_handoff_leaves_both_transports_open_for_application_io() {
 #[test]
 fn aborted_upload_cannot_handoff_a_selected_upgrade() {
     karmaio::Runtime::new().unwrap().block_on(async {
-        let (sender, driver) = Client::new().handshake((reader(response_wire(false)), Writer::limited(128)));
+        let (sender, driver) = Client::new().handshake(answering(reader(response_wire(false)), Writer::limited(128)));
         let pending = sender
             .start_request(request(
                 Upload {
@@ -544,6 +549,7 @@ fn aborted_upload_cannot_handoff_a_selected_upgrade() {
         let control = pending.control();
         let mut driver = pin!(driver.run());
         assert!(poll(driver.as_mut()).is_pending());
+        assert!(poll(driver.as_mut()).is_pending()); // The peer answered.
         assert_eq!(pending.response().await.unwrap().status(), 101);
         control.abort();
         assert!(matches!(driver.await.unwrap(), ConnectionOutcome::Closed));

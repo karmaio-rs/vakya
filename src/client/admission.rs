@@ -99,7 +99,7 @@ impl<B> State<B> {
 
 pub(crate) struct Job<B> {
     pub(crate) request: Request<B>,
-    pub(crate) response: Producer<ResponseEvent, Error>,
+    pub(crate) response: Producer<ResponseEvent, SendError<B>>,
     pub(crate) control: Rc<Control>,
     pub(crate) upgrade: PendingUpgrade,
     pub(crate) completion: CompletionGuard,
@@ -240,12 +240,15 @@ impl<B> SendRequest<B> {
 
     /// Reserve and transfer a request into driver ownership.
     ///
+    /// The connection can still close before the driver starts the request. The
+    /// [`PendingResponse`] then returns it as [`SendError::Submission`].
+    ///
     /// # Errors
     /// Returns the unchanged request if admission fails before ownership transfer.
     ///
     /// # Panics
     /// Panics when submitting outside an active Karmaio runtime.
-    pub async fn start_request(&self, request: Request<B>) -> Result<PendingResponse, SubmitError<B>> {
+    pub async fn start_request(&self, request: Request<B>) -> Result<PendingResponse<B>, SubmitError<B>> {
         match self.reserve().await {
             Ok(permit) => permit.send(request),
             Err(error) => Err(SubmitError {
@@ -256,11 +259,12 @@ impl<B> SendRequest<B> {
     }
 
     /// Submit a request and wait for its final response. Drive the connection
-    /// concurrently. Once accepted, failures do not imply that retry is safe.
+    /// concurrently. Once started, failures do not imply that retry is safe.
     ///
     /// # Errors
-    /// Admission failures retain the unchanged request in [`SendError::Submission`].
-    /// Failures after transfer are returned as [`SendError::Exchange`].
+    /// A request that the driver never started, because admission failed or the
+    /// connection closed first, is returned in [`SendError::Submission`].
+    /// Later failures are returned as [`SendError::Exchange`].
     ///
     /// # Panics
     /// Panics when submitting outside an active Karmaio runtime.
@@ -270,7 +274,6 @@ impl<B> SendRequest<B> {
             .map_err(SendError::Submission)?
             .response()
             .await
-            .map_err(SendError::Exchange)
     }
 }
 
@@ -313,12 +316,15 @@ impl<B> RequestPermit<B> {
     /// Transfer the request to the driver and return its response observation.
     /// No bytes are written by this synchronous ownership transfer.
     ///
+    /// The connection can still close before the driver starts the request. The
+    /// [`PendingResponse`] then returns it as [`SendError::Submission`].
+    ///
     /// # Errors
     /// Returns the unchanged request if the driver closed before submission.
     ///
     /// # Panics
     /// Panics when submitting outside an active Karmaio runtime.
-    pub fn send(mut self, request: Request<B>) -> Result<PendingResponse, SubmitError<B>> {
+    pub fn send(mut self, request: Request<B>) -> Result<PendingResponse<B>, SubmitError<B>> {
         let mut state = self.shared.borrow_mut();
 
         if state.stopped() {
@@ -361,8 +367,8 @@ impl<B> Drop for RequestPermit<B> {
     }
 }
 
-/// A failure before request ownership transfers into the driver.
-/// The contained request has not been written by this submission attempt.
+/// A failure before the driver started the request.
+/// No part of the contained request was written by this submission attempt.
 pub struct SubmitError<B> {
     // Allocate only on rejected admission, keeping success-path futures small
     // even when the application body type is large.
@@ -371,7 +377,7 @@ pub struct SubmitError<B> {
 }
 
 impl<B> SubmitError<B> {
-    /// Inspect the admission failure.
+    /// Inspect the failure.
     pub fn error(&self) -> &Error {
         &self.error
     }
@@ -398,12 +404,14 @@ impl<B> std::error::Error for SubmitError<B> {
     }
 }
 
-/// Distinguishes recoverable admission failure from failure after ownership
-/// transfer. An accepted exchange failure never promises that retry is safe.
+/// Distinguishes a request the driver never started, which is recoverable, from
+/// one that failed afterwards. An exchange failure never promises that retry is
+/// safe.
 pub enum SendError<B> {
-    /// The request was not submitted and can be recovered unchanged.
+    /// The request was never started and can be recovered unchanged. It is safe
+    /// to send on another connection.
     Submission(SubmitError<B>),
-    /// The driver accepted the request; some bytes may have reached the peer.
+    /// The driver started the request; some bytes may have reached the peer.
     Exchange(Error),
 }
 
@@ -412,6 +420,14 @@ impl<B> SendError<B> {
     pub fn error(&self) -> &Error {
         match self {
             Self::Submission(error) => error.error(),
+            Self::Exchange(error) => error,
+        }
+    }
+
+    /// Keep only the underlying error, dropping a recoverable request.
+    pub fn into_error(self) -> Error {
+        match self {
+            Self::Submission(error) => error.error,
             Self::Exchange(error) => error,
         }
     }
@@ -499,7 +515,13 @@ impl<B> Drop for Receiver<B> {
             };
             (state.take_waiter_wakers(), queued)
         };
-        drop(queued);
+        // The driver never started this request, so its sender gets it back.
+        if let Some(job) = queued {
+            job.response.fail(SendError::Submission(SubmitError {
+                request: Box::new(job.request),
+                error: closed(),
+            }));
+        }
         wakers.into_iter().for_each(Waker::wake);
     }
 }

@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use support::future::{pair, poll};
-use support::transport::{Gate, ReadStep, Reader, Writer};
+use support::transport::{AnsweringReader, Gate, ReadStep, Reader, Writer, answering};
 use support::transport::{ObservedWriter, output};
 use vakya::{
     Request, Response,
@@ -99,7 +99,7 @@ fn continue_and_final_release_upload_before_observation() {
             let (writer, bytes) = ObservedWriter::new();
             let (sender, driver) = Client::new()
                 .continue_wait(Some(Duration::from_secs(30)))
-                .handshake((Reader::new([ReadStep::Data(Bytes::from(wire))]), writer));
+                .handshake(answering(Reader::new([ReadStep::Data(Bytes::from(wire))]), writer));
             let mut pending = sender.start_request(upload()).await.unwrap();
             let mut driver = pin!(driver.run());
             for _ in 0..10 {
@@ -132,7 +132,7 @@ fn continue_and_final_release_upload_before_observation() {
 fn observation_is_ordered_bounded_and_count_limited() {
     karmaio::Runtime::new().unwrap().block_on(async {
         struct CountRead {
-            inner: Reader,
+            inner: AnsweringReader,
             reads: Rc<Cell<usize>>,
         }
         impl karmaio::io::AsyncRead for CountRead {
@@ -142,16 +142,18 @@ fn observation_is_ordered_bounded_and_count_limited() {
             }
         }
         let reads = Rc::new(Cell::new(0));
-        let reader = CountRead {
-            reads: reads.clone(),
-            inner: Reader::new([
+        let (inner, writer) = answering(
+            Reader::new([
                 ReadStep::Data(Bytes::from_static(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n")),
                 ReadStep::Data(Bytes::from_static(b"HTTP/1.1 102 Processing\r\n\r\n")),
             ]),
+            Writer::limited(256),
+        );
+        let reader = CountRead {
+            reads: reads.clone(),
+            inner,
         };
-        let (sender, driver) = Client::new()
-            .max_informational(1)
-            .handshake((reader, Writer::limited(256)));
+        let (sender, driver) = Client::new().max_informational(1).handshake((reader, writer));
         let request = Request::builder()
             .uri("/")
             .header("host", "test")
@@ -172,7 +174,7 @@ fn observation_is_ordered_bounded_and_count_limited() {
         };
         assert_eq!(head.headers()["link"], "</a>");
         let (driver, event) = pair(driver, pending.next_event()).await;
-        for error in [driver.unwrap_err(), event.unwrap_err()] {
+        for error in [driver.unwrap_err(), event.unwrap_err().into_error()] {
             assert_eq!(error.kind(), ErrorKind::Limit);
             assert_eq!(
                 error.detail(),
@@ -190,7 +192,7 @@ fn default_continue_wait_holds_upload_until_peer_100() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let permit = Gate::default();
         let (writer, bytes) = ObservedWriter::new();
-        let (sender, driver) = Client::new().handshake((
+        let (sender, driver) = Client::new().handshake(answering(
             Reader::new([
                 ReadStep::Wait(permit.clone()),
                 ReadStep::Data(Bytes::from_static(
@@ -245,13 +247,15 @@ fn continue_timeout_sends_without_a_peer_permission() {
                     b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )),
             ]);
-            let (sender, driver) = Client::new().continue_wait(Some(Duration::from_millis(1))).handshake((
-                reader,
-                NotifyWrite {
-                    writer: Writer::limited(128),
-                    uploaded: uploaded.clone(),
-                },
-            ));
+            let (sender, driver) = Client::new()
+                .continue_wait(Some(Duration::from_millis(1)))
+                .handshake(answering(
+                    reader,
+                    NotifyWrite {
+                        writer: Writer::limited(128),
+                        uploaded: uploaded.clone(),
+                    },
+                ));
             let pending = sender.start_request(upload()).await.unwrap();
             let (result, response) = pair(driver.run(), pending.response()).await;
             result.unwrap();
