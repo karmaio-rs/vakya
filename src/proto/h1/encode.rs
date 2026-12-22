@@ -1,18 +1,26 @@
 use super::inline::InlineBuf;
 use super::{
     decode::validate_trailers,
-    head::{HeadError, RequestHead, ResponseHead, parse_content_length, parse_transfer_encoding},
+    head::{HeadError, ResponseHead, parse_content_length, parse_transfer_encoding},
     header_case::HeaderCaseMap,
 };
+#[cfg(any(feature = "client", test))]
+use super::head::{RequestHead, RequestSemantics};
 use crate::body::{SizeHint, TrailerHint};
 use crate::ext::ReasonPhrase;
 use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind};
 use bytes::Bytes;
 use http::{
-    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version,
+    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
     header::{CONTENT_LENGTH, TRANSFER_ENCODING},
 };
-use std::fmt::{self, Write as _};
+#[cfg(test)]
+use http::Uri;
+#[cfg(any(feature = "client", test))]
+use http::header::HOST;
+use std::fmt;
+#[cfg(any(feature = "client", test))]
+use std::fmt::Write as _;
 
 /// Snapshot taken before polling the producer. Payload bounds and trailer
 /// capability are independent of the selected wire framing.
@@ -113,57 +121,79 @@ pub(super) fn encode_request_head(
     metadata: BodyMetadata,
     config: EncodeConfig,
 ) -> Result<MessagePlan<super::head::ValidatedRequestHead>, EncodeError> {
-    prepare_request_head(method, target, version, headers, None, metadata, config)
-}
-
-pub(super) fn prepare_request_head(
-    method: Method,
-    target: Uri,
-    version: Version,
-    mut headers: HeaderMap,
-    original_case: Option<&HeaderCaseMap>,
-    metadata: BodyMetadata,
-    config: EncodeConfig,
-) -> Result<MessagePlan<super::head::ValidatedRequestHead>, EncodeError> {
-    let mode = plan_request_framing(&method, &mut headers, version, metadata)?;
-    let validated = RequestHead {
+    let mut head = RequestHead {
         method,
         target,
         version,
         headers,
         header_case: None,
+    };
+    let (bytes, semantics) = prepare_request_head(&mut head, None, metadata, config)?;
+    Ok(MessagePlan {
+        bytes,
+        head: semantics.attach(head),
+    })
+}
+
+/// Encodes a request head, adding the fields that its framing needs. A head
+/// that cannot be sent is left as the caller supplied it, so the request can be
+/// returned.
+#[cfg(any(feature = "client", test))]
+pub(super) fn prepare_request_head(
+    head: &mut RequestHead,
+    original_case: Option<&HeaderCaseMap>,
+    metadata: BodyMetadata,
+    config: EncodeConfig,
+) -> Result<(Bytes, RequestSemantics), EncodeError> {
+    let declared_length = head.headers.contains_key(CONTENT_LENGTH);
+    let declared_encoding = head.headers.contains_key(TRANSFER_ENCODING);
+    let host = head.headers.get(HOST).cloned();
+    let result = encode_request(head, original_case, metadata, config);
+    if result.is_err() {
+        if !declared_length {
+            head.headers.remove(CONTENT_LENGTH);
+        }
+        if !declared_encoding {
+            head.headers.remove(TRANSFER_ENCODING);
+        }
+        // An absolute-form target replaced a single Host value; repeated
+        // values fail before that and are still in place.
+        if let Some(host) = host
+            && head.headers.get(HOST) != Some(&host)
+        {
+            head.headers.insert(HOST, host);
+        }
     }
-    .validate()
-    .map_err(map_head_error)?;
-    if validated.body != mode {
+    result
+}
+
+#[cfg(any(feature = "client", test))]
+fn encode_request(
+    head: &mut RequestHead,
+    original_case: Option<&HeaderCaseMap>,
+    metadata: BodyMetadata,
+    config: EncodeConfig,
+) -> Result<(Bytes, RequestSemantics), EncodeError> {
+    let mode = plan_request_framing(&head.method, &mut head.headers, head.version, metadata)?;
+    let semantics = head.interpret(false).map_err(map_head_error)?;
+    if semantics.body != mode {
         return Err(EncodeError::InvalidFraming);
     }
 
     // The start line's target is not measured up front; a URI rarely needs
     // more than one growth step beyond this estimate.
-    let start_line = validated.head.method.as_str().len() + 64;
-    let mut writer = BoundedWriter::with_estimate(
-        config.max_head_bytes,
-        start_line + fields_len(&validated.head.headers),
-    );
-    writer.push(validated.head.method.as_str().as_bytes())?;
+    let start_line = head.method.as_str().len() + 64;
+    let mut writer = BoundedWriter::with_estimate(config.max_head_bytes, start_line + fields_len(&head.headers));
+    writer.push(head.method.as_str().as_bytes())?;
     writer.push(b" ")?;
-    write!(&mut writer, "{}", validated.head.target)
+    write!(&mut writer, "{}", head.target)
         .map_err(|_| writer.failure.unwrap_or(EncodeError::Limit(LimitKind::HeadBytes)))?;
     writer.push(b" ")?;
-    writer.push(version_bytes(version)?)?;
+    writer.push(version_bytes(head.version)?)?;
     writer.push(b"\r\n")?;
-    write_headers(
-        &mut writer,
-        &validated.head.headers,
-        original_case,
-        config.title_case_headers,
-    )?;
+    write_headers(&mut writer, &head.headers, original_case, config.title_case_headers)?;
     writer.push(b"\r\n")?;
-    Ok(MessagePlan {
-        bytes: writer.finish(),
-        head: validated,
-    })
+    Ok((writer.finish(), semantics))
 }
 
 #[cfg(test)]
@@ -1283,6 +1313,68 @@ mod tests {
             EncodeError::LengthMismatch
         );
     }
+
+    #[test]
+    fn requests_that_cannot_be_encoded_are_left_unchanged() {
+        for (target, version, fields, metadata, expected) in [
+            // Framing was added before the missing Host is noticed.
+            (
+                "/",
+                Version::HTTP_11,
+                vec![],
+                BodyMetadata::exact(3),
+                EncodeError::InvalidHead,
+            ),
+            (
+                "/",
+                Version::HTTP_11,
+                vec![],
+                BodyMetadata::unknown(),
+                EncodeError::InvalidHead,
+            ),
+            (
+                "/",
+                Version::HTTP_11,
+                vec![("host", "a"), ("host", "b")],
+                BodyMetadata::exact(3),
+                EncodeError::InvalidHead,
+            ),
+            // The absolute target replaced Host before the limit is exceeded.
+            (
+                "http://example.test/",
+                Version::HTTP_11,
+                vec![("host", "other"), ("x-long", LONG)],
+                BodyMetadata::unknown(),
+                EncodeError::Limit(LimitKind::HeadBytes),
+            ),
+            (
+                "/",
+                Version::HTTP_2,
+                vec![("host", "a")],
+                BodyMetadata::exact(3),
+                EncodeError::Unsupported,
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            for (name, value) in fields {
+                headers.append(name, HeaderValue::from_static(value));
+            }
+            let mut head = RequestHead {
+                method: Method::POST,
+                target: target.parse().unwrap(),
+                version,
+                headers,
+                header_case: None,
+            };
+            let original = head.clone();
+            let config = EncodeConfig::new(100, 100);
+            let error = prepare_request_head(&mut head, None, metadata, config).unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(head, original);
+        }
+    }
+
+    const LONG: &str = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789";
 
     #[test]
     fn forbidden_trailers_are_rejected() {

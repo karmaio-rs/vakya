@@ -240,7 +240,8 @@ impl<B> SendRequest<B> {
 
     /// Reserve and transfer a request into driver ownership.
     ///
-    /// The connection can still close before the driver starts the request. The
+    /// The connection can still close before the driver starts the request, or
+    /// the driver can find that the request cannot be sent as it is. The
     /// [`PendingResponse`] then returns it as [`SendError::Submission`].
     ///
     /// # Errors
@@ -251,10 +252,7 @@ impl<B> SendRequest<B> {
     pub async fn start_request(&self, request: Request<B>) -> Result<PendingResponse<B>, SubmitError<B>> {
         match self.reserve().await {
             Ok(permit) => permit.send(request),
-            Err(error) => Err(SubmitError {
-                request: Box::new(request),
-                error,
-            }),
+            Err(error) => Err(SubmitError::new(request, error)),
         }
     }
 
@@ -262,8 +260,9 @@ impl<B> SendRequest<B> {
     /// concurrently. Once started, failures do not imply that retry is safe.
     ///
     /// # Errors
-    /// A request that the driver never started, because admission failed or the
-    /// connection closed first, is returned in [`SendError::Submission`].
+    /// A request that the driver never started, because admission failed, the
+    /// connection closed first, or the request cannot be sent as it is, is
+    /// returned in [`SendError::Submission`].
     /// Later failures are returned as [`SendError::Exchange`].
     ///
     /// # Panics
@@ -316,7 +315,8 @@ impl<B> RequestPermit<B> {
     /// Transfer the request to the driver and return its response observation.
     /// No bytes are written by this synchronous ownership transfer.
     ///
-    /// The connection can still close before the driver starts the request. The
+    /// The connection can still close before the driver starts the request, or
+    /// the driver can find that the request cannot be sent as it is. The
     /// [`PendingResponse`] then returns it as [`SendError::Submission`].
     ///
     /// # Errors
@@ -328,10 +328,7 @@ impl<B> RequestPermit<B> {
         let mut state = self.shared.borrow_mut();
 
         if state.stopped() {
-            return Err(SubmitError {
-                request: Box::new(request),
-                error: closed(),
-            });
+            return Err(SubmitError::new(request, closed()));
         }
 
         let (response, pending, control, upgrade) = response::channel();
@@ -377,6 +374,13 @@ pub struct SubmitError<B> {
 }
 
 impl<B> SubmitError<B> {
+    pub(crate) fn new(request: Request<B>, error: Error) -> Self {
+        Self {
+            request: Box::new(request),
+            error,
+        }
+    }
+
     /// Inspect the failure.
     pub fn error(&self) -> &Error {
         &self.error
@@ -407,9 +411,17 @@ impl<B> std::error::Error for SubmitError<B> {
 /// Distinguishes a request the driver never started, which is recoverable, from
 /// one that failed afterwards. An exchange failure never promises that retry is
 /// safe.
+///
+/// More cases may be added in future releases.
+#[non_exhaustive]
 pub enum SendError<B> {
-    /// The request was never started and can be recovered unchanged. It is safe
-    /// to send on another connection.
+    /// The request was never started and can be recovered unchanged.
+    ///
+    /// Check [`Error::kind`] before sending it again. After `Closed` it is safe
+    /// to send on another connection. Any other kind, such as `LocalMessage`,
+    /// `Limit`, or `Unsupported`, means that the request cannot be sent as it
+    /// is and will fail again until it is corrected; the connection that
+    /// returned it stays usable.
     Submission(SubmitError<B>),
     /// The driver started the request; some bytes may have reached the peer.
     Exchange(Error),
@@ -492,6 +504,12 @@ impl<B> Receiver<B> {
         .await
     }
 
+    /// Reopen admission after returning a request that was never started. Unlike
+    /// [`Self::release`], this leaves stopping to the next call to `next`.
+    pub(crate) fn reopen(&mut self) {
+        release(&self.shared);
+    }
+
     /// Decide final admission before publishing an exchange's reuse receipt.
     pub(crate) fn release(&mut self) -> bool {
         let state = self.shared.borrow();
@@ -517,10 +535,8 @@ impl<B> Drop for Receiver<B> {
         };
         // The driver never started this request, so its sender gets it back.
         if let Some(job) = queued {
-            job.response.fail(SendError::Submission(SubmitError {
-                request: Box::new(job.request),
-                error: closed(),
-            }));
+            job.response
+                .fail(SendError::Submission(SubmitError::new(job.request, closed())));
         }
         wakers.into_iter().for_each(Waker::wake);
     }

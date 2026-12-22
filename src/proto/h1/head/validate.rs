@@ -10,6 +10,7 @@ use http::{
 };
 
 impl RequestHead {
+    #[cfg(test)]
     pub(in crate::proto::h1) fn validate(self) -> Result<ValidatedRequestHead, HeadError> {
         self.validate_for(false)
     }
@@ -20,7 +21,15 @@ impl RequestHead {
         self.validate_for(true)
     }
 
+    #[cfg(any(feature = "server", test))]
     fn validate_for(mut self, received: bool) -> Result<ValidatedRequestHead, HeadError> {
+        let semantics = self.interpret(received)?;
+        Ok(semantics.attach(self))
+    }
+
+    /// Validates this head in place, so a caller can keep a head that fails.
+    /// The only field it changes is the Host of an absolute-form target.
+    pub(in crate::proto::h1) fn interpret(&mut self, received: bool) -> Result<RequestSemantics, HeadError> {
         let target_form = validate_request_target(&self.method, &self.target)?;
         validate_host(&self.headers, self.version)?;
         if target_form == TargetForm::Absolute {
@@ -57,14 +66,37 @@ impl RequestHead {
             (Some(TransferFraming::Chunked), Some(_)) => unreachable!("conflict checked above"),
         };
 
-        Ok(ValidatedRequestHead {
-            head: self,
+        Ok(RequestSemantics {
             body,
             persistence,
             target_form,
             expectation,
             upgrade,
         })
+    }
+}
+
+/// What a validated request head means, apart from the head itself.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::proto::h1) struct RequestSemantics {
+    pub(in crate::proto::h1) body: BodyMode,
+    persistence: Persistence,
+    target_form: TargetForm,
+    expectation: Expectation,
+    upgrade: Option<UpgradeKind>,
+}
+
+impl RequestSemantics {
+    /// Joins these semantics with the head they were read from.
+    pub(in crate::proto::h1) fn attach(self, head: RequestHead) -> ValidatedRequestHead {
+        ValidatedRequestHead {
+            head,
+            body: self.body,
+            persistence: self.persistence,
+            target_form: self.target_form,
+            expectation: self.expectation,
+            upgrade: self.upgrade,
+        }
     }
 }
 

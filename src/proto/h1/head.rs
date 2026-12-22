@@ -14,6 +14,8 @@ pub(super) use scan::RequestRole;
 #[cfg(any(feature = "client", test))]
 pub(super) use scan::ResponseRole;
 pub(super) use scan::{HeaderWorkspace, own_headers};
+#[cfg(any(feature = "client", test))]
+pub(super) use validate::RequestSemantics;
 pub(super) use validate::{parse_content_length, parse_transfer_encoding};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

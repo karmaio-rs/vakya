@@ -586,23 +586,19 @@ fn last_sender_drop_finishes_accepted_work_and_dropped_permits_wake_idle_driver(
 }
 
 #[test]
-fn encoding_peer_and_transport_failures_reach_driver_and_waiter() {
+fn peer_and_transport_failures_reach_driver_and_waiter() {
     karmaio::Runtime::new().unwrap().block_on(async {
-        for case in 0..3 {
-            let reader = if case == 2 {
+        for case in 0..2 {
+            let reader = if case == 1 {
                 Reader::new([ReadStep::Error(io::Error::other("original read failure"))])
             } else {
                 reader(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n")
             };
             let (sender, driver) = Builder::new().handshake(answering(reader, Writer::limited(128)));
-            let mut request = request(Empty::new());
-            if case == 0 {
-                request.headers_mut().insert("content-length", "5".parse().unwrap());
-            }
-            let mut pending = sender.start_request(request).await.unwrap();
+            let mut pending = sender.start_request(request(Empty::new())).await.unwrap();
             let completion = pending.take_completion().unwrap();
             let (driver, response) = pair(driver.run(), pending.response()).await;
-            let expected = [ErrorKind::LocalMessage, ErrorKind::InvalidMessage, ErrorKind::Io][case];
+            let expected = [ErrorKind::InvalidMessage, ErrorKind::Io][case];
             let driver_error = driver.unwrap_err();
             let receipt_error = completion.await.unwrap_err();
             assert_eq!(driver_error.kind(), expected);
@@ -611,7 +607,7 @@ fn encoding_peer_and_transport_failures_reach_driver_and_waiter() {
             let error = response.unwrap_err().into_error();
             assert_eq!(error.detail(), driver_error.detail());
             assert_eq!(error.kind(), expected);
-            if case == 2 {
+            if case == 1 {
                 let source = |error: &vakya::error::Error| {
                     std::error::Error::source(error)
                         .unwrap()
@@ -629,6 +625,72 @@ fn encoding_peer_and_transport_failures_reach_driver_and_waiter() {
                     "original read failure"
                 );
             }
+        }
+    });
+}
+
+#[test]
+fn unsendable_requests_come_back_and_leave_the_connection_usable() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let (writer, bytes) = ObservedWriter::new();
+        let (sender, driver) = Builder::new().handshake(answering(
+            reader(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            writer,
+        ));
+        let driver = karmaio::runtime::spawn_local(driver.run());
+        for (header, value, kind) in [
+            ("host", None, ErrorKind::LocalMessage),
+            ("content-length", Some("5"), ErrorKind::LocalMessage),
+            ("transfer-encoding", Some("gzip, chunked"), ErrorKind::Unsupported),
+        ] {
+            let body = Bytes::from(b"mine".to_vec());
+            let pointer = body.as_ptr();
+            let mut invalid = request(Full::new(body));
+            match value {
+                Some(value) => invalid.headers_mut().insert(header, value.parse().unwrap()),
+                None => invalid.headers_mut().remove(header),
+            };
+            let (uri, headers) = (invalid.uri().clone(), invalid.headers().clone());
+            let mut pending = sender.start_request(invalid).await.unwrap();
+            let completion = pending.take_completion().unwrap();
+            let upload = pending.control();
+            let Err(SendError::Submission(error)) = pending.response().await else {
+                panic!("an unsent request must be returned");
+            };
+            upload.finished().await;
+            let (invalid, error) = error.into_parts();
+            assert_eq!(error.kind(), kind, "{header}");
+            assert_eq!(completion.await.unwrap_err().kind(), kind);
+            assert_eq!(invalid.uri(), &uri);
+            assert_eq!(invalid.headers(), &headers);
+            assert_eq!(invalid.into_body().collect(4).await.unwrap().bytes().as_ptr(), pointer);
+            assert!(!sender.is_closed());
+            assert!(output(&bytes).is_empty());
+        }
+        let valid = request(Full::new(Bytes::from_static(b"sent")));
+        assert_eq!(sender.send_request(valid).await.unwrap().status(), 200);
+        driver.await.unwrap().unwrap();
+        assert!(output(&bytes).ends_with("\r\n\r\nsent"));
+    });
+}
+
+#[test]
+fn an_unsendable_last_request_still_lets_the_driver_finish() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        for graceful in [false, true] {
+            let (sender, driver) = Builder::new().handshake(answering(reader(b""), Writer::limited(128)));
+            let control = driver.control();
+            let mut invalid = request(Empty::new());
+            invalid.headers_mut().clear();
+            let pending = sender.start_request(invalid).await.unwrap();
+            if graceful {
+                control.graceful_shutdown();
+            } else {
+                drop(sender);
+            }
+            let (driven, response) = pair(driver.run(), pending.response()).await;
+            driven.unwrap();
+            assert!(matches!(response, Err(SendError::Submission(_))));
         }
     });
 }

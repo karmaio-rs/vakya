@@ -1,11 +1,10 @@
 use super::{
     BodyMode, Expectation,
-    activity::TransmitResources,
     body_io::{ReceiveEnd, incoming, map_send_error, receive_body_configured, send_body},
     decode::BodyDecoder,
     encode::{BodyEncoder, BodyMetadata, EncodeConfig, MessagePlan, prepare_request_head},
     exchange::{ActivityEnd, ExchangePolicy, HeadAction, Outcome},
-    head::{HeadParser, ResponseRole, ValidatedRequestHead},
+    head::{HeadParser, RequestHead, ResponseRole, ValidatedRequestHead},
     header_case::HeaderCaseMap,
 };
 use crate::{
@@ -13,7 +12,7 @@ use crate::{
     body::Body,
     body::pipe::Producer,
     client::{
-        CloseReason, ExchangeOutcome, SendError,
+        CloseReason, ExchangeOutcome, SendError, SubmitError,
         admission::{Job, Receiver},
         completion::CompletionGuard,
         conn::http1::config::Config as ClientConfig,
@@ -120,15 +119,29 @@ where
         // no input is lost and reuse cancels nothing.
         let mut read =
             pin!(read_owned(reader, strategy, buffer, idle_read.token()).with_cancellation(shutdown.token()));
-        // Input is checked first: a connection that has already closed never
-        // starts a queued request, which goes back to its sender instead.
-        let next = if connection.recovering() {
-            Race::Second(requests.next().await)
-        } else {
-            race(read.as_mut(), pin!(requests.next())).await
+        let next = loop {
+            // Input is checked first: a connection that has already closed never
+            // starts a queued request, which goes back to its sender instead.
+            let next = if connection.recovering() {
+                Race::Second(requests.next().await)
+            } else {
+                race(read.as_mut(), pin!(requests.next())).await
+            };
+            karmaio::runtime::coop::consume_budget().await;
+            match next {
+                Race::First(settled) => break Race::First(settled),
+                Race::Second(None) => break Race::Second(None),
+                Race::Second(Some(job)) => {
+                    match Started::prepare(job, config.h1.encode, config.h1.max_informational) {
+                        Some(started) => break Race::Second(Some(started)),
+                        // Nothing was sent, so the connection is still idle.
+                        None => requests.reopen(),
+                    }
+                }
+            }
         };
-        let job = match next {
-            Race::Second(Some(job)) => job,
+        let started = match next {
+            Race::Second(Some(started)) => started,
             Race::Second(None) => {
                 drop(requests);
                 if connection.recovering() {
@@ -160,14 +173,14 @@ where
                 return Ok(ConnectionOutcome::Closed);
             }
         };
-        karmaio::runtime::coop::consume_budget().await;
-        let Job {
+        let Started {
             request,
+            policy,
             response,
             upload,
             upgrade,
             completion,
-        } = job;
+        } = started;
         *terminal = Some((completion, ExchangeOutcome::Closed(CloseReason::MessagePolicy)));
         let span = exchanges.next();
         let settled = span
@@ -178,11 +191,9 @@ where
                     strategy,
                     parser: &mut parser,
                 },
-                TransmitResources {
-                    writer: &mut writer,
-                    encoding: config.h1.encode,
-                },
+                &mut writer,
                 request,
+                policy,
                 response,
                 upload,
                 &config,
@@ -342,6 +353,47 @@ struct ReceivedResponse<R> {
     policy: ExchangePolicy,
 }
 
+/// A request that passed local validation, with its driver endpoints.
+struct Started<B> {
+    request: RequestUpload<B>,
+    policy: ExchangePolicy,
+    response: Producer<ResponseEvent, SendError<B>>,
+    upload: ActiveUpload,
+    upgrade: crate::upgrade::PendingUpgrade,
+    completion: CompletionGuard,
+}
+
+impl<B: Body> Started<B> {
+    /// Prepares a queued request, or returns it to its sender unchanged when it
+    /// cannot be sent.
+    fn prepare(job: Job<B>, encoding: EncodeConfig, max_informational: usize) -> Option<Self> {
+        let Job {
+            request,
+            response,
+            upload,
+            upgrade,
+            completion,
+        } = job;
+        match RequestUpload::prepare(request, encoding, max_informational) {
+            Ok((request, policy)) => Some(Self {
+                request,
+                policy,
+                response,
+                upload,
+                upgrade,
+                completion,
+            }),
+            Err(failure) => {
+                let (request, error) = *failure;
+                let (receipt, error) = error.split();
+                completion.finish(Err(receipt));
+                response.fail(SendError::Submission(SubmitError::new(request, error)));
+                None
+            }
+        }
+    }
+}
+
 /// Prepared before either direction is polled. Preparation errors are local.
 struct RequestUpload<B> {
     plan: MessagePlan<ValidatedRequestHead>,
@@ -351,28 +403,47 @@ struct RequestUpload<B> {
     extensions: http::Extensions,
 }
 
+/// An unsendable request and the reason, boxed because it is the rare case.
+type Unsendable<B> = Box<(http::Request<B>, Error)>;
+
 impl<B: Body> RequestUpload<B> {
     fn prepare(
         request: http::Request<B>,
         encoding: EncodeConfig,
         max_informational: usize,
-    ) -> Result<(Self, ExchangePolicy), Error> {
-        let (parts, body) = request.into_parts();
+    ) -> Result<(Self, ExchangePolicy), Unsendable<B>> {
+        let (mut parts, body) = request.into_parts();
         let metadata = BodyMetadata {
             size: body.size_hint(),
             trailers: body.trailer_hint(),
         };
-        let plan = prepare_request_head(
-            parts.method,
-            parts.uri,
-            parts.version,
-            parts.headers,
-            parts.extensions.get::<HeaderCaseMap>(),
-            metadata,
-            encoding,
-        )?;
+        let mut head = RequestHead {
+            method: parts.method,
+            target: parts.uri,
+            version: parts.version,
+            headers: parts.headers,
+            header_case: None,
+        };
+        let original_case = parts.extensions.get::<HeaderCaseMap>();
+        let prepared =
+            prepare_request_head(&mut head, original_case, metadata, encoding).and_then(|(bytes, semantics)| {
+                let encoder = BodyEncoder::new(semantics.body, metadata, encoding)?;
+                Ok((bytes, semantics, encoder))
+            });
+        let (bytes, semantics, encoder) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                parts.method = head.method;
+                parts.uri = head.target;
+                parts.headers = head.headers;
+                return Err(Box::new((http::Request::from_parts(parts, body), error.into())));
+            }
+        };
+        let plan = MessagePlan {
+            bytes,
+            head: semantics.attach(head),
+        };
         let policy = ExchangePolicy::new(&plan.head, max_informational);
-        let encoder = BodyEncoder::new(plan.head.body, metadata, encoding)?;
         Ok((
             Self {
                 plan,
@@ -440,10 +511,12 @@ where
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // Both directions and the request's endpoints settle in one scope.
 async fn exchange<F, R, W, B>(
     receiving: Receiving<'_, F>,
-    transmit: TransmitResources<'_, W>,
-    request: crate::Request<B>,
+    writer: &mut W,
+    request: RequestUpload<B>,
+    policy: ExchangePolicy,
     response: Producer<ResponseEvent, SendError<B>>,
     active: ActiveUpload,
     config: &ClientConfig,
@@ -459,7 +532,7 @@ where
     let mut response = Some(response);
     let control = active.control().clone();
 
-    let work = exchange_inner(receiving, transmit, request, &mut response, active, config);
+    let work = exchange_inner(receiving, writer, request, policy, &mut response, active, config);
     let result = {
         let mut work = pin!(work);
         let mut canceled = pin!(shutdown.token().cancelled());
@@ -489,8 +562,9 @@ where
 
 async fn exchange_inner<F, R, W, B>(
     receiving: Receiving<'_, F>,
-    transmit: TransmitResources<'_, W>,
-    request: http::Request<B>,
+    writer: &mut W,
+    upload: RequestUpload<B>,
+    policy: ExchangePolicy,
     response: &mut Option<Producer<ResponseEvent, SendError<B>>>,
     active: ActiveUpload,
     config: &ClientConfig,
@@ -502,16 +576,7 @@ where
     B::Error: std::error::Error + 'static,
     R: AsyncRead,
 {
-    let TransmitResources { writer, encoding } = transmit;
     let control = &*active.control().clone();
-    let (upload, policy) = match RequestUpload::prepare(request, encoding, config.h1.max_informational) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            receiving.idle_read.cancel();
-            let _ = receiving.first.await;
-            return Err(error);
-        }
-    };
     // Keep request-owned resources in their original scope and drop order.
     let _extensions = upload.extensions;
     let mut body = upload.body;

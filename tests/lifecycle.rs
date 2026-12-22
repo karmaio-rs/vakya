@@ -19,7 +19,7 @@ use support::transport::{ObservedWriter, output};
 use vakya::{
     Request, Response,
     body::{Body, Empty, Frame, Incoming, SizeHint, TrailerHint},
-    client::conn::http1::Builder as Client,
+    client::{SendError, conn::http1::Builder as Client},
     connection::ConnectionOutcome,
     error::{Error, ErrorDetail, ErrorKind, LimitKind},
     server::conn::http1::Builder as Server,
@@ -738,14 +738,14 @@ fn asymmetric_head_limits_are_enforced_in_both_roles() {
                 Reader::new([ReadStep::Data(Bytes::from(response))]),
                 Writer::new([]),
             ));
-            let app = sender.send_request(
-                Request::builder()
-                    .uri("/")
-                    .header("host", "example")
-                    .header("x-local", &padding)
-                    .body(Empty::new())
-                    .unwrap(),
-            );
+            let request = Request::builder()
+                .uri("/")
+                .header("host", "example")
+                .header("x-local", &padding)
+                .body(Empty::new())
+                .unwrap();
+            // Dropping the sender ends a connection that stays usable.
+            let app = async move { sender.send_request(request).await };
             let (driver, response) = pair(connection.run(), app).await;
             let expected = if peer_large {
                 ErrorDetail::IncomingLimit(LimitKind::HeadBytes)
@@ -756,10 +756,15 @@ fn asymmetric_head_limits_are_enforced_in_both_roles() {
                 driver.unwrap();
                 response.unwrap();
             } else {
-                let error = driver.unwrap_err();
-                assert_eq!(error.kind(), ErrorKind::Limit);
-                assert_eq!(error.detail(), Some(expected));
+                if peer_large {
+                    let error = driver.unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::Limit);
+                    assert_eq!(error.detail(), Some(expected));
+                } else {
+                    driver.unwrap();
+                }
                 let error = response.unwrap_err();
+                assert_eq!(matches!(error, SendError::Submission(_)), !peer_large);
                 assert_eq!(error.error().kind(), ErrorKind::Limit);
                 assert_eq!(error.error().detail(), Some(expected));
             }

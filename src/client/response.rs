@@ -155,8 +155,8 @@ pub enum ResponseEvent {
 ///
 /// Dropping this before final delivery cancels the exchange and retires the
 /// connection. After delivery, the returned body's lifetime controls receiving;
-/// the upload continues independently. Only [`SendError::Submission`] implies
-/// that sending the request again is safe.
+/// the upload continues independently. Only [`SendError::Submission`] returns
+/// the request, because nothing was sent.
 #[must_use = "dropping a pending response abandons the exchange"]
 pub struct PendingResponse<B> {
     receiver: Consumer<ResponseEvent, SendError<B>>,
@@ -212,7 +212,8 @@ impl<B> PendingResponse<B> {
     ///
     /// # Errors
     /// Returns the unchanged request in [`SendError::Submission`] if the
-    /// connection closed before the driver started it. Otherwise returns the
+    /// connection closed before the driver started it, or if the request cannot
+    /// be sent as it is. Otherwise returns the
     /// original exchange failure, or `Closed` if its driver is dropped, in
     /// [`SendError::Exchange`].
     pub async fn next_event(&mut self) -> Result<Option<ResponseEvent>, SendError<B>> {
