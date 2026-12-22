@@ -22,6 +22,7 @@ use crate::{
     error::{Error, ErrorDetail, ErrorKind, TimeoutPhase},
     future::{Race, cancellable_wait, race},
     io::{
+        deadline::settle_unless,
         recv::{ReadStatus, RecvBuffer},
         send::write_all,
         transport::ReceivePolicy,
@@ -35,7 +36,7 @@ use karmaio::{
 use std::{
     future::Future,
     pin::{Pin, pin},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub(crate) async fn run<I, B>(
@@ -297,40 +298,43 @@ struct Receiving<'a, F> {
 
 /// Settle a read submitted before this exchange, applying the exchange's
 /// cancellation and head deadline to it.
-async fn finish_first_read<F, R>(
+async fn finish_first_read<F, R, E>(
     mut read: Pin<&mut F>,
     idle_read: &CancellationSource,
     exchange: CancellationToken,
-    deadline: Option<Instant>,
+    overdue: Pin<&mut E>,
 ) -> OwnedRead<R>
 where
     F: Future<Output = OwnedRead<R>>,
+    E: Future<Output = ()>,
 {
-    let ended = async {
-        let canceled = pin!(exchange.cancelled());
-        match deadline {
-            Some(deadline) => {
-                let timer = pin!(karmaio::time::sleep_until(deadline));
-                matches!(race(canceled, timer).await, Race::Second(()))
-            }
-            None => {
-                canceled.await;
-                false
-            }
-        }
-    };
+    let ended = async { matches!(race(pin!(exchange.cancelled()), overdue).await, Race::Second(())) };
     match race(read.as_mut(), pin!(ended)).await {
         Race::First(settled) => settled,
         Race::Second(elapsed) => {
             idle_read.cancel();
             let (result, reader, buffer) = read.await;
-            let result = match result {
-                Ok(_) if elapsed => Err(head_timeout()),
-                Err(error) if elapsed && error.is_canceled() => Err(head_timeout()),
-                result => result,
-            };
-            (result, reader, buffer)
+            (timed_head(result, elapsed), reader, buffer)
         }
+    }
+}
+
+/// Ends when the final response head is overdue. The budget starts when the
+/// upload is over, because until then the peer may still be waiting for it.
+async fn head_overdue(control: &Control, timeout: Option<Duration>) {
+    control.upload_ended().await;
+    match control.head_deadline(timeout) {
+        Some(deadline) => karmaio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Reports an expired head budget, preserving independent failures.
+fn timed_head(result: Result<ReadStatus, Error>, elapsed: bool) -> Result<ReadStatus, Error> {
+    if elapsed && (result.is_ok() || result.as_ref().is_err_and(Error::is_canceled)) {
+        Err(head_timeout())
+    } else {
+        result
     }
 }
 
@@ -711,12 +715,16 @@ where
         strategy,
         parser,
     } = receiving;
-    let deadline = crate::io::deadline::after(config.h1.head_timeout);
+    let mut overdue = pin!(head_overdue(control, config.h1.head_timeout));
     let (result, mut reader, mut buffer) =
-        finish_first_read(first, idle_read, control.exchange.token(), deadline).await;
+        finish_first_read(first, idle_read, control.exchange.token(), overdue.as_mut()).await;
     let mut status = result?;
     let head = loop {
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        // Input that is always ready would never let the timer be polled.
+        if control
+            .head_deadline(config.h1.head_timeout)
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
             return Err(head_timeout());
         }
 
@@ -751,13 +759,10 @@ where
                         *message.version_mut() = head.head.version;
                         *message.headers_mut() = head.head.headers;
 
-                        let offer = offer_event(response, ResponseEvent::Informational(message), control);
-                        match deadline {
-                            Some(deadline) => karmaio::time::timeout_at(deadline, offer).await.map_err(|_| {
-                                Error::new(ErrorKind::Timeout, "final response head deadline exceeded")
-                                    .with_detail(ErrorDetail::Timeout(TimeoutPhase::Head))
-                            })??,
-                            None => offer.await?,
+                        let offer = pin!(offer_event(response, ResponseEvent::Informational(message), control));
+                        match race(offer, overdue.as_mut()).await {
+                            Race::First(offered) => offered?,
+                            Race::Second(()) => return Err(head_timeout()),
                         }
 
                         continue;
@@ -779,11 +784,10 @@ where
                         "connection ended before a final response head",
                     ));
                 }
-                let (result, returned) = strategy
-                    .read_until(&mut reader, buffer, Some(control.exchange.token()), deadline)
-                    .await;
+                let read = pin!(strategy.read(&mut reader, buffer, Some(control.exchange.token())));
+                let ((result, returned), elapsed) = settle_unless(overdue.as_mut(), read).await;
                 buffer = returned;
-                status = result?;
+                status = timed_head(result, elapsed)?;
             }
         }
     };

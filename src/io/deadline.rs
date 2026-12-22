@@ -21,11 +21,18 @@ pub(crate) async fn settle<F: Future>(deadline: Option<Instant>, future: std::pi
     let Some(deadline) = deadline else {
         return (future.await, false);
     };
+    settle_unless(pin!(karmaio::time::sleep_until(deadline)), future).await
+}
+
+/// Like [`settle`], with any future as the end of the budget.
+pub(crate) async fn settle_unless<F: Future, E: Future<Output = ()>>(
+    elapsed: std::pin::Pin<&mut E>,
+    future: std::pin::Pin<&mut F>,
+) -> (F::Output, bool) {
     let source = CancellationSource::new();
     let mut operation = pin!(future.with_cancellation(source.token()));
-    let mut timer = pin!(karmaio::time::sleep_until(deadline));
     // A completed operation wins a simultaneous deadline, retaining real errors.
-    match race(operation.as_mut(), timer.as_mut()).await {
+    match race(operation.as_mut(), elapsed).await {
         Race::First(output) => (output, false),
         Race::Second(()) => {
             source.cancel();

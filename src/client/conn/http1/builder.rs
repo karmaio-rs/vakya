@@ -29,7 +29,9 @@ impl Builder {
 
     /// Set the total deadline for a final response head, including informational responses.
     /// Defaults to disabled; `None` disables it. Incremental bytes do not
-    /// reset this budget. The clock starts when the driver awaits the head.
+    /// reset this budget. The clock starts when the upload is over, so sending
+    /// a large or slow request body does not use it up; bound that with
+    /// [`Self::write_progress_timeout`] or in the body itself.
     /// Zero is an immediately expired budget; a duration too large to
     /// represent as a deadline never elapses.
     pub fn head_timeout(&mut self, timeout: Option<std::time::Duration>) -> &mut Self {

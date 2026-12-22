@@ -696,6 +696,66 @@ fn an_unsendable_last_request_still_lets_the_driver_finish() {
 }
 
 #[test]
+fn head_timeout_starts_when_the_upload_ends() {
+    use std::time::Duration;
+    // Wide enough that a busy machine still answers in time.
+    const TIMEOUT: Duration = Duration::from_millis(150);
+
+    karmaio::Runtime::new().unwrap().block_on(async {
+        for answers in [true, false] {
+            let gate = Gate::default();
+            let answer = Gate::default();
+            let produced = Cell::new(false);
+            let recycled = Cell::new(0);
+            let (sender, driver) = Builder::new().head_timeout(Some(TIMEOUT)).handshake(answering(
+                Reader::new([
+                    ReadStep::Wait(answer.clone()),
+                    ReadStep::Data(Bytes::from_static(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )),
+                ]),
+                Writer::limited(128),
+            ));
+            let pending = sender
+                .start_request(request(Delayed {
+                    gate: gate.clone(),
+                    produced: &produced,
+                    recycled: &recycled,
+                }))
+                .await
+                .unwrap();
+            let upload = pending.control();
+            let application = async {
+                // The upload alone takes longer than the whole head budget.
+                karmaio::time::sleep(TIMEOUT * 2).await;
+                gate.open();
+                upload.finished().await;
+                let ended = std::time::Instant::now();
+                if !answers {
+                    karmaio::time::sleep(TIMEOUT * 2).await;
+                }
+                answer.open();
+                ended
+            };
+            let ((driven, response), ended) = pair(pair(driver.run(), pending.response()), application).await;
+            assert!(produced.get());
+            if answers {
+                driven.unwrap();
+                assert_eq!(response.unwrap().status(), 200);
+            } else {
+                assert!(ended.elapsed() >= TIMEOUT);
+                assert_eq!(driven.unwrap_err().kind(), ErrorKind::Timeout);
+                let error = response.unwrap_err();
+                assert_eq!(
+                    error.error().detail(),
+                    Some(vakya::error::ErrorDetail::Timeout(vakya::error::TimeoutPhase::Head))
+                );
+            }
+        }
+    });
+}
+
+#[test]
 fn send_failure_settles_submitted_read_and_preserves_its_source() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let complete = Gate::default();

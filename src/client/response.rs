@@ -19,14 +19,15 @@ use std::{
     future::poll_fn,
     rc::Rc,
     task::{Poll, Waker},
+    time::{Duration, Instant},
 };
 
 pub(crate) struct Control {
     pub(crate) upload: CancellationSource,
     pub(crate) exchange: CancellationSource,
     pub(crate) upload_complete: Cell<bool>,
-    /// Set once the upload is over, whether or not it is complete.
-    upload_over: Cell<bool>,
+    /// When the upload ended, whether or not it is complete.
+    upload_over: Cell<Option<Instant>>,
     upload_ended: Notify,
     pub(crate) aborted: Cell<bool>,
     continue_allowed: Cell<bool>,
@@ -65,7 +66,7 @@ impl ActiveUpload {
 
 impl Drop for ActiveUpload {
     fn drop(&mut self) {
-        self.0.upload_over.set(true);
+        self.0.upload_over.set(Some(Instant::now()));
         self.0.upload_ended.notify_waiters();
     }
 }
@@ -99,6 +100,23 @@ impl Control {
         .await
     }
 
+    /// Wait until the upload is over and return when it ended.
+    pub(crate) async fn upload_ended(&self) -> Instant {
+        loop {
+            let ended = self.upload_ended.notified();
+            if let Some(ended) = self.upload_over.get() {
+                return ended;
+            }
+            ended.await;
+        }
+    }
+
+    /// The deadline for the final response head, once the upload is over.
+    /// A timeout too large to represent as a deadline never elapses.
+    pub(crate) fn head_deadline(&self, timeout: Option<Duration>) -> Option<Instant> {
+        self.upload_over.get()?.checked_add(timeout?)
+    }
+
     pub(crate) fn cancel(&self) {
         self.exchange.cancel();
         self.upload.cancel();
@@ -125,13 +143,7 @@ impl UploadControl {
     /// recovered. Drive the connection concurrently. Dropping this wait has no
     /// effect, and it returns at once when the upload is already over.
     pub async fn finished(&self) {
-        loop {
-            let ended = self.inner.upload_ended.notified();
-            if self.inner.upload_over.get() {
-                return;
-            }
-            ended.await;
-        }
+        self.inner.upload_ended().await;
     }
 }
 
@@ -284,7 +296,7 @@ pub(crate) fn channel<B>() -> Channel<B> {
         upload: CancellationSource::new(),
         exchange: CancellationSource::new(),
         upload_complete: Cell::new(false),
-        upload_over: Cell::new(false),
+        upload_over: Cell::new(None),
         upload_ended: Notify::new(),
         aborted: Cell::new(false),
         continue_allowed: Cell::new(false),

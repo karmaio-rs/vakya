@@ -17,6 +17,7 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 - A queued request that the driver never started, because the connection closed first, comes back unchanged in `SendError::Submission`. For this, `PendingResponse` has the request body type as a parameter, and its `response` and `next_event` methods return `SendError` instead of `Error`.
 - A request that cannot be sent, for example without `Host` or with a head above the outgoing limit, also comes back in `SendError::Submission`, and the connection stays open. Before, it ended the connection and was lost. Check `Error::kind` before you retry a `Submission`: only `Closed` means that another connection can help.
 - `SendError` is `#[non_exhaustive]`, so matching it needs a fallback arm.
+- The client `head_timeout` starts when the upload is over, not when the request starts.
 
 ### Changed
 
