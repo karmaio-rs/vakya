@@ -241,9 +241,9 @@ pub(crate) enum Command {
     Application(Response<()>),
 }
 
-pub(crate) fn channel(close: bool) -> (RequestContext, InformationalReceiver, PendingUpgrade) {
+pub(crate) fn channel() -> (RequestContext, InformationalReceiver, PendingUpgrade) {
     let shared = Rc::new(Shared {
-        close: Cell::new(close),
+        close: Cell::new(false),
         admission: Cell::new(Admission::Open),
         automatic_continue: Cell::new(AutomaticContinue::Idle),
         command: RefCell::new(CommandState::Idle),
@@ -381,14 +381,14 @@ mod tests {
 
     #[test]
     fn upgrade_endpoints_share_the_existing_server_context_allocation() {
-        let (context, receiver, upgrade) = channel(false);
+        let (context, receiver, upgrade) = channel();
         assert!(upgrade.uses_storage(context.control.shared.as_ref()));
         assert!(Rc::ptr_eq(&context.control.shared, &receiver.shared));
     }
 
     #[test]
     fn continue_completion_is_not_reset_by_repeated_demand() {
-        let (_, receiver, _upgrade) = channel(false);
+        let (_, receiver, _upgrade) = channel();
         {
             let mut permission = pin!(receiver.continue_permission());
             assert!(poll(permission.as_mut()).is_pending());
@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn final_selection_releases_continue_without_claiming_it_was_written() {
-        let (mut context, receiver, _upgrade) = channel(false);
+        let (mut context, receiver, _upgrade) = channel();
         {
             let mut permission = pin!(receiver.continue_permission());
             assert!(poll(permission.as_mut()).is_pending());
@@ -429,7 +429,7 @@ mod tests {
 
     #[test]
     fn canceled_commands_release_queue_but_retain_in_flight_writes() {
-        let (mut context, receiver, _upgrade) = channel(false);
+        let (mut context, receiver, _upgrade) = channel();
         {
             let mut send = pin!(context.send_informational(head()));
             assert!(poll(send.as_mut()).is_pending());
@@ -460,7 +460,7 @@ mod tests {
             receiver.select_final();
             assert!(matches!(poll(send.as_mut()), Poll::Ready(Err(error)) if error.kind()==ErrorKind::LocalMessage));
         }
-        let (mut context, receiver, _upgrade) = channel(false);
+        let (mut context, receiver, _upgrade) = channel();
         let mut send = pin!(context.send_informational(head()));
         assert!(poll(send.as_mut()).is_pending());
         drop(receiver);

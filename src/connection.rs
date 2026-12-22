@@ -234,7 +234,9 @@ impl ConnectionControl {
     }
 
     /// Stop new admission and finish accepted work without an implicit deadline.
-    /// This never relaxes an earlier deadline or abort request.
+    /// This never relaxes an earlier deadline or abort request. An HTTP/1
+    /// server whose response head is not written yet announces the closure with
+    /// `Connection: close`.
     ///
     /// Completion is local: it does not acknowledge the peer's transport teardown
     /// or guarantee that the peer's driver also returns success. Transport errors

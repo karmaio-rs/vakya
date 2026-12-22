@@ -150,7 +150,7 @@ mod tests {
                 Ok::<_, Infallible>(Response::new(request.into_body()))
             });
             let (mut producer, incoming) = Incoming::channel(SizeHint::with_exact(1), TrailerHint::None);
-            let (context, _receiver, _upgrade) = super::super::context::channel(false);
+            let (context, _receiver, _upgrade) = super::super::context::channel();
             let mut incoming = HttpService::call(&service, Request::new(incoming), context)
                 .await
                 .unwrap()
@@ -195,7 +195,7 @@ mod tests {
                 Err::<Response<crate::body::Empty>, _>(reason.as_str())
             });
             let (_producer, incoming) = Incoming::channel(SizeHint::with_exact(0), TrailerHint::None);
-            let (context, receiver, _upgrade) = super::super::context::channel(false);
+            let (context, receiver, _upgrade) = super::super::context::channel();
             let result = service.call(Request::new(incoming), context).await;
             assert_eq!(result.unwrap_err(), "local failure");
             assert!(receiver.close_flag().get());

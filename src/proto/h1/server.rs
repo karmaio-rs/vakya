@@ -1,5 +1,5 @@
 use super::{
-    BodyMode, Expectation, Persistence,
+    BodyMode, Expectation,
     activity::{ReceiveResources, TransmitResources},
     body_io::{ReceiveEnd, incoming, map_send_error, receive_body_configured, send_body},
     decode::BodyDecoder,
@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     body::{Body, Incoming, SizeHint, TrailerHint, incoming::IncomingProducer},
-    connection::{ConnectionOutcome, ConnectionParts},
+    connection::{ConnectionControl, ConnectionOutcome, ConnectionParts},
     error::{Error, ErrorDetail, ErrorKind, LimitKind, TimeoutPhase},
     future::{Race, abandon_on_cancel, cancellable_wait, race},
     io::{
@@ -45,7 +45,7 @@ pub(crate) async fn run<I, S, B>(
     io: I,
     service: S,
     config: ServerConfig,
-    connection: crate::connection::ConnectionControl,
+    connection: ConnectionControl,
 ) -> Result<ConnectionOutcome<I::ReadHalf, I::WriteHalf>, Error>
 where
     I: IntoOwnedSplit,
@@ -70,7 +70,7 @@ async fn run_inner<I, S, B>(
     service: S,
     strategy: ReceivePolicy,
     config: ServerConfig,
-    connection: &crate::connection::ConnectionControl,
+    connection: &ConnectionControl,
     shutdown: &karmaio::runtime::CancellationSource,
 ) -> Result<ConnectionOutcome<I::ReadHalf, I::WriteHalf>, Error>
 where
@@ -207,6 +207,7 @@ where
                 head,
                 &service,
                 &config,
+                connection,
                 shutdown,
             ))
             .await;
@@ -265,6 +266,7 @@ async fn exchange<R, W, S, B>(
     head: ValidatedRequestHead,
     service: &S,
     config: &ServerConfig,
+    connection: &ConnectionControl,
     source: &CancellationSource,
 ) -> (Result<ExchangeResult, Error>, RecvBuffer)
 where
@@ -278,7 +280,7 @@ where
     let mut state = ExchangePolicy::new(&head, config.h1.max_informational);
     let version = head.head.version;
     let expect_continue = head.expectation == Expectation::Continue && version == Version::HTTP_11;
-    let (context, informationals, upgrade) = context::channel(head.persistence == Persistence::Close);
+    let (context, informationals, upgrade) = context::channel();
     let close = informationals.close_flag();
     let (producer, body) = incoming(head.body);
     let request = request_message(head.head, body, config);
@@ -347,6 +349,7 @@ where
             version,
             close,
             config,
+            connection,
             source,
             &mut state,
         );
@@ -602,12 +605,14 @@ async fn write_informationals<W: AsyncWrite>(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // The final head combines exchange, application, and connection policy.
 async fn write_response<W: AsyncWrite, B: Body>(
     transmit: &mut TransmitResources<'_, W>,
     response: Response<B>,
     request_version: Version,
     close: &Cell<bool>,
     config: &ServerConfig,
+    connection: &ConnectionControl,
     source: &CancellationSource,
     state: &mut ExchangePolicy,
 ) -> Result<(), Error>
@@ -623,7 +628,13 @@ where
             "informational responses and transport handoff require their dedicated APIs",
         ));
     }
-    if close.get() {
+    // A transferred transport outlives this HTTP connection, so the request's
+    // persistence and a graceful shutdown do not apply to it. Recovery keeps
+    // the transport open, so it does not announce a closure either.
+    let transfers = parts.status == StatusCode::SWITCHING_PROTOCOLS
+        || (state.method() == Method::CONNECT && parts.status.is_success());
+    let retiring = state.closing() || (connection.stopping() && !connection.recovering());
+    if close.get() || (retiring && !transfers) {
         parts.headers.append(CONNECTION, HeaderValue::from_static("close"));
     }
     if config.auto_date && !parts.headers.contains_key(DATE) {

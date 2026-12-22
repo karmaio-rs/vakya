@@ -148,6 +148,12 @@ impl ExchangePolicy {
         }
     }
 
+    /// Whether a message already rules out reuse of the connection.
+    #[cfg(feature = "server")]
+    pub(super) fn closing(&self) -> bool {
+        self.persistence == Persistence::Close
+    }
+
     /// Prevent reuse without pretending that outstanding work has completed.
     pub(super) fn close_after_exchange(&mut self) {
         self.persistence = Persistence::Close;

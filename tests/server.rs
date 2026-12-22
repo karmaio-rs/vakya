@@ -373,6 +373,62 @@ fn http10_clients_receive_streamed_bodies_until_close() {
 }
 
 #[test]
+fn connect_tunnels_ignore_the_persistence_of_their_request() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        for wire in [
+            &b"CONNECT test:443 HTTP/1.0\r\n\r\nraw"[..],
+            b"CONNECT test:443 HTTP/1.1\r\nHost: test:443\r\nConnection: close\r\n\r\nraw",
+        ] {
+            for status in [200, 403] {
+                let service = service_fn(async |_: Request<Incoming>| {
+                    Ok::<_, Infallible>(Response::builder().status(status).body(Empty::new()).unwrap())
+                });
+                let (result, wire) = serve(&Builder::new(), wire, service).await;
+                match result.unwrap() {
+                    vakya::connection::ConnectionOutcome::Upgraded(tunnel) => {
+                        assert_eq!(status, 200);
+                        assert_eq!(tunnel.read_ahead(), b"raw");
+                        assert!(!wire.contains("connection: close"));
+                    }
+                    outcome => {
+                        assert_eq!(status, 403, "{outcome:?}");
+                        assert!(wire.contains("connection: close\r\n"));
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn graceful_shutdown_announces_closure_unless_the_transport_is_recovered() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        for recover in [false, true] {
+            let control = RefCell::new(None::<vakya::connection::ConnectionControl>);
+            let service = service_fn(async |_: Request<Incoming>| {
+                control.borrow().as_ref().unwrap().graceful_shutdown();
+                Ok::<_, Infallible>(Response::new(Empty::new()))
+            });
+            let (writer, bytes) = ObservedWriter::new();
+            let connection = Builder::new()
+                .serve_connection((reader(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n"), writer), service)
+                .boxed();
+            control.replace(Some(connection.control()));
+            let outcome = if recover {
+                connection.run_without_shutdown().await.unwrap()
+            } else {
+                connection.run().await.unwrap()
+            };
+            assert_eq!(
+                matches!(outcome, vakya::connection::ConnectionOutcome::Recovered(_)),
+                recover
+            );
+            assert_eq!(output(&bytes).contains("connection: close\r\n"), !recover);
+        }
+    });
+}
+
+#[test]
 fn date_insertion_preserves_supplied_values_and_can_be_disabled() {
     karmaio::Runtime::new().unwrap().block_on(async {
         for (automatic, supplied) in [(true, false), (true, true), (false, false)] {
