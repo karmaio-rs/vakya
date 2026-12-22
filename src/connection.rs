@@ -125,6 +125,10 @@ where
     /// unfinished body abandonment do not return recovered parts. The peer may
     /// already have closed its side.
     ///
+    /// Recovery needs a protocol that can stop at a message boundary, as HTTP/1
+    /// does. A connection that cannot stop there closes as [`Self::run`] does,
+    /// so always handle [`ConnectionOutcome::Closed`].
+    ///
     /// # Errors
     /// Returns the same originating failures and settled cancellation as [`Self::run`].
     pub fn run_without_shutdown(self) -> F {

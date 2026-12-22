@@ -14,6 +14,10 @@ use std::rc::Rc;
 /// single owner, so it cannot travel in [`http::Extensions`], which require
 /// `Clone + Send + Sync`.
 ///
+/// Calls on one connection may overlap when its protocol multiplexes requests.
+/// HTTP/1 calls the service for one request at a time, but do not rely on it:
+/// coordinate mutable shared state as [`Service`] describes.
+///
 /// A service may respond without reading the request body. If the body has not
 /// arrived in full by then, the connection closes after the response. It first
 /// discards input until the peer closes, for up to one second, so that a peer
