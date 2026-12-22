@@ -675,6 +675,43 @@ fn unsendable_requests_come_back_and_leave_the_connection_usable() {
 }
 
 #[test]
+fn requests_from_newer_protocols_are_sent_with_the_connections_version() {
+    use vakya::Version;
+    karmaio::Runtime::new().unwrap().block_on(async {
+        for (version, written) in [
+            (Version::HTTP_10, "HTTP/1.0"),
+            (Version::HTTP_11, "HTTP/1.1"),
+            (Version::HTTP_2, "HTTP/1.1"),
+            (Version::HTTP_3, "HTTP/1.1"),
+        ] {
+            let (writer, bytes) = ObservedWriter::new();
+            // `answering` recognizes only HTTP/1.1 requests, so gate the response.
+            let gate = Gate::default();
+            let input = Reader::new([
+                ReadStep::Wait(gate.clone()),
+                ReadStep::Data(Bytes::from_static(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )),
+            ]);
+            let (sender, driver) = Builder::new().handshake((input, writer));
+            let mut forwarded = request(Empty::new());
+            *forwarded.version_mut() = version;
+            let pending = sender.start_request(forwarded).await.unwrap();
+            let mut driver = pin!(driver.run());
+            assert!(poll(driver.as_mut()).is_pending());
+            gate.open();
+            let (driven, response) = pair(driver, pending.response()).await;
+            driven.unwrap();
+            assert_eq!(response.unwrap().status(), 200);
+            assert!(
+                output(&bytes).starts_with(&format!("POST /upload {written}\r\n")),
+                "{version:?}"
+            );
+        }
+    });
+}
+
+#[test]
 fn an_unsendable_last_request_still_lets_the_driver_finish() {
     karmaio::Runtime::new().unwrap().block_on(async {
         for graceful in [false, true] {

@@ -311,6 +311,28 @@ where
 }
 
 #[test]
+fn responses_use_the_version_of_their_connection() {
+    use vakya::Version;
+    karmaio::Runtime::new().unwrap().block_on(async {
+        for version in [Version::HTTP_10, Version::HTTP_11, Version::HTTP_2, Version::HTTP_3] {
+            let service = vakya::server::with_context(async |request: Request<Incoming>, mut context| {
+                if request.version() == Version::HTTP_11 {
+                    let hints = Response::builder().status(103).version(version).body(()).unwrap();
+                    context.send_informational(hints).await.unwrap();
+                }
+                Ok::<_, Infallible>(Response::builder().version(version).body(Empty::new()).unwrap())
+            });
+            let wire = b"GET / HTTP/1.1\r\nHost: test\r\n\r\nGET / HTTP/1.0\r\n\r\n";
+            let (result, wire) = serve(&Builder::new(), wire, service).await;
+            result.unwrap();
+            assert!(wire.starts_with("HTTP/1.1 103 Early Hints\r\n"), "{version:?}");
+            assert!(wire.contains("\r\n\r\nHTTP/1.1 200 OK\r\n"), "{version:?}");
+            assert!(wire.contains("\r\n\r\nHTTP/1.0 200 OK\r\n"), "{version:?}");
+        }
+    });
+}
+
+#[test]
 fn a_declared_length_frames_a_mapped_body() {
     use vakya::body::BodyExt;
     karmaio::Runtime::new().unwrap().block_on(async {

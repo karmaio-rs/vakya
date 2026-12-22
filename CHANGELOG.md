@@ -28,6 +28,7 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 - A client whose request expects `100-continue` does not send the body after a final response other than 2xx. It closes the connection after that response.
 - A server that shuts down gracefully during a request adds `Connection: close` to the response, unless its transport is to be recovered.
 - A `HEAD` response with an empty body no longer gets a synthesized `Content-Length: 0`.
+- The connection decides the HTTP version of the messages it sends. Requests marked HTTP/2 or HTTP/3 are sent as HTTP/1.1, and responses use the version of their request. Before, forwarding an HTTP/2 message failed, and a response marked HTTP/1.0 was sent as such to HTTP/1.1 clients.
 
 ### Fixed
 

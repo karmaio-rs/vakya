@@ -419,6 +419,15 @@ struct RequestUpload<B> {
     extensions: http::Extensions,
 }
 
+/// The version to write for a request. A request forwarded from a newer protocol
+/// is still sent with the one this connection speaks. HTTP/1.0 stays available.
+fn wire_version(version: http::Version) -> http::Version {
+    match version {
+        http::Version::HTTP_2 | http::Version::HTTP_3 => http::Version::HTTP_11,
+        version => version,
+    }
+}
+
 /// An unsendable request and the reason, boxed because it is the rare case.
 type Unsendable<B> = Box<(http::Request<B>, Error)>;
 
@@ -436,7 +445,7 @@ impl<B: Body> RequestUpload<B> {
         let mut head = RequestHead {
             method: parts.method,
             target: parts.uri,
-            version: parts.version,
+            version: wire_version(parts.version),
             headers: parts.headers,
             header_case: None,
         };

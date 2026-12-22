@@ -559,7 +559,7 @@ async fn write_informationals<W: AsyncWrite>(
             let (parts, ()) = response.into_parts();
             let head = prepare_response_head(
                 parts.status,
-                parts.version,
+                version,
                 parts.headers,
                 Some(&parts.extensions),
                 BodyMetadata {
@@ -640,18 +640,15 @@ where
     if config.auto_date && !parts.headers.contains_key(DATE) {
         parts.headers.insert(DATE, http_date());
     }
-    let version = if request_version == Version::HTTP_10 {
-        Version::HTTP_10
-    } else {
-        parts.version
-    };
     let metadata = BodyMetadata {
         size: body.size_hint(),
         trailers: body.trailer_hint(),
     };
     let plan = prepare_response_head(
         parts.status,
-        version,
+        // The connection's protocol decides the version. A forwarded response
+        // still carries that of the connection it was received on.
+        request_version,
         parts.headers,
         Some(&parts.extensions),
         metadata,
