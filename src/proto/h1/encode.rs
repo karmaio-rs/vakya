@@ -125,7 +125,7 @@ pub(super) fn prepare_request_head(
     metadata: BodyMetadata,
     config: EncodeConfig,
 ) -> Result<MessagePlan<super::head::ValidatedRequestHead>, EncodeError> {
-    let mode = plan_request_framing(&mut headers, version, metadata)?;
+    let mode = plan_request_framing(&method, &mut headers, version, metadata)?;
     let validated = RequestHead {
         method,
         target,
@@ -235,7 +235,17 @@ pub(super) fn prepare_response_head(
     })
 }
 
+/// Whether requests with this method normally carry content. An unknown method
+/// may, so it counts as one that does.
+fn anticipates_content(method: &Method) -> bool {
+    !matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::DELETE | Method::OPTIONS | Method::TRACE | Method::CONNECT
+    )
+}
+
 fn plan_request_framing(
+    method: &Method,
     headers: &mut HeaderMap,
     version: Version,
     metadata: BodyMetadata,
@@ -243,6 +253,12 @@ fn plan_request_framing(
     if metadata.trailers == TrailerHint::None
         && let Some(length) = metadata.size.exact()
     {
+        // A zero length tells the peer nothing when no content is expected
+        // (RFC 9110, section 8.6). A length the caller supplied is kept.
+        let declared = headers.contains_key(CONTENT_LENGTH) || headers.contains_key(TRANSFER_ENCODING);
+        if length == 0 && !declared && !anticipates_content(method) {
+            return Ok(BodyMode::None);
+        }
         set_exact_length(headers, length)?;
         return Ok(BodyMode::Fixed(length));
     }
@@ -770,6 +786,40 @@ mod tests {
             .parse_shared(Bytes::copy_from_slice(&response.bytes[..consumed]))
             .unwrap();
         assert_eq!(head.validate(&Method::GET).unwrap().body, BodyMode::Chunked);
+    }
+
+    #[test]
+    fn empty_requests_declare_a_length_only_when_the_method_expects_content() {
+        let encode = |method: &str, declared: Option<&'static str>, length| {
+            let mut headers = HeaderMap::new();
+            headers.insert(HOST, HeaderValue::from_static("example.test"));
+            if let Some(declared) = declared {
+                headers.insert(CONTENT_LENGTH, HeaderValue::from_static(declared));
+            }
+            let target = if method == "CONNECT" { "example.test:80" } else { "/" };
+            encode_request_head(
+                method.parse().unwrap(),
+                target.parse().unwrap(),
+                Version::HTTP_11,
+                headers,
+                BodyMetadata::exact(length),
+                LIMITS,
+            )
+        };
+        for method in ["GET", "HEAD", "DELETE", "OPTIONS", "TRACE", "CONNECT"] {
+            let plan = encode(method, None, 0).unwrap();
+            assert_eq!(plan.head.body, BodyMode::None, "{method}");
+            assert!(!plan.head.head.headers.contains_key(CONTENT_LENGTH), "{method}");
+        }
+        for method in ["POST", "PUT", "PATCH", "QUERY"] {
+            let plan = encode(method, None, 0).unwrap();
+            assert_eq!(plan.head.body, BodyMode::Fixed(0), "{method}");
+            assert_eq!(plan.head.head.headers[CONTENT_LENGTH], "0", "{method}");
+        }
+        // Content and lengths the caller declares are framed for every method.
+        assert_eq!(encode("DELETE", None, 3).unwrap().head.body, BodyMode::Fixed(3));
+        assert_eq!(encode("GET", Some("0"), 0).unwrap().head.body, BodyMode::Fixed(0));
+        assert_eq!(encode("GET", Some("3"), 0).unwrap_err(), EncodeError::LengthMismatch);
     }
 
     #[test]

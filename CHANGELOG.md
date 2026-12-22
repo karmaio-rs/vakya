@@ -15,6 +15,10 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 
 - A queued request that the driver never started, because the connection closed first, comes back unchanged in `SendError::Submission`. For this, `PendingResponse` has the request body type as a parameter, and its `response` and `next_event` methods return `SendError` instead of `Error`.
 
+### Changed
+
+- Requests without content no longer send `Content-Length: 0` when their method does not expect any: `GET`, `HEAD`, `DELETE`, `OPTIONS`, `TRACE`, and `CONNECT`.
+
 ## [0.1.0] - 2026-12-10
 
 First release of the 0.1 series. Requires Rust 1.95 and Karmaio 0.2.1.
