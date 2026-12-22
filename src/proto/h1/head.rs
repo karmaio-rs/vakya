@@ -620,18 +620,18 @@ mod tests {
     }
 
     #[test]
-    fn response_status_is_limited_to_registered_three_digit_range() {
+    fn response_statuses_from_600_to_999_are_accepted_as_ordinary_responses() {
+        for code in [599, 600, 999] {
+            let head = format!("HTTP/1.1 {code} Edge\r\nContent-Length: 2\r\n\r\n");
+            let validated = response(head.as_bytes()).validate(&Method::GET).unwrap();
+            assert_eq!(validated.head.status.as_u16(), code);
+            assert_eq!(validated.body, BodyMode::Fixed(2));
+        }
+
         let mut parser = HeadParser::<ResponseRole>::response(LIMITS);
-        let input = b"HTTP/1.1 600 Future\r\n\r\n";
-        let consumed = parser.head_len(input).unwrap().expect("complete response head");
-        assert_eq!(
-            parser
-                .parse_shared(Bytes::copy_from_slice(&input[..consumed]))
-                .unwrap_err(),
-            HeadError::InvalidStatus
-        );
-        let parsed = response(b"HTTP/1.1 599 Edge\r\nContent-Length: 0\r\n\r\n");
-        assert_eq!(parsed.status.as_u16(), 599);
+        let input = Bytes::from_static(b"HTTP/1.1 099 Low\r\n\r\n");
+        parser.head_len(&input).unwrap().expect("complete response head");
+        assert_eq!(parser.parse_shared(input).unwrap_err(), HeadError::InvalidStatus);
     }
 
     #[test]

@@ -189,6 +189,10 @@ pub(super) fn prepare_response_head(
     request_method: &Method,
     config: EncodeConfig,
 ) -> Result<MessagePlan<super::head::ValidatedResponseHead>, EncodeError> {
+    // Tolerated from a peer, never sent.
+    if status.as_u16() > 599 {
+        return Err(EncodeError::InvalidHead);
+    }
     let mode = plan_response_framing(&mut headers, version, status, metadata, request_method)?;
     let validated = ResponseHead {
         version,
@@ -839,6 +843,22 @@ mod tests {
             .unwrap_err(),
             EncodeError::LengthMismatch
         );
+    }
+
+    #[test]
+    fn response_statuses_outside_the_valid_range_are_not_sent() {
+        let encode = |status: u16| {
+            encode_response_head(
+                StatusCode::from_u16(status).unwrap(),
+                Version::HTTP_11,
+                HeaderMap::new(),
+                BodyMetadata::exact(0),
+                &Method::GET,
+                LIMITS,
+            )
+        };
+        assert!(encode(599).is_ok());
+        assert_eq!(encode(600).unwrap_err(), EncodeError::InvalidHead);
     }
 
     #[test]

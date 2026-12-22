@@ -69,9 +69,6 @@ impl RequestHead {
 
 impl ResponseHead {
     pub(in crate::proto::h1) fn validate(self, request_method: &Method) -> Result<ValidatedResponseHead, HeadError> {
-        if self.status.as_u16() > 599 {
-            return Err(HeadError::InvalidStatus);
-        }
         let connection = connection_options(&self.headers)?;
         let mut persistence = persistence(self.version, connection);
         let upgrade = if self.status == StatusCode::SWITCHING_PROTOCOLS {

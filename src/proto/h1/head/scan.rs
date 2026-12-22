@@ -251,9 +251,8 @@ fn build_shared_response_head(
 ) -> Result<ResponseHead, HeadError> {
     let version = version(response.version.ok_or(HeadError::InvalidStartLine)?)?;
     let code = response.code.ok_or(HeadError::InvalidStartLine)?;
-    if code > 599 {
-        return Err(HeadError::InvalidStatus);
-    }
+    // Codes from 600 to 999 are not valid, but some servers use them, and RFC
+    // 9110, section 15 asks clients to process them like a 5xx.
     let status = StatusCode::from_u16(code).map_err(|_| HeadError::InvalidStatus)?;
     // httparse reports a missing or non-ASCII phrase as empty; neither is recorded.
     let reason = response

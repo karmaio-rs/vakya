@@ -18,6 +18,7 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 ### Changed
 
 - Requests without content no longer send `Content-Length: 0` when their method does not expect any: `GET`, `HEAD`, `DELETE`, `OPTIONS`, `TRACE`, and `CONNECT`.
+- Clients accept responses with status codes from 600 to 999, which some servers send although they are not valid. Servers still refuse to send them.
 
 ## [0.1.0] - 2026-12-10
 
