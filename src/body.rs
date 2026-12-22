@@ -144,6 +144,7 @@ impl<B: Body + ?Sized> Body for &mut B {
 pub trait BodyExt: Body {
     /// Transforms data buffers while preserving trailers and source errors.
     /// Payload length becomes unknown and transformed recycling drops the output.
+    /// Supply `Content-Length` with the message if you know the mapped length.
     #[inline]
     fn map_data<F, D>(self, map: F) -> MapData<Self, F>
     where

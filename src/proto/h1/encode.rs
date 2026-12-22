@@ -266,6 +266,9 @@ fn plan_request_framing(
         set_exact_length(headers, length)?;
         return Ok(BodyMode::Fixed(length));
     }
+    if let Some(length) = declared_length(headers, metadata)? {
+        return Ok(BodyMode::Fixed(length));
+    }
     if version != Version::HTTP_11 {
         return Err(EncodeError::Unsupported);
     }
@@ -307,7 +310,7 @@ fn plan_response_framing(
     if request_method == Method::HEAD {
         // HEAD describes the corresponding representation, but no producer
         // frames are sent and its payload bounds are not consumed.
-        plan_representation_framing(headers, version, metadata)?;
+        plan_head_framing(headers, version, metadata)?;
         return Ok(BodyMode::None);
     }
 
@@ -328,6 +331,26 @@ fn plan_response_framing(
     plan_representation_framing(headers, version, metadata)
 }
 
+/// Framing fields of a HEAD response. An empty body says nothing about the
+/// representation: a gateway only has the origin's fields, and a handler may
+/// skip producing one. Fields supplied with it are sent as they are, and none
+/// are invented.
+fn plan_head_framing(headers: &mut HeaderMap, version: Version, metadata: BodyMetadata) -> Result<(), EncodeError> {
+    if metadata.size.exact() != Some(0) || metadata.trailers != TrailerHint::None {
+        return plan_representation_framing(headers, version, metadata).map(drop);
+    }
+    let length = parse_content_length(headers).map_err(map_head_error)?;
+    if parse_transfer_encoding(headers).map_err(map_head_error)?.is_some() {
+        if length.is_some() {
+            return Err(EncodeError::InvalidFraming);
+        }
+        if version != Version::HTTP_11 {
+            headers.remove(TRANSFER_ENCODING);
+        }
+    }
+    Ok(())
+}
+
 fn plan_representation_framing(
     headers: &mut HeaderMap,
     version: Version,
@@ -339,14 +362,18 @@ fn plan_representation_framing(
         set_exact_length(headers, length)?;
         return Ok(BodyMode::Fixed(length));
     }
+    if let Some(length) = declared_length(headers, metadata)? {
+        return Ok(BodyMode::Fixed(length));
+    }
     if version == Version::HTTP_11 {
         set_chunked(headers)?;
         return Ok(BodyMode::Chunked);
     }
-    if metadata.trailers == TrailerHint::MayHave {
-        return Err(EncodeError::TrailersForbidden);
+    // HTTP/1.0 has no chunked coding, so closing the connection ends the body.
+    // A forwarded response can still name the coding it was received with.
+    if parse_transfer_encoding(headers).map_err(map_head_error)?.is_some() {
+        headers.remove(TRANSFER_ENCODING);
     }
-    reject_framing_headers(headers)?;
     Ok(BodyMode::UntilEof)
 }
 
@@ -365,22 +392,28 @@ fn set_exact_length(headers: &mut HeaderMap, length: u64) -> Result<(), EncodeEr
     Ok(())
 }
 
-fn set_chunked(headers: &mut HeaderMap) -> Result<(), EncodeError> {
-    if headers.contains_key(CONTENT_LENGTH) {
+/// The Content-Length supplied with a body that does not know its own size, as
+/// after a data mapping. It is a promise by the caller, which [`BodyEncoder`]
+/// enforces: a body that breaks it fails the exchange.
+fn declared_length(headers: &HeaderMap, metadata: BodyMetadata) -> Result<Option<u64>, EncodeError> {
+    let Some(length) = parse_content_length(headers).map_err(map_head_error)? else {
+        return Ok(None);
+    };
+    if headers.contains_key(TRANSFER_ENCODING) {
         return Err(EncodeError::InvalidFraming);
     }
+    if length < metadata.size.lower() || metadata.size.upper().is_some_and(|upper| length > upper) {
+        return Err(EncodeError::LengthMismatch);
+    }
+    Ok(Some(length))
+}
+
+/// The caller has already ruled out a supplied Content-Length.
+fn set_chunked(headers: &mut HeaderMap) -> Result<(), EncodeError> {
     if parse_transfer_encoding(headers).map_err(map_head_error)?.is_none() {
         headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
     }
     Ok(())
-}
-
-fn reject_framing_headers(headers: &HeaderMap) -> Result<(), EncodeError> {
-    if headers.contains_key(CONTENT_LENGTH) || headers.contains_key(TRANSFER_ENCODING) {
-        Err(EncodeError::InvalidFraming)
-    } else {
-        Ok(())
-    }
 }
 
 fn map_head_error(error: HeadError) -> EncodeError {
@@ -566,15 +599,16 @@ pub(super) struct BodyEncoder {
 
 impl BodyEncoder {
     pub(super) fn new(mode: BodyMode, metadata: BodyMetadata, config: EncodeConfig) -> Result<Self, EncodeError> {
-        match mode {
-            BodyMode::Fixed(length)
-                if metadata.size.exact() != Some(length) || metadata.trailers != TrailerHint::None =>
-            {
-                return Err(EncodeError::InvalidFraming);
+        let size = match mode {
+            BodyMode::Fixed(length) => {
+                if length < metadata.size.lower() || metadata.size.upper().is_some_and(|upper| length > upper) {
+                    return Err(EncodeError::InvalidFraming);
+                }
+                // The length on the wire binds even a body with looser bounds.
+                SizeHint::with_exact(length)
             }
-            BodyMode::UntilEof if metadata.trailers != TrailerHint::None => return Err(EncodeError::TrailersForbidden),
-            _ => {}
-        }
+            _ => metadata.size,
+        };
         let state = match mode {
             BodyMode::None => BodyState::None,
             BodyMode::Fixed(_) => BodyState::Fixed,
@@ -585,8 +619,8 @@ impl BodyEncoder {
             state,
             max_trailer_bytes: config.max_trailer_bytes,
             title_case_headers: config.title_case_headers,
-            remaining_lower: metadata.size.lower(),
-            remaining_upper: metadata.size.upper(),
+            remaining_lower: size.lower(),
+            remaining_upper: size.upper(),
             trailers: metadata.trailers,
         })
     }
@@ -638,7 +672,7 @@ impl BodyEncoder {
         match self.state {
             BodyState::Failed(error) => return Err(error),
             BodyState::Done => return self.fail(EncodeError::FrameAfterEnd),
-            BodyState::Chunked => {}
+            BodyState::Chunked | BodyState::Fixed | BodyState::CloseDelimited => {}
             _ => return self.fail(EncodeError::TrailersForbidden),
         }
         if self.remaining_lower != 0 {
@@ -646,6 +680,12 @@ impl BodyEncoder {
         }
         if self.trailers == TrailerHint::None || validate_trailers(trailers).is_err() {
             return self.fail(EncodeError::TrailersForbidden);
+        }
+        // Only the chunked coding has a place for trailers. They are optional
+        // metadata that a sender may discard (RFC 9110, section 6.5.1).
+        if self.state != BodyState::Chunked {
+            self.state = BodyState::Done;
+            return Ok(Bytes::new());
         }
         let mut writer = BoundedWriter::with_estimate(self.max_trailer_bytes, 3 + fields_len(trailers));
         writer.kind = LimitKind::TrailerBytes;
@@ -1030,7 +1070,9 @@ mod tests {
             assert_eq!(encoder.trailers(&trailers).unwrap(), "0\r\nx-checksum: good\r\n\r\n");
             assert_eq!(encoder.data(0).unwrap_err(), EncodeError::FrameAfterEnd);
         }
+        // A length and the coding that carries trailers exclude each other.
         headers.insert(CONTENT_LENGTH, HeaderValue::from_static("4"));
+        headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
         assert_eq!(
             encode_request_head(
                 Method::POST,
@@ -1146,34 +1188,100 @@ mod tests {
             EncodeError::InvalidFraming
         );
 
-        let metadata = BodyMetadata::unknown();
-        assert_eq!(
-            encode_response_head(
-                StatusCode::OK,
-                Version::HTTP_10,
-                HeaderMap::new(),
-                metadata,
-                &Method::GET,
-                LIMITS
-            )
-            .unwrap_err(),
-            EncodeError::TrailersForbidden
-        );
-        let metadata = BodyMetadata {
-            trailers: TrailerHint::None,
-            ..metadata
+    }
+
+    #[test]
+    fn declared_lengths_frame_bodies_of_unknown_size_and_are_enforced() {
+        let bounded = |lower, upper| BodyMetadata {
+            size: SizeHint::with_bounds(lower, upper).unwrap(),
+            trailers: TrailerHint::MayHave,
         };
-        let head = encode_response_head(
-            StatusCode::OK,
-            Version::HTTP_10,
-            HeaderMap::new(),
-            metadata,
-            &Method::GET,
-            LIMITS,
-        )
-        .unwrap();
-        assert_eq!(head.head.body, BodyMode::UntilEof);
-        assert_eq!(head.head.persistence, super::super::Persistence::Close);
+        for version in [Version::HTTP_10, Version::HTTP_11] {
+            for (metadata, expected) in [
+                (BodyMetadata::unknown(), Ok(BodyMode::Fixed(3))),
+                (bounded(1, Some(3)), Ok(BodyMode::Fixed(3))),
+                (bounded(4, None), Err(EncodeError::LengthMismatch)),
+                (bounded(0, Some(2)), Err(EncodeError::LengthMismatch)),
+            ] {
+                let mut headers = HeaderMap::new();
+                headers.insert(CONTENT_LENGTH, HeaderValue::from_static("3"));
+                let request = {
+                    let mut headers = headers.clone();
+                    headers.insert(HOST, HeaderValue::from_static("example.test"));
+                    encode_request_head(
+                        Method::POST,
+                        "/".parse().unwrap(),
+                        version,
+                        headers,
+                        metadata,
+                        LIMITS,
+                    )
+                };
+                assert_eq!(request.map(|plan| plan.head.body), expected);
+                for method in [Method::GET, Method::HEAD] {
+                    let plan =
+                        encode_response_head(StatusCode::OK, version, headers.clone(), metadata, &method, LIMITS);
+                    let expected = if method == Method::HEAD {
+                        expected.map(|_| BodyMode::None)
+                    } else {
+                        expected
+                    };
+                    assert_eq!(plan.map(|plan| plan.head.body), expected);
+                }
+            }
+        }
+
+        let encoder = || BodyEncoder::new(BodyMode::Fixed(3), BodyMetadata::unknown(), LIMITS).unwrap();
+        let mut exact = encoder();
+        exact.data(1).unwrap();
+        assert!(exact.data(2).unwrap().suffix.is_empty());
+        // The declared length leaves no place for trailers.
+        assert!(exact.trailers(&HeaderMap::new()).unwrap().is_empty());
+        let mut short = encoder();
+        short.data(2).unwrap();
+        assert_eq!(short.finish().unwrap_err(), EncodeError::LengthMismatch);
+        let mut long = encoder();
+        long.data(2).unwrap();
+        assert_eq!(long.data(2).unwrap_err(), EncodeError::LengthMismatch);
+    }
+
+    #[test]
+    fn head_responses_without_a_body_keep_supplied_framing_and_invent_none() {
+        let encode = |version, fields: &[(HeaderName, &'static str)], length| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in fields {
+                headers.insert(name, HeaderValue::from_static(value));
+            }
+            let metadata = BodyMetadata::exact(length);
+            encode_response_head(StatusCode::OK, version, headers, metadata, &Method::HEAD, LIMITS)
+        };
+        let headers = |version, fields: &[(HeaderName, &'static str)]| {
+            let plan = encode(version, fields, 0).unwrap();
+            assert_eq!(plan.head.body, BodyMode::None);
+            plan.head.head.headers
+        };
+        let length = (CONTENT_LENGTH, "1234");
+        let chunked = (TRANSFER_ENCODING, "chunked");
+        assert_eq!(
+            headers(Version::HTTP_11, std::slice::from_ref(&length))[CONTENT_LENGTH],
+            "1234"
+        );
+        assert_eq!(
+            headers(Version::HTTP_11, std::slice::from_ref(&chunked))[TRANSFER_ENCODING],
+            "chunked"
+        );
+        assert!(headers(Version::HTTP_10, std::slice::from_ref(&chunked)).is_empty());
+        assert!(headers(Version::HTTP_11, &[]).is_empty());
+
+        assert_eq!(
+            encode(Version::HTTP_11, &[length.clone(), chunked], 0).unwrap_err(),
+            EncodeError::InvalidFraming
+        );
+        // A body that does describe the representation must agree with the field.
+        assert_eq!(
+            encode(Version::HTTP_11, &[length], 5).unwrap_err(),
+            EncodeError::LengthMismatch
+        );
     }
 
     #[test]

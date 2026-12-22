@@ -291,6 +291,87 @@ fn head_suppresses_body_production_and_preserves_representation_length() {
     });
 }
 
+/// Serve one connection and return its outcome and what it wrote.
+async fn serve<S>(
+    builder: &Builder,
+    wire: &'static [u8],
+    service: S,
+) -> (
+    Result<vakya::connection::ConnectionOutcome<Reader, ObservedWriter>, Error>,
+    String,
+)
+where
+    S: vakya::server::HttpService,
+    S::Error: std::error::Error + 'static,
+    <S::ResBody as Body>::Error: std::error::Error + 'static,
+{
+    let (writer, bytes) = ObservedWriter::new();
+    let result = builder.serve_connection((reader(wire), writer), service).run().await;
+    (result, output(&bytes))
+}
+
+#[test]
+fn a_declared_length_frames_a_mapped_body() {
+    use vakya::body::BodyExt;
+    karmaio::Runtime::new().unwrap().block_on(async {
+        for (declared, valid) in [("5", true), ("4", false), ("6", false)] {
+            let service = service_fn(async |_: Request<Incoming>| {
+                let body = Full::new(Bytes::from_static(b"hello")).map_data(|data| data.to_ascii_uppercase());
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("content-length", declared)
+                        .body(body)
+                        .unwrap(),
+                )
+            });
+            let wire = b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
+            let (result, wire) = serve(&Builder::new(), wire, service).await;
+            assert_eq!(result.is_ok(), valid, "{declared}");
+            assert!(!wire.contains("transfer-encoding"));
+            if valid {
+                assert!(wire.contains("content-length: 5\r\n"));
+                assert!(wire.ends_with("\r\n\r\nHELLO"));
+            } else {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::LocalMessage);
+            }
+        }
+    });
+}
+
+#[test]
+fn http10_clients_receive_streamed_bodies_until_close() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        for keep_alive in [false, true] {
+            let service = service_fn(async |_: Request<Incoming>| {
+                let (mut sender, body) = vakya::body::channel::<Bytes, io::Error>(1);
+                karmaio::runtime::spawn_local(async move {
+                    sender.send_data(Bytes::from_static(b"hello ")).await.unwrap();
+                    sender.send_data(Bytes::from_static(b"world")).await.unwrap();
+                    let mut trailers = vakya::HeaderMap::new();
+                    trailers.insert("x-check", "1".parse().unwrap());
+                    sender.send_trailers(trailers).await.unwrap();
+                });
+                // A gateway can forward the coding its own response arrived with.
+                let mut response = Response::new(body);
+                response
+                    .headers_mut()
+                    .insert("transfer-encoding", "chunked".parse().unwrap());
+                Ok::<_, Infallible>(response)
+            });
+            let wire: &[u8] = if keep_alive {
+                b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+            } else {
+                b"GET / HTTP/1.0\r\n\r\n"
+            };
+            let (result, wire) = serve(Builder::new().auto_date(false), wire, service).await;
+            assert!(matches!(result.unwrap(), vakya::connection::ConnectionOutcome::Closed));
+            assert!(wire.starts_with("HTTP/1.0 200 OK\r\n"));
+            assert!(wire.ends_with("\r\n\r\nhello world"), "{wire}");
+            assert!(!wire.contains("transfer-encoding"));
+        }
+    });
+}
+
 #[test]
 fn date_insertion_preserves_supplied_values_and_can_be_disabled() {
     karmaio::Runtime::new().unwrap().block_on(async {

@@ -4,6 +4,8 @@ use karmaio::buf::IoBuf;
 /// A data-only transformation that passes trailers and source errors unchanged.
 ///
 /// Payload length becomes unknown because the mapping may change byte count.
+/// A `Content-Length` supplied with the message still applies and is enforced,
+/// so remove or correct a forwarded one when the mapping changes the length.
 /// Trailer capability and source terminal state are preserved. Transformed
 /// buffers are dropped by default: they cannot be safely recycled into the
 /// original producer. Use inspection for ownership-preserving observation.

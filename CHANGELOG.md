@@ -20,11 +20,15 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 
 - Requests without content no longer send `Content-Length: 0` when their method does not expect any: `GET`, `HEAD`, `DELETE`, `OPTIONS`, `TRACE`, and `CONNECT`.
 - Clients accept responses with status codes from 600 to 999, which some servers send although they are not valid. Servers still refuse to send them.
+- A `HEAD` response with an empty body no longer gets a synthesized `Content-Length: 0`.
 
 ### Fixed
 
+- `HEAD` responses with an empty body keep a supplied `Content-Length` or `Transfer-Encoding`. Before, the connection failed, which broke gateways.
 - Servers accept requests that have only one of `Upgrade` and `Connection: upgrade`, or a malformed offer, and serve them without an upgrade. Before, they replied 400.
 - Empty members in `Connection`, as in `close, `, are ignored in both roles.
+- HTTP/1.0 clients receive bodies of unknown length that may have trailers. The connection's end marks the end of the body, and trailers are discarded. Before, the connection failed.
+- A supplied `Content-Length` frames a body of unknown size, for example after `map_data`, and is enforced. Trailers of such a body are discarded. Before, the connection failed.
 
 ## [0.1.0] - 2026-12-10
 
