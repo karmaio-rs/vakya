@@ -101,6 +101,8 @@ impl Builder {
     /// it while idle unless [`Self::managed_receive`] is disabled; others use
     /// ordinary reads. No dialing, accepting, or spawning occurs here. Any [`HttpService`] works: a plain service over
     /// `Request<Incoming>`, or [`crate::server::with_context`] for request controls.
+    /// Its error can be any [`std::error::Error`], `Box<dyn std::error::Error>`, or another
+    /// type that converts into that box.
     /// The connection owns a configuration copy and does not borrow the builder.
     ///
     /// ```
@@ -129,7 +131,7 @@ impl Builder {
     where
         I: IntoOwnedSplit,
         S: HttpService<ResBody = B>,
-        S::Error: std::error::Error + 'static,
+        S::Error: Into<Box<dyn std::error::Error + 'static>>,
         B: Body,
         B::Error: std::error::Error + 'static,
     {
@@ -167,7 +169,7 @@ impl Builder {
     where
         I: IntoOwnedSplit + 'static,
         S: HttpService<ResBody = B>,
-        S::Error: std::error::Error + 'static,
+        S::Error: Into<Box<dyn std::error::Error + 'static>>,
         B: Body,
         B::Error: std::error::Error + 'static,
     {

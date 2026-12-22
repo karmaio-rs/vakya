@@ -210,8 +210,16 @@ impl Error {
     where
         E: StdError + 'static,
     {
+        Self::with_boxed_source(kind, context, Box::new(source))
+    }
+
+    pub(crate) fn with_boxed_source(
+        kind: ErrorKind,
+        context: &'static str,
+        source: Box<dyn StdError + 'static>,
+    ) -> Self {
         let mut error = Self::new(kind, context);
-        error.source = Some(Source::Owned(Box::new(source)));
+        error.source = Some(Source::Owned(source));
         error
     }
 

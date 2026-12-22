@@ -54,7 +54,7 @@ pub(crate) async fn run<I, S, B>(
 where
     I: IntoOwnedSplit,
     S: HttpService<ResBody = B>,
-    S::Error: std::error::Error + 'static,
+    S::Error: Into<Box<dyn std::error::Error + 'static>>,
     B: Body,
     B::Error: std::error::Error + 'static,
 {
@@ -80,7 +80,7 @@ async fn run_inner<I, S, B>(
 where
     I: IntoOwnedSplit,
     S: HttpService<ResBody = B>,
-    S::Error: std::error::Error + 'static,
+    S::Error: Into<Box<dyn std::error::Error + 'static>>,
     B: Body,
     B::Error: std::error::Error + 'static,
 {
@@ -305,7 +305,7 @@ where
     W: AsyncWrite,
     R: karmaio::io::AsyncRead,
     S: HttpService<ResBody = B>,
-    S::Error: std::error::Error + 'static,
+    S::Error: Into<Box<dyn std::error::Error + 'static>>,
     B: Body,
     B::Error: std::error::Error + 'static,
 {
@@ -547,7 +547,7 @@ async fn call_service<W, S, B>(
 where
     W: AsyncWrite,
     S: HttpService<ResBody = B>,
-    S::Error: std::error::Error + 'static,
+    S::Error: Into<Box<dyn std::error::Error + 'static>>,
 {
     let mut call = pin!(abandon_on_cancel(HttpService::call(service, request, context), Some(source.token())));
     let mut heads = pin!(write_informationals(transmit, informationals, version, config, source));
@@ -562,7 +562,13 @@ where
             let written = heads.await;
             let response = match result {
                 Some(Ok(response)) => response,
-                Some(Err(error)) => return Err(Error::with_source(ErrorKind::Service, "HTTP service failed", error)),
+                Some(Err(error)) => {
+                    return Err(Error::with_boxed_source(
+                        ErrorKind::Service,
+                        "HTTP service failed",
+                        error.into(),
+                    ));
+                }
                 None => return Err(Error::new(ErrorKind::Canceled, "HTTP service canceled")),
             };
             written?;

@@ -22,7 +22,10 @@ use std::rc::Rc;
 /// Every [`Service`] over `Request<Incoming>` that returns a `Response` is an
 /// `HttpService`; it drops the context before the call. Use [`with_context`]
 /// for handlers that send informational responses, close the connection, or
-/// claim an upgrade. Neither the service nor its future requires `Send`,
+/// claim an upgrade. An `Rc` of a type that implements this trait itself is not
+/// an `HttpService`; to share such an `app` between connections, serve
+/// `with_context(async |request, context| app.call(request, context).await)`.
+/// Neither the service nor its future requires `Send`,
 /// `Sync`, `Clone`, or `'static`.
 #[allow(async_fn_in_trait)]
 pub trait HttpService {

@@ -300,7 +300,7 @@ async fn serve<S>(
 )
 where
     S: vakya::server::HttpService,
-    S::Error: std::error::Error + 'static,
+    S::Error: Into<Box<dyn std::error::Error>>,
     <S::ResBody as Body>::Error: std::error::Error + 'static,
 {
     let (writer, bytes) = ObservedWriter::new();
@@ -505,6 +505,22 @@ fn a_peer_that_never_finishes_its_upload_cannot_hold_the_connection() {
         result.expect("the wait for the peer is bounded").unwrap();
         assert!(started.elapsed() >= Duration::from_millis(900));
         drop(peer);
+    });
+}
+
+#[test]
+fn services_can_return_boxed_errors() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let service = service_fn(async |_: Request<Incoming>| {
+            let _: u32 = "not a number".parse()?;
+            Ok::<_, Box<dyn std::error::Error>>(Response::new(Empty::new()))
+        });
+        let wire = b"GET / HTTP/1.1\r\nHost: test\r\n\r\n";
+        let (result, _) = serve(&Builder::new(), wire, service).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Service);
+        let source = std::error::Error::source(&error).unwrap();
+        assert!(source.is::<std::num::ParseIntError>());
     });
 }
 

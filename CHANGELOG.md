@@ -11,6 +11,7 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 - Client connections watch the transport between requests. If the peer closes an idle connection or sends unsolicited data, the driver ends and `SendRequest::is_closed` becomes true. `Connection::run_without_shutdown` keeps its earlier behavior and does not watch.
 - `SendError::into_error`.
 - `CloseReason::UploadRejected` reports a peer that responded without taking the whole request.
+- Services can return any error that converts into `Box<dyn std::error::Error>`, including that box itself.
 - `UploadControl::finished` waits until a request's upload is over, whether it was sent, failed, or was aborted.
 
 ### Changed (breaking)
