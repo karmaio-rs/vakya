@@ -39,6 +39,7 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 - HTTP/1.0 clients receive bodies of unknown length that may have trailers. The connection's end marks the end of the body, and trailers are discarded. Before, the connection failed.
 - `CONNECT` over HTTP/1.0 or with `Connection: close` can establish a tunnel.
 - A supplied `Content-Length` frames a body of unknown size, for example after `map_data`, and is enforced. Trailers of such a body are discarded. Before, the connection failed.
+- Incoming head, trailer, and chunk-line limits above 128 KiB take effect, because the default receive buffer grows with them. A head that does not fit in an explicit `read_buffer_limits` gets 431 instead of a closed connection.
 - If a server responds and closes during an upload, the client delivers that response instead of a broken pipe error.
 
 ## [0.1.0] - 2026-12-10

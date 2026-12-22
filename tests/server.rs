@@ -361,6 +361,52 @@ fn a_declared_length_frames_a_mapped_body() {
 }
 
 #[test]
+fn heads_beyond_an_explicit_receive_buffer_get_431() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Empty::new())));
+        let wire = b"GET / HTTP/1.1\r\nHost: test\r\nX-Long: 0123456789012345678901234567890123456789\r\n\r\n";
+        let (result, wire) = serve(Builder::new().read_buffer_limits(16, 32), wire, service).await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.detail(),
+            Some(vakya::error::ErrorDetail::IncomingLimit(
+                vakya::error::LimitKind::RetainedInput
+            ))
+        );
+        assert!(wire.starts_with("HTTP/1.1 431 "), "{wire}");
+    });
+}
+
+#[test]
+fn raised_head_limits_take_effect_over_tcp() {
+    use std::io::{Read, Write};
+    karmaio::Runtime::new().unwrap().block_on(async {
+        for (padding, status) in [(300 * 1024, "200"), (600 * 1024, "431")] {
+            let listener = karmaio::net::tcp::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let peer = std::thread::spawn(move || {
+                let long = "a".repeat(padding);
+                let head = format!("GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\nX-Long: {long}\r\n\r\n");
+                let _ = peer.write_all(head.as_bytes());
+                let mut response = Vec::new();
+                peer.read_to_end(&mut response).map(|_| response)
+            });
+            let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Empty::new())));
+            let result = Builder::new()
+                .incoming_head_limits(512 * 1024, 100)
+                .serve_connection(stream, service)
+                .run()
+                .await;
+            assert_eq!(result.is_ok(), status == "200");
+            drop(result);
+            let response = peer.join().unwrap().expect("the response must not be lost to a reset");
+            assert!(response.starts_with(format!("HTTP/1.1 {status} ").as_bytes()));
+        }
+    });
+}
+
+#[test]
 fn early_responses_survive_an_upload_that_is_never_read() {
     use std::io::{Read, Write};
     const UPLOAD: usize = 4 * 1024 * 1024;

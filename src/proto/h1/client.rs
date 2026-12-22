@@ -110,7 +110,7 @@ where
         inner: writer,
         timeout: config.h1.write_progress_timeout,
     };
-    let mut buffer = RecvBuffer::new(config.h1.preferred_read, config.h1.max_retained)?;
+    let mut buffer = RecvBuffer::new(config.h1.preferred_read, config.h1.retained_input())?;
     let mut parser = HeadParser::<ResponseRole>::response(config.h1.head)
         .with_preserved_header_case(config.h1.preserve_header_case);
     // Canceled only when the connection ends: a canceled read may leave the

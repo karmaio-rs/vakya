@@ -89,7 +89,7 @@ where
         inner: writer,
         timeout: config.h1.write_progress_timeout,
     };
-    let mut buffer = RecvBuffer::new(config.h1.preferred_read, config.h1.max_retained)?;
+    let mut buffer = RecvBuffer::new(config.h1.preferred_read, config.h1.retained_input())?;
     let mut parser = HeadParser::<RequestRole>::request(config.h1.head)
         .with_preserved_header_case(config.h1.preserve_header_case);
     // Graceful idle-read cancellation must leave transport shutdown usable.
@@ -173,6 +173,11 @@ where
                         }
                         Err(error) if error.kind() == ErrorKind::Timeout => {
                             let status = StatusCode::REQUEST_TIMEOUT;
+                            break Err((status, error));
+                        }
+                        // The head outgrew an explicitly smaller receive buffer.
+                        Err(error) if error.detail() == Some(ErrorDetail::IncomingLimit(LimitKind::RetainedInput)) => {
+                            let status = StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE;
                             break Err((status, error));
                         }
                         Err(error) => return Err(error),

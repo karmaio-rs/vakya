@@ -35,6 +35,11 @@ impl DecodeLimits {
         }
     }
 
+    /// The most bytes of one element that decoding needs in one piece.
+    pub(super) fn max_buffered_bytes(self) -> usize {
+        self.max_chunk_line_bytes.max(self.max_trailer_bytes)
+    }
+
     pub(super) const fn with_chunk_line_limit(mut self, bytes: usize) -> Self {
         assert!(bytes > 0, "decoder limits must be nonzero");
         self.max_chunk_line_bytes = bytes;

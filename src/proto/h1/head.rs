@@ -30,6 +30,10 @@ impl HeadLimits {
         assert!(max_headers > 0, "header count limit must be nonzero");
         Self { max_bytes, max_headers }
     }
+
+    pub(super) const fn max_bytes(self) -> usize {
+        self.max_bytes
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
