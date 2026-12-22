@@ -564,6 +564,51 @@ mod tests {
     }
 
     #[test]
+    fn received_incomplete_upgrade_offers_are_ordinary_requests() {
+        for (fields, persistence) in [
+            ("Connection: upgrade\r\n", Persistence::Reusable),
+            ("Upgrade: websocket\r\n", Persistence::Reusable),
+            ("Connection: upgrade\r\nUpgrade:\r\n", Persistence::Reusable),
+            (
+                "Connection: upgrade\r\nUpgrade: malformed value\r\n",
+                Persistence::Reusable,
+            ),
+            ("Connection: close, upgrade\r\nUpgrade: h2c\r\n", Persistence::Close),
+        ] {
+            let wire = format!("GET / HTTP/1.1\r\nHost: example.test\r\n{fields}\r\n");
+            let head = request(wire.as_bytes());
+            assert_eq!(head.clone().validate().unwrap_err(), HeadError::InvalidUpgrade);
+            let received = head.validate_received().unwrap();
+            assert_eq!(received.upgrade, None, "{fields}");
+            assert_eq!(received.persistence, persistence, "{fields}");
+        }
+    }
+
+    #[test]
+    fn empty_connection_members_are_ignored() {
+        for (field, persistence) in [
+            ("", Persistence::Reusable),
+            (" , ,", Persistence::Reusable),
+            ("keep-alive, ", Persistence::Reusable),
+            (",close", Persistence::Close),
+            ("x-hop,, close ,", Persistence::Close),
+        ] {
+            let wire = format!("GET / HTTP/1.1\r\nHost: example.test\r\nConnection: {field}\r\n\r\n");
+            let received = request(wire.as_bytes()).validate_received().unwrap();
+            assert_eq!(received.persistence, persistence, "{field:?}");
+            let wire = format!("HTTP/1.1 204 No Content\r\nConnection: {field}\r\n\r\n");
+            let received = response(wire.as_bytes()).validate(&Method::GET).unwrap();
+            assert_eq!(received.persistence, persistence, "{field:?}");
+        }
+        assert_eq!(
+            request(b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: not a token\r\n\r\n")
+                .validate_received()
+                .unwrap_err(),
+            HeadError::InvalidConnection
+        );
+    }
+
+    #[test]
     fn upgrades_and_expectations_require_complete_token_sets() {
         let upgrade_request = request(
             b"GET /chat HTTP/1.1\r\nHost: example.test\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket/13\r\n\r\n",

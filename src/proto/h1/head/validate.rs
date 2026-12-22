@@ -39,12 +39,13 @@ impl RequestHead {
         let connection = connection_options(&self.headers)?;
         let persistence = persistence(self.version, connection);
         let expectation = expectation(&self.headers, self.version, received)?;
-        // HTTP/1.0 recipients ignore Upgrade, including a Connection option
-        // naming it. CONNECT tunneling is independent of protocol upgrade.
-        let upgrade = if received && self.version == Version::HTTP_10 && target_form != TargetForm::Authority {
-            None
+        // CONNECT tunneling is independent of protocol upgrade.
+        let upgrade = if target_form == TargetForm::Authority {
+            Some(UpgradeKind::Tunnel)
+        } else if received {
+            received_upgrade_intent(&self.headers, connection, self.version)
         } else {
-            upgrade_intent(&self.headers, connection, target_form)?
+            upgrade_intent(&self.headers, connection)?
         };
         if upgrade == Some(UpgradeKind::Protocol) && self.version != Version::HTTP_11 {
             return Err(HeadError::InvalidUpgrade);
@@ -306,8 +307,12 @@ fn validate_transfer_parameters(mut input: &[u8]) -> Result<(), HeadError> {
 fn connection_options(headers: &HeaderMap) -> Result<ConnectionOptions, HeadError> {
     let mut options = ConnectionOptions::default();
     for value in headers.get_all(CONNECTION) {
-        for_each_list_member(value.as_bytes(), HeadError::InvalidConnection, |member| {
-            let token = trim_ows(member);
+        // Options are plain tokens, so a comma always separates members.
+        // Recipients must ignore empty ones (RFC 9110, section 5.6.1.2).
+        for token in value.as_bytes().split(|byte| *byte == b',').map(trim_ows) {
+            if token.is_empty() {
+                continue;
+            }
             if !is_token(token) {
                 return Err(HeadError::InvalidConnection);
             }
@@ -318,8 +323,7 @@ fn connection_options(headers: &HeaderMap) -> Result<ConnectionOptions, HeadErro
             } else if token.eq_ignore_ascii_case(b"upgrade") {
                 options.upgrade = true;
             }
-            Ok(())
-        })?;
+        }
     }
     Ok(options)
 }
@@ -352,14 +356,22 @@ fn expectation(headers: &HeaderMap, version: Version, received: bool) -> Result<
     }
 }
 
-fn upgrade_intent(
+/// A server may ignore Upgrade (RFC 9110, section 7.8), and must for HTTP/1.0.
+/// Proxies often forward only one of Upgrade and its Connection option, so an
+/// incomplete or malformed offer is an ordinary request, not an illegal one.
+fn received_upgrade_intent(
     headers: &HeaderMap,
     connection: ConnectionOptions,
-    target_form: TargetForm,
-) -> Result<Option<UpgradeKind>, HeadError> {
-    if target_form == TargetForm::Authority {
-        return Ok(Some(UpgradeKind::Tunnel));
-    }
+    version: Version,
+) -> Option<UpgradeKind> {
+    let offered = version == Version::HTTP_11
+        && connection.upgrade
+        && !connection.close
+        && validate_upgrade_values(headers) == Ok(true);
+    offered.then_some(UpgradeKind::Protocol)
+}
+
+fn upgrade_intent(headers: &HeaderMap, connection: ConnectionOptions) -> Result<Option<UpgradeKind>, HeadError> {
     let has_upgrade = validate_upgrade_values(headers)?;
     match (connection.upgrade, connection.close, has_upgrade) {
         (true, false, true) => Ok(Some(UpgradeKind::Protocol)),

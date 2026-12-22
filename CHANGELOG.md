@@ -21,6 +21,11 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 - Requests without content no longer send `Content-Length: 0` when their method does not expect any: `GET`, `HEAD`, `DELETE`, `OPTIONS`, `TRACE`, and `CONNECT`.
 - Clients accept responses with status codes from 600 to 999, which some servers send although they are not valid. Servers still refuse to send them.
 
+### Fixed
+
+- Servers accept requests that have only one of `Upgrade` and `Connection: upgrade`, or a malformed offer, and serve them without an upgrade. Before, they replied 400.
+- Empty members in `Connection`, as in `close, `, are ignored in both roles.
+
 ## [0.1.0] - 2026-12-10
 
 First release of the 0.1 series. Requires Rust 1.95 and Karmaio 0.2.1.
