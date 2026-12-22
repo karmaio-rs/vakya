@@ -16,7 +16,7 @@ use crate::{
         admission::{Job, Receiver},
         completion::CompletionGuard,
         conn::http1::config::Config as ClientConfig,
-        response::{ActiveUpload, Control, ResponseEvent},
+        response::{ActiveUpload, ContinuePermission, Control, ResponseEvent},
     },
     connection::{ConnectionOutcome, ConnectionParts},
     error::{Error, ErrorDetail, ErrorKind, TimeoutPhase},
@@ -38,6 +38,10 @@ use std::{
     pin::{Pin, pin},
     time::{Duration, Instant},
 };
+
+/// How long a response may take to arrive after the peer closed its side during
+/// the upload. A response sent before that is normally buffered already.
+const REJECTION_GRACE: Duration = Duration::from_secs(1);
 
 pub(crate) async fn run<I, B>(
     io: I,
@@ -114,6 +118,7 @@ where
     let idle_read = CancellationSource::new();
 
     let mut can_recover = true;
+    let mut peer_closed = false;
     let mut exchanges = crate::trace::Exchanges::default();
     loop {
         // One read spans the idle wait and the start of the next response, so
@@ -223,8 +228,9 @@ where
             Outcome::Close => {
                 can_recover = !matches!(
                     settled.close_reason,
-                    CloseReason::BodyAbandonment | CloseReason::UploadAbort
+                    CloseReason::BodyAbandonment | CloseReason::UploadAbort | CloseReason::UploadRejected
                 );
+                peer_closed = settled.peer_closed;
                 terminal.as_mut().expect("active receipt").1 = ExchangeOutcome::Closed(settled.close_reason);
                 break;
             }
@@ -261,7 +267,11 @@ where
             read_ahead: buffer.take_all(),
         }));
     }
-    writer.shutdown().with_cancellation(shutdown.token()).await?;
+    let closed = writer.shutdown().with_cancellation(shutdown.token()).await;
+    // A peer that closed during the upload has nothing left to shut down.
+    if !peer_closed {
+        closed?;
+    }
 
     Ok(ConnectionOutcome::Closed)
 }
@@ -347,6 +357,8 @@ struct SettledExchange<R> {
     buffer: RecvBuffer,
     outcome: Outcome,
     close_reason: CloseReason,
+    /// The upload failed because the peer closed its side.
+    peer_closed: bool,
 }
 
 /// Receive returns policy with its recovered input only after body I/O settles.
@@ -460,6 +472,14 @@ impl<B: Body> RequestUpload<B> {
     }
 }
 
+/// How an upload that did not fail ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UploadEnd {
+    Complete,
+    /// The peer answered instead of asking for the body.
+    Withheld,
+}
+
 /// Borrow the producer from the exchange scope so it outlives both activities.
 async fn send_request<W: AsyncWrite, B: Body>(
     writer: &mut W,
@@ -468,8 +488,8 @@ async fn send_request<W: AsyncWrite, B: Body>(
     body: &mut B,
     encoder: &mut BodyEncoder,
     control: &Control,
-    continue_wait: Option<std::time::Duration>,
-) -> Result<(), Error>
+    continue_wait: Option<Duration>,
+) -> Result<UploadEnd, Error>
 where
     B::Error: std::error::Error + 'static,
 {
@@ -488,20 +508,21 @@ where
     if awaits_continue && let Some(timeout) = continue_wait {
         writer.flush().with_cancellation(control.upload.token()).await?;
 
-        // Receive releases permission before offering a 100 or final event;
+        // Receive settles permission before offering a 100 or final event;
         // an application pause cannot hold the upload's permission.
-        // Either outcome of the bounded wait permits the upload.
+        // Expiry of the bounded wait permits the upload.
         let wait = async {
             match crate::io::deadline::after(Some(timeout)) {
-                Some(deadline) => {
-                    let _ = karmaio::time::timeout_at(deadline, control.wait_continue()).await;
-                }
+                Some(deadline) => karmaio::time::timeout_at(deadline, control.wait_continue())
+                    .await
+                    .unwrap_or(ContinuePermission::Granted),
                 None => control.wait_continue().await,
             }
         };
-        let waited = cancellable_wait(wait, Some(control.upload.token())).await;
-        if waited.is_none() {
-            return Err(Error::new(ErrorKind::Canceled, "Continue wait canceled"));
+        match cancellable_wait(wait, Some(control.upload.token())).await {
+            Some(ContinuePermission::Granted) => {}
+            Some(ContinuePermission::Refused) => return Ok(UploadEnd::Withheld),
+            None => return Err(Error::new(ErrorKind::Canceled, "Continue wait canceled")),
         }
     }
 
@@ -512,7 +533,7 @@ where
     }
     writer.flush().with_cancellation(control.upload.token()).await?;
     control.upload_complete.set(true);
-    Ok(())
+    Ok(UploadEnd::Complete)
 }
 
 #[allow(clippy::too_many_arguments)] // Both directions and the request's endpoints settle in one scope.
@@ -618,6 +639,27 @@ where
             }
             (send.await, received)
         }
+        Race::Second(Err(error)) if is_peer_closure(&error) => {
+            // A peer that rejects a request often responds and closes without
+            // reading the rest of it. Prefer that response to the write failure.
+            let received = {
+                let mut grace = pin!(karmaio::time::sleep(REJECTION_GRACE));
+                match race(receive.as_mut(), grace.as_mut()).await {
+                    Race::First(received) => received,
+                    Race::Second(()) => {
+                        if !control.answered.get() {
+                            control.cancel();
+                        }
+                        receive.await
+                    }
+                }
+            };
+            // Without a complete response, the closure is what ended both directions.
+            if received.is_err() {
+                return Err(error);
+            }
+            (Err(error), received)
+        }
         Race::Second(sent) => {
             // Explicit upload abort preserves response receiving. Every other
             // send failure cancels and settles the retained read before return.
@@ -636,7 +678,7 @@ where
 
 /// Pure composition of already-settled results; cancellation happens above.
 fn finish_exchange<R>(
-    sent: Result<(), Error>,
+    sent: Result<UploadEnd, Error>,
     received: Result<ReceivedResponse<R>, Error>,
     upload_aborted: bool,
 ) -> Result<SettledExchange<R>, Error> {
@@ -656,11 +698,13 @@ fn finish_exchange<R>(
         }
     };
 
+    let peer_closed = sent.as_ref().is_err_and(is_peer_closure);
     let response_end = match end {
         ReceiveEnd::Failed(error) => return Err(error),
         ReceiveEnd::Abandoned => {
             if let Err(error) = sent
                 && !error.is_canceled()
+                && !peer_closed
             {
                 return Err(error);
             }
@@ -669,29 +713,40 @@ fn finish_exchange<R>(
                 buffer,
                 outcome: policy.finish(ActivityEnd::Retired, ActivityEnd::Retired)?,
                 close_reason: CloseReason::BodyAbandonment,
+                peer_closed,
             });
         }
         ReceiveEnd::Complete => ActivityEnd::Complete,
     };
 
-    let request_end = match sent {
-        Err(error) if !error.is_canceled() || !upload_aborted => return Err(error),
-        Err(_) => ActivityEnd::Retired,
+    let (request_end, close_reason) = match sent {
         // An abort can race with successful completion. Admission must still
         // retire: the application requested abort while upload was unfinished.
-        Ok(()) if upload_aborted => ActivityEnd::Retired,
-        Ok(()) => ActivityEnd::Complete,
+        Ok(_) if upload_aborted => (ActivityEnd::Retired, CloseReason::UploadAbort),
+        Err(error) if upload_aborted && error.is_canceled() => (ActivityEnd::Retired, CloseReason::UploadAbort),
+        // The peer has already given its complete response.
+        Err(_) if peer_closed => (ActivityEnd::Retired, CloseReason::UploadRejected),
+        Err(error) => return Err(error),
+        Ok(UploadEnd::Withheld) => (ActivityEnd::Retired, CloseReason::UploadRejected),
+        Ok(UploadEnd::Complete) => (ActivityEnd::Complete, CloseReason::MessagePolicy),
     };
     Ok(SettledExchange {
         reader,
         buffer,
         outcome: policy.finish(request_end, response_end)?,
-        close_reason: if upload_aborted {
-            CloseReason::UploadAbort
-        } else {
-            CloseReason::MessagePolicy
-        },
+        close_reason,
+        peer_closed,
     })
+}
+
+/// Whether a send failed because the peer no longer receives, which does not
+/// rule out a response that it sent before.
+fn is_peer_closure(error: &Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    error.kind() == ErrorKind::Io
+        && std::error::Error::source(error)
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .is_some_and(|source| matches!(source.kind(), BrokenPipe | ConnectionAborted | ConnectionReset))
 }
 
 fn explicit_abort(control: &Control) -> bool {
@@ -736,12 +791,18 @@ where
                 crate::trace::response_head(head.head.status.as_u16());
                 match action {
                     HeadAction::Final => {
-                        control.allow_continue();
+                        // A success can still want the body: some servers
+                        // respond before they read it, without a 100.
+                        control.decide_continue(if head.head.status.is_success() {
+                            ContinuePermission::Granted
+                        } else {
+                            ContinuePermission::Refused
+                        });
                         break head;
                     }
                     HeadAction::Informational => {
                         if head.head.status == 100 {
-                            control.allow_continue();
+                            control.decide_continue(ContinuePermission::Granted);
                         }
 
                         let mut message = Response::new(());
@@ -768,7 +829,7 @@ where
                         continue;
                     }
                     HeadAction::Upgrade(_) => {
-                        control.allow_continue();
+                        control.decide_continue(ContinuePermission::Granted);
                         break head;
                     }
                 }
@@ -791,6 +852,8 @@ where
             }
         }
     };
+
+    control.answered.set(true);
 
     let (producer, incoming) = incoming(head.body);
     let incoming = incoming.with_drain_config(config.h1.drain);

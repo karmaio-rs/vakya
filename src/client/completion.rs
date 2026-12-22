@@ -26,7 +26,7 @@ pub enum ExchangeOutcome {
 
 /// The reason a successfully settled exchange retired its connection.
 /// When several reasons apply, body abandonment and upload abort take precedence
-/// over message policy, which takes precedence over shutdown or sender closure.
+/// over upload rejection, then message policy, then shutdown or sender closure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CloseReason {
@@ -38,6 +38,9 @@ pub enum CloseReason {
     BodyAbandonment,
     /// The application explicitly aborted an unfinished request upload.
     UploadAbort,
+    /// The peer responded without taking the whole request: it refused a body
+    /// that awaited 100 Continue, or closed its side during the upload.
+    UploadRejected,
     /// Graceful connection shutdown stopped admission after accepted work.
     Shutdown,
 }

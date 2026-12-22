@@ -10,6 +10,7 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 
 - Client connections watch the transport between requests. If the peer closes an idle connection or sends unsolicited data, the driver ends and `SendRequest::is_closed` becomes true. `Connection::run_without_shutdown` keeps its earlier behavior and does not watch.
 - `SendError::into_error`.
+- `CloseReason::UploadRejected` reports a peer that responded without taking the whole request.
 - `UploadControl::finished` waits until a request's upload is over, whether it was sent, failed, or was aborted.
 
 ### Changed (breaking)
@@ -23,6 +24,7 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 
 - Requests without content no longer send `Content-Length: 0` when their method does not expect any: `GET`, `HEAD`, `DELETE`, `OPTIONS`, `TRACE`, and `CONNECT`.
 - Clients accept responses with status codes from 600 to 999, which some servers send although they are not valid. Servers still refuse to send them.
+- A client whose request expects `100-continue` does not send the body after a final response other than 2xx. It closes the connection after that response.
 - A server that shuts down gracefully during a request adds `Connection: close` to the response, unless its transport is to be recovered.
 - A `HEAD` response with an empty body no longer gets a synthesized `Content-Length: 0`.
 
@@ -34,6 +36,7 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 - HTTP/1.0 clients receive bodies of unknown length that may have trailers. The connection's end marks the end of the body, and trailers are discarded. Before, the connection failed.
 - `CONNECT` over HTTP/1.0 or with `Connection: close` can establish a tunnel.
 - A supplied `Content-Length` frames a body of unknown size, for example after `map_data`, and is enforced. Trailers of such a body are discarded. Before, the connection failed.
+- If a server responds and closes during an upload, the client delivers that response instead of a broken pipe error.
 
 ## [0.1.0] - 2026-12-10
 

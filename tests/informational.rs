@@ -20,7 +20,7 @@ use support::transport::{ObservedWriter, output};
 use vakya::{
     Request, Response,
     body::{Body, BodyExt, Either, Empty, Frame, Full, Incoming, SizeHint, TrailerHint},
-    client::{ResponseEvent, conn::http1::Builder as Client},
+    client::{CloseReason, ExchangeOutcome, ResponseEvent, conn::http1::Builder as Client},
     error::ErrorKind,
     server::{RequestContext, conn::http1::Builder as Server, with_context},
 };
@@ -87,9 +87,9 @@ fn server_informationals_are_acknowledged_after_write_and_enforce_limits() {
 }
 
 #[test]
-fn continue_and_final_release_upload_before_observation() {
+fn continue_and_success_release_upload_before_observation() {
     karmaio::Runtime::new().unwrap().block_on(async {
-        for first in [100, 200, 400] {
+        for first in [100, 200] {
             let wire = if first == 100 {
                 "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     .to_string()
@@ -124,6 +124,34 @@ fn continue_and_final_release_upload_before_observation() {
                 drop(pending);
                 driver.await.unwrap();
             }
+        }
+    });
+}
+
+#[test]
+fn a_refused_expectation_withholds_the_upload_and_closes() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        for status in [302, 417, 503] {
+            let wire = format!("HTTP/1.1 {status} Response\r\nContent-Length: 2\r\n\r\nno");
+            let (writer, bytes) = ObservedWriter::new();
+            let (sender, driver) = Client::new()
+                .continue_wait(Some(Duration::from_secs(30)))
+                .handshake(answering(Reader::new([ReadStep::Data(Bytes::from(wire))]), writer));
+            let mut pending = sender.start_request(upload()).await.unwrap();
+            let completion = pending.take_completion().unwrap();
+            let (driven, ()) = pair(driver.run(), async {
+                let response = pending.response().await.unwrap();
+                assert_eq!(response.status(), status);
+                assert_eq!(response.into_body().collect(2).await.unwrap().as_ref(), b"no");
+            })
+            .await;
+            driven.unwrap();
+            assert_eq!(
+                completion.await.unwrap(),
+                ExchangeOutcome::Closed(CloseReason::UploadRejected)
+            );
+            assert!(!output(&bytes).contains("upload"));
+            assert!(sender.is_closed());
         }
     });
 }

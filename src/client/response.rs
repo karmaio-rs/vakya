@@ -30,7 +30,9 @@ pub(crate) struct Control {
     upload_over: Cell<Option<Instant>>,
     upload_ended: Notify,
     pub(crate) aborted: Cell<bool>,
-    continue_allowed: Cell<bool>,
+    /// Set once the final response head arrives.
+    pub(crate) answered: Cell<bool>,
+    continue_permission: Cell<Option<ContinuePermission>>,
     continue_waker: RefCell<Option<Waker>>,
     upgrade: RefCell<UpgradeState>,
     pub(super) completion: RefCell<CompletionState>,
@@ -40,6 +42,14 @@ impl UpgradeStorage for Control {
     fn upgrade_state(&self) -> &RefCell<UpgradeState> {
         &self.upgrade
     }
+}
+
+/// Whether a request that expects 100 Continue may send its body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ContinuePermission {
+    Granted,
+    /// The peer already answered without wanting the body.
+    Refused,
 }
 
 struct ContinueWait<'a>(&'a RefCell<Option<Waker>>);
@@ -79,19 +89,22 @@ pub struct UploadControl {
 }
 
 impl Control {
-    pub(crate) fn allow_continue(&self) {
-        self.continue_allowed.set(true);
+    /// Settle the Continue permission. The first decision stands.
+    pub(crate) fn decide_continue(&self, permission: ContinuePermission) {
+        if self.continue_permission.get().is_none() {
+            self.continue_permission.set(Some(permission));
+        }
         let waker = self.continue_waker.borrow_mut().take();
         if let Some(waker) = waker {
             waker.wake();
         }
     }
 
-    pub(crate) async fn wait_continue(&self) {
+    pub(crate) async fn wait_continue(&self) -> ContinuePermission {
         let _guard = ContinueWait(&self.continue_waker);
         poll_fn(|cx| {
-            if self.continue_allowed.get() {
-                Poll::Ready(())
+            if let Some(permission) = self.continue_permission.get() {
+                Poll::Ready(permission)
             } else {
                 self.continue_waker.borrow_mut().replace(cx.waker().clone());
                 Poll::Pending
@@ -135,8 +148,8 @@ impl UploadControl {
     }
 
     /// Wait until the upload is over: the whole request was written and
-    /// flushed, or it failed, was aborted, or never started. Which of these
-    /// happened is reported by the response and the completion receipt.
+    /// flushed, or it failed, was aborted, was withheld after the peer refused
+    /// it, or never started. Which of these happened is reported by the response and the completion receipt.
     ///
     /// The transport may still hold written data that the peer has not
     /// received. An aborted upload is over once its submitted buffers are
@@ -299,7 +312,8 @@ pub(crate) fn channel<B>() -> Channel<B> {
         upload_over: Cell::new(None),
         upload_ended: Notify::new(),
         aborted: Cell::new(false),
-        continue_allowed: Cell::new(false),
+        answered: Cell::new(false),
+        continue_permission: Cell::new(None),
         continue_waker: RefCell::new(None),
         upgrade: RefCell::new(UpgradeState::default()),
         completion: RefCell::new(CompletionState::default()),

@@ -696,6 +696,48 @@ fn an_unsendable_last_request_still_lets_the_driver_finish() {
 }
 
 #[test]
+fn a_response_survives_the_peer_closing_during_the_upload() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::ConnectionReset] {
+            for abandon in [false, true] {
+                let writer = Writer::new([WriteStep::Limit(64), WriteStep::Error(kind.into())]);
+                let (sender, driver) = Builder::new().handshake(answering(
+                    Reader::new([
+                        ReadStep::Data(Bytes::from_static(
+                            b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 4\r\n\r\nno",
+                        )),
+                        ReadStep::Data(Bytes::from_static(b"pe")),
+                    ]),
+                    writer,
+                ));
+                let upload = request(Full::new(Bytes::from(vec![b'x'; 256])));
+                let mut pending = sender.start_request(upload).await.unwrap();
+                let completion = pending.take_completion().unwrap();
+                let (driven, ()) = pair(driver.run(), async {
+                    let response = pending.response().await.unwrap();
+                    assert_eq!(response.status(), 413);
+                    if !abandon {
+                        let body = response.into_body().collect(4).await.unwrap();
+                        assert_eq!(body.as_ref(), b"nope");
+                    }
+                })
+                .await;
+                driven.unwrap();
+                assert_eq!(
+                    completion.await.unwrap(),
+                    ExchangeOutcome::Closed(if abandon {
+                        CloseReason::BodyAbandonment
+                    } else {
+                        CloseReason::UploadRejected
+                    })
+                );
+                assert!(sender.is_closed());
+            }
+        }
+    });
+}
+
+#[test]
 fn head_timeout_starts_when_the_upload_ends() {
     use std::time::Duration;
     // Wide enough that a busy machine still answers in time.

@@ -40,7 +40,10 @@ impl Builder {
     }
 
     /// Configure bounded waiting after flushing an Expect: 100-continue request
-    /// head. A peer 100, any final response, or timeout permits the upload.
+    /// head. A peer 100, a successful final response, or timeout permits the
+    /// upload. Any other final response refuses it: the body is not sent, and
+    /// the connection closes after the response with
+    /// [`CloseReason::UploadRejected`](crate::client::CloseReason::UploadRejected).
     /// Defaults to one second. `None` sends the body immediately. This does
     /// not add an Expect header.
     /// Zero is an immediately expired budget; a duration too large to
