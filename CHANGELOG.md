@@ -19,6 +19,7 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 - A request that cannot be sent, for example without `Host` or with a head above the outgoing limit, also comes back in `SendError::Submission`, and the connection stays open. Before, it ended the connection and was lost. Check `Error::kind` before you retry a `Submission`: only `Closed` means that another connection can help.
 - `SendError` is `#[non_exhaustive]`, so matching it needs a fallback arm.
 - The client `head_timeout` starts when the upload is over, not when the request starts.
+- The `source` of `SendError`, `SubmitError`, and `body::Either` errors is the cause of the error they display, not that same error again. To reach the `Error`, use `SendError::error`, `SubmitError::error`, or the `Either` variants.
 
 ### Changed
 

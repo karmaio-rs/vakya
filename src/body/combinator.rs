@@ -106,11 +106,12 @@ impl<A: std::fmt::Display, B: std::fmt::Display> std::fmt::Display for Either<A,
 }
 
 impl<A: std::error::Error + 'static, B: std::error::Error + 'static> std::error::Error for Either<A, B> {
+    // Display shows the inner error itself, so the chain continues with its source.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(match self {
-            Self::Left(error) => error,
-            Self::Right(error) => error,
-        })
+        match self {
+            Self::Left(error) => error.source(),
+            Self::Right(error) => error.source(),
+        }
     }
 }
 

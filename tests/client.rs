@@ -696,6 +696,28 @@ fn an_unsendable_last_request_still_lets_the_driver_finish() {
 }
 
 #[test]
+fn send_errors_show_each_failure_once_in_their_source_chain() {
+    use std::error::Error as _;
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let (sender, driver) = Builder::new().handshake(answering(
+            Reader::new([ReadStep::Error(io::Error::other("original read failure"))]),
+            Writer::limited(128),
+        ));
+        let (driven, response) = pair(driver.run(), sender.send_request(request(Empty::new()))).await;
+        driven.unwrap_err();
+        let error = response.unwrap_err();
+        assert_eq!(error.source().unwrap().to_string(), "original read failure");
+
+        let error = sender.send_request(request(Empty::new())).await.unwrap_err();
+        assert!(error.source().is_none());
+        let SendError::Submission(error) = error else {
+            panic!("a closed connection returns the request");
+        };
+        assert!(error.source().is_none());
+    });
+}
+
+#[test]
 fn a_response_survives_the_peer_closing_during_the_upload() {
     karmaio::Runtime::new().unwrap().block_on(async {
         for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::ConnectionReset] {

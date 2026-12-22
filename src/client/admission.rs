@@ -402,9 +402,10 @@ impl<B> fmt::Display for SubmitError<B> {
         self.error.fmt(f)
     }
 }
+// Display shows the failure itself, so the chain continues with its source.
 impl<B> std::error::Error for SubmitError<B> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.error)
+        self.error.source()
     }
 }
 
@@ -460,9 +461,10 @@ impl<B> fmt::Display for SendError<B> {
     }
 }
 
+// Display shows the failure itself, so the chain continues with its source.
 impl<B> std::error::Error for SendError<B> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.error())
+        self.error().source()
     }
 }
 
