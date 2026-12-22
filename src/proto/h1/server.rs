@@ -1,7 +1,7 @@
 use super::{
     BodyMode, Expectation,
     activity::{ReceiveResources, TransmitResources},
-    body_io::{ReceiveEnd, incoming, map_send_error, receive_body_configured, send_body},
+    body_io::{ReceiveEnd, discard_buffered, incoming, map_send_error, receive_body_configured, send_body},
     decode::BodyDecoder,
     encode::{BodyEncoder, BodyMetadata, prepare_response_head},
     exchange::{ActivityEnd, ExchangePolicy, Outcome},
@@ -432,9 +432,34 @@ fn request_message(head: RequestHead, body: Incoming, config: &ServerConfig) -> 
     request
 }
 
-/// Owns only receive resources; Continue permission precedes transport reads.
+/// Receives the request body on demand. A body that the application drops does
+/// not cost the connection when the rest of it has already arrived.
 async fn receive_request<R: karmaio::io::AsyncRead>(
     resources: ReceiveResources<'_, R, BodyDecoder>,
+    producer: Option<IncomingProducer>,
+    expect_continue: bool,
+    informationals: &InformationalReceiver,
+    config: &ServerConfig,
+    source: &CancellationSource,
+) -> (ReceiveEnd, RecvBuffer) {
+    let mut decoder = resources.parser;
+    let resources = ReceiveResources {
+        reader: resources.reader,
+        strategy: resources.strategy,
+        buffer: resources.buffer,
+        parser: &mut decoder,
+    };
+    let (end, mut buffer) =
+        receive_demanded(resources, producer, expect_continue, informationals, config, source).await;
+    match end {
+        ReceiveEnd::Abandoned if discard_buffered(&mut decoder, &mut buffer) => (ReceiveEnd::Complete, buffer),
+        end => (end, buffer),
+    }
+}
+
+/// Owns only receive resources; Continue permission precedes transport reads.
+async fn receive_demanded<R: karmaio::io::AsyncRead>(
+    resources: ReceiveResources<'_, R, &mut BodyDecoder>,
     producer: Option<IncomingProducer>,
     expect_continue: bool,
     informationals: &InformationalReceiver,

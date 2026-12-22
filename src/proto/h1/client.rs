@@ -891,7 +891,7 @@ where
                 &mut reader,
                 strategy,
                 buffer,
-                BodyDecoder::with_limits(head.body, config.h1.decode),
+                &mut BodyDecoder::with_limits(head.body, config.h1.decode),
                 producer,
                 Some(control.exchange.token()),
                 config.h1.body_progress_timeout,

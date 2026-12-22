@@ -218,7 +218,7 @@ fn early_final_does_not_cancel_an_externally_retained_upload() {
 }
 
 #[test]
-fn abandoning_request_body_finishes_response_and_retires_connection() {
+fn abandoning_an_unfinished_request_body_finishes_response_and_retires_connection() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let calls = Cell::new(0);
         let service = service_fn(async |_request: Request<Incoming>| {
@@ -231,9 +231,7 @@ fn abandoning_request_body_finishes_response_and_retires_connection() {
             )
         });
         let (writer, bytes) = ObservedWriter::new();
-        let input = reader(
-            b"POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r\nbodyGET / HTTP/1.1\r\nHost: test\r\n\r\n",
-        );
+        let input = reader(b"POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 40\r\n\r\nbody");
         Builder::new()
             .serve_connection((input, writer), service)
             .run()
@@ -308,6 +306,55 @@ where
     let (writer, bytes) = ObservedWriter::new();
     let result = builder.serve_connection((reader(wire), writer), service).run().await;
     (result, output(&bytes))
+}
+
+#[test]
+fn unread_request_bodies_that_already_arrived_keep_the_connection() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        for (body, expected) in [
+            ("Content-Length: 4\r\n\r\nbody", 2),
+            ("Transfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n", 2),
+            // The client did not wait for the 100 Continue it asked for.
+            ("Expect: 100-continue\r\nContent-Length: 4\r\n\r\nbody", 2),
+            // Malformed framing gives no safe place for the next request.
+            ("Transfer-Encoding: chunked\r\n\r\n4\r\nbodyXX0\r\n\r\n", 1),
+        ] {
+            for partly_read in [false, true] {
+                let calls = Cell::new(0);
+                let service = service_fn(async |request: Request<Incoming>| {
+                    calls.set(calls.get() + 1);
+                    if partly_read && request.method() == "POST" && !request.headers().contains_key("expect") {
+                        request.into_body().next_frame().await.unwrap().unwrap();
+                    }
+                    Ok::<_, Infallible>(Response::new(Empty::new()))
+                });
+                let wire = format!(
+                    "POST / HTTP/1.1\r\nHost: test\r\n{body}GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+                );
+                let (writer, bytes) = ObservedWriter::new();
+                let input = Reader::new([ReadStep::Data(Bytes::from(wire))]);
+                let result = Builder::new().serve_connection((input, writer), service).run().await;
+                result.unwrap();
+                assert_eq!(calls.get(), expected, "{body:?}");
+                let wire = output(&bytes);
+                assert_eq!(wire.matches("200 OK").count(), expected);
+                assert_eq!(wire.matches("connection: close").count(), 1);
+                assert!(!wire.contains("100 Continue"));
+            }
+        }
+    });
+}
+
+#[test]
+fn unsent_bodies_awaiting_continue_still_retire_the_connection() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Empty::new())));
+        let wire = b"POST / HTTP/1.1\r\nHost: test\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n";
+        let (result, wire) = serve(&Builder::new(), wire, service).await;
+        result.unwrap();
+        assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(wire.contains("connection: close\r\n"));
+    });
 }
 
 #[test]

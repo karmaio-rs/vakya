@@ -14,8 +14,9 @@ use std::rc::Rc;
 /// single owner, so it cannot travel in [`http::Extensions`], which require
 /// `Clone + Send + Sync`.
 ///
-/// A service may respond without reading the whole request body. The connection
-/// then closes after the response. It first discards input until the peer closes, for up to one second, so that a peer
+/// A service may respond without reading the request body. If the body has not
+/// arrived in full by then, the connection closes after the response. It first
+/// discards input until the peer closes, for up to one second, so that a peer
 /// that is still sending receives the response.
 ///
 /// Every [`Service`] over `Request<Incoming>` that returns a `Response` is an

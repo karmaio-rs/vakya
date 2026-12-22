@@ -55,18 +55,39 @@ pub(super) async fn receive_body<R: karmaio::io::AsyncRead>(
     reader: &mut R,
     strategy: ReceivePolicy,
     buffer: RecvBuffer,
-    decoder: BodyDecoder,
+    mut decoder: BodyDecoder,
     producer: IncomingProducer,
     cancellation: Option<CancellationToken>,
 ) -> (ReceiveEnd, RecvBuffer) {
-    receive_body_configured(reader, strategy, buffer, decoder, producer, cancellation, None).await
+    receive_body_configured(reader, strategy, buffer, &mut decoder, producer, cancellation, None).await
+}
+
+/// Consumes the rest of an abandoned body, without any I/O. Returns whether all
+/// of it had arrived, which leaves the buffer at the next message. A body that
+/// is incomplete or malformed rules out reuse of the connection.
+#[cfg(any(feature = "server", test))]
+pub(super) fn discard_buffered(decoder: &mut BodyDecoder, buffer: &mut RecvBuffer) -> bool {
+    while !decoder.is_complete() {
+        let consumed = match decoder.decode(buffer.bytes(), false) {
+            Ok(
+                DecodeOutcome::Data { consumed, .. }
+                | DecodeOutcome::Trailers { consumed, .. }
+                | DecodeOutcome::End { consumed },
+            ) => consumed,
+            Ok(DecodeOutcome::NeedMore { .. }) | Err(_) => return false,
+        };
+        if buffer.consume(consumed).is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) async fn receive_body_configured<R: karmaio::io::AsyncRead>(
     reader: &mut R,
     strategy: ReceivePolicy,
     mut buffer: RecvBuffer,
-    mut decoder: BodyDecoder,
+    decoder: &mut BodyDecoder,
     mut producer: IncomingProducer,
     cancellation: Option<CancellationToken>,
     progress_timeout: Option<std::time::Duration>,
@@ -418,6 +439,35 @@ mod tests {
         buf::{BufResult, IoBufMut},
         io::AsyncRead,
     };
+
+    #[test]
+    fn abandoned_bodies_are_discarded_only_when_they_have_arrived_whole() {
+        karmaio::Runtime::new().unwrap().block_on(async {
+            for (mode, input, rest) in [
+                (BodyMode::None, "NEXT", Some("NEXT")),
+                (BodyMode::Fixed(4), "bodyNEXT", Some("NEXT")),
+                (BodyMode::Fixed(4), "body", Some("")),
+                (BodyMode::Fixed(4), "bod", None),
+                (
+                    BodyMode::Chunked,
+                    "2\r\nbo\r\n2;x=y\r\ndy\r\n0\r\nx-end: 1\r\n\r\nNEXT",
+                    Some("NEXT"),
+                ),
+                (BodyMode::Chunked, "4\r\nbody\r\n0\r\n", None),
+                (BodyMode::Chunked, "4\r\nbodyNEXT", None),
+            ] {
+                let mut reader = Reader::new([ReadStep::Data(Bytes::from_static(input.as_bytes()))]);
+                let buffer = RecvBuffer::new(64, 64).unwrap();
+                let (status, mut buffer) = buffer.read(&mut reader, None).await;
+                status.unwrap();
+                let discarded = discard_buffered(&mut BodyDecoder::new(mode), &mut buffer);
+                assert_eq!(discarded, rest.is_some(), "{input}");
+                if let Some(rest) = rest {
+                    assert_eq!(buffer.bytes(), rest.as_bytes());
+                }
+            }
+        });
+    }
     use std::{
         cell::Cell,
         collections::VecDeque,
