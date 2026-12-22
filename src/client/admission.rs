@@ -1,6 +1,6 @@
 //! Bounded request admission and ownership transfer to a client connection.
 use super::completion::CompletionGuard;
-use super::response::{self, Control, PendingResponse, ResponseEvent};
+use super::response::{self, ActiveUpload, PendingResponse, ResponseEvent};
 use crate::{
     Request, Response,
     body::{Incoming, pipe::Producer},
@@ -100,7 +100,7 @@ impl<B> State<B> {
 pub(crate) struct Job<B> {
     pub(crate) request: Request<B>,
     pub(crate) response: Producer<ResponseEvent, SendError<B>>,
-    pub(crate) control: Rc<Control>,
+    pub(crate) upload: ActiveUpload,
     pub(crate) upgrade: PendingUpgrade,
     pub(crate) completion: CompletionGuard,
 }
@@ -340,7 +340,7 @@ impl<B> RequestPermit<B> {
             completion,
             request,
             response,
-            control,
+            upload: ActiveUpload::new(control),
             upgrade,
         };
         assert!(

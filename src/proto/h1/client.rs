@@ -17,7 +17,7 @@ use crate::{
         admission::{Job, Receiver},
         completion::CompletionGuard,
         conn::http1::config::Config as ClientConfig,
-        response::{Control, ResponseEvent},
+        response::{ActiveUpload, Control, ResponseEvent},
     },
     connection::{ConnectionOutcome, ConnectionParts},
     error::{Error, ErrorDetail, ErrorKind, TimeoutPhase},
@@ -164,7 +164,7 @@ where
         let Job {
             request,
             response,
-            control,
+            upload,
             upgrade,
             completion,
         } = job;
@@ -184,7 +184,7 @@ where
                 },
                 request,
                 response,
-                control,
+                upload,
                 &config,
                 shutdown,
             ))
@@ -445,7 +445,7 @@ async fn exchange<F, R, W, B>(
     transmit: TransmitResources<'_, W>,
     request: crate::Request<B>,
     response: Producer<ResponseEvent, SendError<B>>,
-    control: std::rc::Rc<Control>,
+    active: ActiveUpload,
     config: &ClientConfig,
     shutdown: &karmaio::runtime::CancellationSource,
 ) -> Result<SettledExchange<R>, Error>
@@ -457,8 +457,9 @@ where
     R: AsyncRead,
 {
     let mut response = Some(response);
+    let control = active.control().clone();
 
-    let work = exchange_inner(receiving, transmit, request, &mut response, &control, config);
+    let work = exchange_inner(receiving, transmit, request, &mut response, active, config);
     let result = {
         let mut work = pin!(work);
         let mut canceled = pin!(shutdown.token().cancelled());
@@ -491,7 +492,7 @@ async fn exchange_inner<F, R, W, B>(
     transmit: TransmitResources<'_, W>,
     request: http::Request<B>,
     response: &mut Option<Producer<ResponseEvent, SendError<B>>>,
-    control: &Control,
+    active: ActiveUpload,
     config: &ClientConfig,
 ) -> Result<SettledExchange<R>, Error>
 where
@@ -502,6 +503,7 @@ where
     R: AsyncRead,
 {
     let TransmitResources { writer, encoding } = transmit;
+    let control = &*active.control().clone();
     let (upload, policy) = match RequestUpload::prepare(request, encoding, config.h1.max_informational) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -515,15 +517,20 @@ where
     let mut body = upload.body;
     let plan = upload.plan;
     let mut encoder = upload.encoder;
-    let send = send_request(
-        writer,
-        plan.bytes,
-        &plan.head,
-        &mut body,
-        &mut encoder,
-        control,
-        config.continue_wait,
-    )
+    let send = async {
+        // Dropped with this activity, however it ends.
+        let _active = active;
+        send_request(
+            writer,
+            plan.bytes,
+            &plan.head,
+            &mut body,
+            &mut encoder,
+            control,
+            config.continue_wait,
+        )
+        .await
+    }
     .with_cancellation(control.exchange.token());
     let receive = receive(receiving, policy, response, control, config);
     let mut send = pin!(send);

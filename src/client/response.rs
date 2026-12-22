@@ -12,7 +12,7 @@ use crate::{
     error::{Error, ErrorDetail, ErrorKind},
     upgrade::{self, OnUpgrade, PendingUpgrade, UpgradeClaim, UpgradeState, UpgradeStorage},
 };
-use karmaio::runtime::CancellationSource;
+use karmaio::{runtime::CancellationSource, sync::local::Notify};
 use std::{
     cell::{Cell, RefCell},
     fmt,
@@ -25,6 +25,9 @@ pub(crate) struct Control {
     pub(crate) upload: CancellationSource,
     pub(crate) exchange: CancellationSource,
     pub(crate) upload_complete: Cell<bool>,
+    /// Set once the upload is over, whether or not it is complete.
+    upload_over: Cell<bool>,
+    upload_ended: Notify,
     pub(crate) aborted: Cell<bool>,
     continue_allowed: Cell<bool>,
     continue_waker: RefCell<Option<Waker>>,
@@ -43,6 +46,27 @@ struct ContinueWait<'a>(&'a RefCell<Option<Waker>>);
 impl Drop for ContinueWait<'_> {
     fn drop(&mut self) {
         self.0.borrow_mut().take();
+    }
+}
+
+/// The driver's hold on an accepted request. Dropping it reports that the
+/// upload is over, which covers requests that fail, or that never start.
+pub(crate) struct ActiveUpload(Rc<Control>);
+
+impl ActiveUpload {
+    pub(crate) fn new(control: Rc<Control>) -> Self {
+        Self(control)
+    }
+
+    pub(crate) fn control(&self) -> &Rc<Control> {
+        &self.0
+    }
+}
+
+impl Drop for ActiveUpload {
+    fn drop(&mut self) {
+        self.0.upload_over.set(true);
+        self.0.upload_ended.notify_waiters();
     }
 }
 
@@ -89,6 +113,24 @@ impl UploadControl {
         if !self.inner.upload_complete.get() {
             self.inner.aborted.set(true);
             self.inner.upload.cancel();
+        }
+    }
+
+    /// Wait until the upload is over: the whole request was written and
+    /// flushed, or it failed, was aborted, or never started. Which of these
+    /// happened is reported by the response and the completion receipt.
+    ///
+    /// The transport may still hold written data that the peer has not
+    /// received. An aborted upload is over once its submitted buffers are
+    /// recovered. Drive the connection concurrently. Dropping this wait has no
+    /// effect, and it returns at once when the upload is already over.
+    pub async fn finished(&self) {
+        loop {
+            let ended = self.inner.upload_ended.notified();
+            if self.inner.upload_over.get() {
+                return;
+            }
+            ended.await;
         }
     }
 }
@@ -241,6 +283,8 @@ pub(crate) fn channel<B>() -> Channel<B> {
         upload: CancellationSource::new(),
         exchange: CancellationSource::new(),
         upload_complete: Cell::new(false),
+        upload_over: Cell::new(false),
+        upload_ended: Notify::new(),
         aborted: Cell::new(false),
         continue_allowed: Cell::new(false),
         continue_waker: RefCell::new(None),

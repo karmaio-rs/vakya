@@ -7,14 +7,14 @@ use karmaio::{
 };
 use std::{cell::Cell, convert::Infallible, io, pin::pin, rc::Rc, task::Poll};
 use support::future::{pair, poll};
-use support::transport::{Gate, ReadStep, Reader, Writer, answering};
+use support::transport::{Gate, ReadStep, Reader, WriteStep, Writer, answering};
 use support::transport::{ObservedWriter, output};
 #[cfg(feature = "server")]
 use vakya::Response;
 use vakya::{
     HeaderMap, Request,
     body::{Body, BodyExt, Empty, Frame, Full, SizeHint, TrailerHint},
-    client::{CloseReason, ExchangeOutcome, conn::http1::Builder},
+    client::{CloseReason, ExchangeOutcome, SendError, conn::http1::Builder},
     error::ErrorKind,
 };
 
@@ -724,31 +724,33 @@ fn supplied_tcp_duplex_echo_keeps_upload_alive_after_final_response() {
     });
 }
 
+/// Holds the flush after the last write until its gate opens.
+struct FlushGate {
+    writer: Writer,
+    gate: Gate,
+    submitted: Rc<Cell<bool>>,
+}
+impl AsyncWrite for FlushGate {
+    async fn write<B: IoBuf>(&mut self, buffer: B) -> BufResult<usize, B> {
+        self.writer.write(buffer).await
+    }
+    async fn write_vectored<V: IoVectoredBuf>(&mut self, buffers: V) -> BufResult<usize, V> {
+        self.writer.write_vectored(buffers).await
+    }
+    async fn flush(&mut self) -> io::Result<()> {
+        self.submitted.set(true);
+        self.gate.wait().await;
+        // Model an operation that completes successfully as cancellation
+        // races with its completion. Requesting cancellation is not its result.
+        Ok(())
+    }
+    async fn shutdown(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn upload_abort_racing_successful_flush_still_retires_connection() {
-    struct FlushGate {
-        writer: Writer,
-        gate: Gate,
-        submitted: Rc<Cell<bool>>,
-    }
-    impl AsyncWrite for FlushGate {
-        async fn write<B: IoBuf>(&mut self, buffer: B) -> BufResult<usize, B> {
-            self.writer.write(buffer).await
-        }
-        async fn write_vectored<V: IoVectoredBuf>(&mut self, buffers: V) -> BufResult<usize, V> {
-            self.writer.write_vectored(buffers).await
-        }
-        async fn flush(&mut self) -> io::Result<()> {
-            self.submitted.set(true);
-            self.gate.wait().await;
-            // Model an operation that completes successfully as cancellation
-            // races with its completion. Requesting cancellation is not its result.
-            Ok(())
-        }
-        async fn shutdown(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
     karmaio::Runtime::new().unwrap().block_on(async {
         let gate = Gate::default();
         let submitted = Rc::new(Cell::new(false));
@@ -781,5 +783,163 @@ fn upload_abort_racing_successful_flush_still_retires_connection() {
             ExchangeOutcome::Closed(CloseReason::UploadAbort)
         );
         assert_eq!(sender.reserve().await.err().unwrap().kind(), ErrorKind::Closed);
+    });
+}
+
+#[test]
+fn upload_is_finished_only_after_its_last_flush() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let gate = Gate::default();
+        let submitted = Rc::new(Cell::new(false));
+        let writer = FlushGate {
+            writer: Writer::limited(128),
+            gate: gate.clone(),
+            submitted: submitted.clone(),
+        };
+        let (sender, driver) = Builder::new().handshake(answering(
+            reader(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+            writer,
+        ));
+        let pending = sender.start_request(request(Empty::new())).await.unwrap();
+        let control = pending.control();
+        // A task of its own runs again only if the end of the upload wakes it.
+        let waiter = karmaio::runtime::spawn_local({
+            let control = control.clone();
+            async move { control.finished().await }
+        });
+        let mut driver = pin!(driver.run());
+        {
+            let mut dropped = pin!(control.finished());
+            assert!(poll(dropped.as_mut()).is_pending());
+        }
+        let mut finished = pin!(control.finished());
+        assert!(poll(driver.as_mut()).is_pending());
+        karmaio::runtime::yield_now().await;
+        assert!(submitted.get());
+        assert!(!waiter.is_finished());
+        assert!(poll(finished.as_mut()).is_pending());
+        gate.open();
+        assert!(poll(driver.as_mut()).is_pending());
+        assert!(poll(finished.as_mut()).is_ready());
+        waiter.await.unwrap();
+
+        drop(sender);
+        let (result, response) = pair(driver, pending.response()).await;
+        result.unwrap();
+        assert_eq!(response.unwrap().status(), 200);
+        control.finished().await; // Later waits return at once.
+    });
+}
+
+#[test]
+fn early_response_does_not_finish_the_upload() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let gate = Gate::default();
+        let produced = Cell::new(false);
+        let recycled = Cell::new(0);
+        let (sender, driver) = Builder::new().handshake(answering(
+            reader(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+            Writer::limited(128),
+        ));
+        let pending = sender
+            .start_request(request(Delayed {
+                gate: gate.clone(),
+                produced: &produced,
+                recycled: &recycled,
+            }))
+            .await
+            .unwrap();
+        drop(sender);
+        let control = pending.control();
+        let mut finished = pin!(control.finished());
+        let mut driver = pin!(driver.run());
+        let mut response = pin!(pending.response());
+        assert!(poll(driver.as_mut()).is_pending());
+        assert!(poll(driver.as_mut()).is_pending()); // The peer answered.
+        assert!(matches!(poll(response.as_mut()), Poll::Ready(Ok(_))));
+        assert!(poll(finished.as_mut()).is_pending());
+        gate.open();
+        let (result, ()) = pair(driver, finished).await;
+        result.unwrap();
+        assert!(produced.get());
+    });
+}
+
+#[test]
+fn failed_upload_is_finished() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let gate = Gate::default();
+        let writer = Writer::new([
+            WriteStep::Wait(gate.clone()),
+            WriteStep::Error(io::ErrorKind::BrokenPipe.into()),
+        ]);
+        let (sender, driver) = Builder::new().handshake(answering(reader(b""), writer));
+        let pending = sender
+            .start_request(request(Full::new(Bytes::from_static(b"upload"))))
+            .await
+            .unwrap();
+        let control = pending.control();
+        let mut finished = pin!(control.finished());
+        let mut driver = pin!(driver.run());
+        assert!(poll(driver.as_mut()).is_pending());
+        assert!(poll(finished.as_mut()).is_pending());
+        gate.open();
+        let (result, ()) = pair(driver, finished).await;
+        assert!(result.is_err());
+        assert!(pending.response().await.is_err());
+    });
+}
+
+#[test]
+fn aborted_upload_is_finished_once_its_operation_settles() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let gate = Gate::default();
+        let submitted = Rc::new(Cell::new(false));
+        let writer = FlushGate {
+            writer: Writer::limited(128),
+            gate: gate.clone(),
+            submitted: submitted.clone(),
+        };
+        let (sender, driver) = Builder::new().handshake(answering(
+            reader(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+            writer,
+        ));
+        let pending = sender.start_request(request(Empty::new())).await.unwrap();
+        let control = pending.control();
+        let mut finished = pin!(control.finished());
+        let mut driver = pin!(driver.run());
+        assert!(poll(driver.as_mut()).is_pending());
+        assert!(submitted.get());
+        control.abort();
+        assert!(poll(driver.as_mut()).is_pending());
+        assert!(poll(finished.as_mut()).is_pending());
+        gate.open();
+        let (result, response) = pair(driver, pending.response()).await;
+        result.unwrap();
+        response.unwrap();
+        assert!(poll(finished.as_mut()).is_ready());
+    });
+}
+
+#[test]
+fn dropped_driver_finishes_started_and_queued_uploads() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        for started in [true, false] {
+            let writer = Writer::new([WriteStep::Wait(Gate::default())]);
+            let (sender, driver) = Builder::new().handshake(answering(reader(b""), writer));
+            let pending = sender.start_request(request(Empty::new())).await.unwrap();
+            let control = pending.control();
+            let mut finished = pin!(control.finished());
+            {
+                let mut driver = pin!(driver.run());
+                if started {
+                    assert!(poll(driver.as_mut()).is_pending());
+                }
+                assert!(poll(finished.as_mut()).is_pending());
+            }
+            assert!(poll(finished.as_mut()).is_ready());
+            let error = pending.response().await.unwrap_err();
+            assert_eq!(matches!(error, SendError::Submission(_)), !started);
+        }
     });
 }
