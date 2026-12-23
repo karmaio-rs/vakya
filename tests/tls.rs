@@ -568,6 +568,68 @@ fn graceful_server_completion_sends_tls_close_notification() {
     });
 }
 
+/// Reads until the server says that it is done. Rustls reports a TCP closure
+/// without a TLS closing message as an error.
+async fn until_close_notify(client: &mut ClientTlsStream<TcpStream>) -> std::io::Result<String> {
+    let mut received = String::new();
+    loop {
+        let (result, bytes) = client.read(Vec::with_capacity(1024)).await.into_parts();
+        if result? == 0 {
+            return Ok(received);
+        }
+        received += std::str::from_utf8(&bytes).unwrap();
+    }
+}
+
+#[test]
+fn closing_while_a_read_waits_still_reaches_tls_clients() {
+    use std::time::Duration;
+    #[derive(Clone, Copy, Debug)]
+    enum Cause {
+        IdleTimeout,
+        HeadTimeout,
+        GracefulShutdown,
+    }
+    karmaio::Runtime::new().unwrap().block_on(async {
+        for cause in [Cause::IdleTimeout, Cause::HeadTimeout, Cause::GracefulShutdown] {
+            let (mut client, server) = connected(Some(HTTP_11_ALPN)).await;
+            let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Empty::new())));
+            let mut builder = Server::new();
+            match cause {
+                Cause::IdleTimeout => builder.idle_timeout(Some(Duration::from_millis(20))),
+                Cause::HeadTimeout => builder.head_timeout(Some(Duration::from_millis(20))),
+                Cause::GracefulShutdown => &mut builder,
+            };
+            let server = builder.serve_tls(server, service).unwrap();
+            let control = server.control();
+            let (result, received) = pair(server.run(), async {
+                if let Cause::HeadTimeout = cause {
+                    client.write_all(&b"GET / HTTP/1.1\r\n"[..]).await.0.unwrap();
+                }
+                if let Cause::GracefulShutdown = cause {
+                    karmaio::time::sleep(Duration::from_millis(20)).await;
+                    control.graceful_shutdown();
+                }
+                let received = until_close_notify(&mut client).await;
+                drop(client);
+                received
+            })
+            .await;
+            let received = received.unwrap_or_else(|error| panic!("{cause:?}: {error}"));
+            match cause {
+                Cause::HeadTimeout => {
+                    assert_eq!(result.unwrap_err().kind(), vakya::error::ErrorKind::Timeout);
+                    assert!(received.starts_with("HTTP/1.1 408 "), "{received:?}");
+                }
+                _ => {
+                    assert!(matches!(result.unwrap(), ConnectionOutcome::Closed), "{cause:?}");
+                    assert_eq!(received, "");
+                }
+            }
+        }
+    });
+}
+
 /// Exchange one request, then return the settled pieces of an idle connection.
 async fn exchange_once(sender: &vakya::client::SendRequest<Empty>, server: &mut ServerTlsStream<TcpStream>) {
     let peer = async {
