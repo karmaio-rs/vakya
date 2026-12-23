@@ -79,6 +79,10 @@ struct Exchange<B> {
     response: Option<Producer<ResponseEvent, SendError<B>>>,
     /// Feeds the response body. `None` once nothing more can be delivered.
     incoming: Option<IncomingProducer>,
+    reading: Reading,
+    /// Why no more of the body will arrive, while the application still has to take
+    /// what arrived before.
+    failure: Option<Error>,
     upload: Upload,
     /// How long the final response head may take after the upload, and until when
     /// that is once the upload is over.
@@ -95,6 +99,15 @@ struct Exchange<B> {
     control: Rc<Control>,
     upgrade: PendingUpgrade,
     attention: Attention,
+}
+
+/// How the application takes the response body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reading {
+    /// It has not got anything yet. It may never want the body, or want it whole.
+    Undecided,
+    /// It got a piece, and most likely wants the next one too.
+    InPieces,
 }
 
 /// Whether the application can wake the driver for an exchange.
@@ -226,6 +239,8 @@ where
             self.exchange = Some(Exchange {
                 response: Some(response),
                 incoming: None,
+                reading: Reading::Undecided,
+                failure: None,
                 upload: match self.core.permission() {
                     Permission::Awaited => Upload::Held(None),
                     _ => Upload::Sending,
@@ -418,9 +433,22 @@ where
         let Some(exchange) = &mut self.exchange else {
             return Ok(false);
         };
+        if let Some(incoming) = &mut exchange.incoming
+            && let Some(failure) = exchange.failure.take()
+        {
+            // What arrived before goes first.
+            if incoming.poll_consumer(Some(cx)) == ConsumerState::Offered {
+                exchange.failure = Some(failure);
+                return Ok(false);
+            }
+            return Err(self.fail_receiving(failure));
+        }
         match feed_body(&mut exchange.incoming, &mut self.core, self.link.buffered(), Some(cx)) {
             Fed::Nothing => Ok(false),
-            Fed::Something => Ok(true),
+            Fed::Something => {
+                exchange.reading = Reading::InPieces;
+                Ok(true)
+            }
             Fed::Hungry => {
                 self.hungry = true;
                 Ok(false)
@@ -445,7 +473,17 @@ where
         };
         self.core.end_of_input();
         match (error, self.is_idle()) {
-            (Some(error), false) => Err(self.fail_receiving(error)),
+            (Some(error), false) => match &mut self.exchange {
+                Some(Exchange {
+                    incoming: Some(incoming),
+                    failure,
+                    ..
+                }) if incoming.is_offering() => {
+                    *failure = Some(error);
+                    Ok(())
+                }
+                _ => Err(self.fail_receiving(error)),
+            },
             (Some(error), true) => Err(self.fail(error)),
             (None, true) => Err(self.finish(false, false)),
             // The next look at the input tells what this means.
@@ -456,6 +494,7 @@ where
     /// The next receive, if input is wanted.
     pub(super) fn reception(&mut self) -> Result<Option<(R, Target)>, Stopped> {
         if self.link.receives() {
+            self.attend_receive();
             return Ok(None);
         }
         if self.idle == Idle::Yielded {
@@ -466,24 +505,54 @@ where
         let (space, length) = match self.core.wants() {
             // One receive spans the idle wait and the start of the next response, so
             // no input is lost and reuse cancels nothing.
-            Want::Head if self.is_idle() && self.watches() => (Space::Pool, head),
+            Want::Head if self.is_idle() && self.watches() => {
+                self.link.release_unsuitable(head);
+                (Space::Pool, head)
+            }
             Want::Head if self.hungry && self.can_be_answered() => match self.link.unread() {
                 0 => (Space::Pool, head),
                 _ => (Space::Own, head),
             },
-            Want::Body { remaining } if self.hungry => {
-                timeout = self.config.h1.body_progress_timeout;
+            Want::Body { remaining } if self.hungry || self.reads_ahead() => {
+                // Nobody waits for a piece that is received ahead.
+                timeout = self.config.h1.body_progress_timeout.filter(|_| self.hungry);
                 let body = self.exchange.as_ref().and_then(|exchange| exchange.incoming.as_ref());
                 match body.and_then(|body| missing(body, &self.core, self.link.unread())) {
                     Some(missing) => (Space::Whole, missing),
-                    None => (Space::Own, self.link.size.body(remaining)),
+                    None => (Space::Piece, self.link.size.body(remaining)),
                 }
             }
             _ => return Ok(None),
         };
-        self.link
+        let reception = self
+            .link
             .reception(space, length, timeout)
-            .map_err(|error| self.fail_receiving(error))
+            .map_err(|error| self.fail_receiving(error))?;
+        self.attend_receive();
+        Ok(reception)
+    }
+
+    /// Whether to receive the next piece of a body while the application works on
+    /// the last one. It is never more than one: what waits in the buffer has to be
+    /// taken first.
+    fn reads_ahead(&self) -> bool {
+        self.link.unread() == 0
+            && matches!(&self.exchange, Some(exchange) if exchange.reading == Reading::InPieces && exchange.incoming.is_some())
+    }
+
+    /// Adjusts the receive that is in flight to an application that wants more of
+    /// the body, or may want it later.
+    fn attend_receive(&mut self) {
+        let Some(incoming) = self.exchange.as_ref().and_then(|exchange| exchange.incoming.as_ref()) else {
+            return;
+        };
+        match self.config.h1.body_progress_timeout {
+            // The receive wakes the driver, and nothing can be done before.
+            None => incoming.anticipate(),
+            // The time starts when the application begins to wait.
+            timeout if self.hungry => self.link.limit_read(timeout),
+            Some(_) => {}
+        }
     }
 
     /// Whether the peer may have something to answer. It has nothing while the

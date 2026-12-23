@@ -42,6 +42,7 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 - `collect` gets an HTTP/1 body of known length, up to 16 MB, in one piece and no longer copies it. `read_buffer_limits` does not bound such a body. The limit that is given to `collect` does.
 - HTTP/1 connections remember how large their last messages were, so that a body can arrive with its head. A server connection that received uploads therefore keeps more memory while it is idle, up to about the size of the last one.
 - A response body is asked for its next frame while the previous one is still being written.
+- An HTTP/1 client receives the next piece of a response body while the application works on the last one, which takes less CPU time. It is never more than one piece ahead, and starts after the first one was taken.
 - HTTP/1 servers and clients are rebuilt around one state per connection, and spend much less time per message. The gain is largest for many small requests and for requests with many headers.
 - An HTTP/1 server connection takes about 3 KB instead of 14 KB, plus the state of your service.
 - HTTP/1 messages with a body of up to 1 KB leave in one plain write, with the body copied behind the head. `Body::recycle` then gets its buffer back before the write instead of after it.

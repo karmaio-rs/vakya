@@ -158,6 +158,8 @@ where
         let vacancy = match space {
             Space::Whole => self.buffer.start_payload(length),
             Space::Pool | Space::Own => self.buffer.start_read(length)?,
+            #[cfg(feature = "client")]
+            Space::Piece => self.buffer.start_piece(length)?,
         };
         self.read_limit = Limit::starting(after(timeout));
         Ok(self.reader.take().map(|reader| (reader, Target::Own(vacancy))))
@@ -173,6 +175,15 @@ where
         self.reader.as_mut()?.managed_reader()?;
         self.buffer.start_managed();
         self.reader.take().map(|reader| (reader, Target::Pool(POOL_READ)))
+    }
+
+    /// Lets go of storage that does not suit a receive of `length` bytes, before one
+    /// that may take long.
+    #[cfg(feature = "client")]
+    pub(super) fn release_unsuitable(&mut self, length: usize) {
+        if let Some(buffer) = self.buffered() {
+            buffer.release_unsuitable(length);
+        }
     }
 
     /// Takes a receive back.
@@ -377,6 +388,15 @@ where
     }
 
     // Time.
+
+    /// Limits the receive that is in flight to `timeout` from now, unless it has a
+    /// limit already.
+    #[cfg(feature = "client")]
+    pub(super) fn limit_read(&mut self, timeout: Option<Duration>) {
+        if self.receives() && self.read_limit == Limit::None {
+            self.read_limit = Limit::starting(after(timeout));
+        }
+    }
 
     /// Cancels an operation that took too long. Returns whether there was one.
     pub(super) fn cancel_overdue(&mut self, cx: &mut Context<'_>) -> bool {

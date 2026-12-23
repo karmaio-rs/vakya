@@ -160,6 +160,7 @@ fn skip(decoder: &mut BodyDecoder, buffer: &mut RecvBuffer) -> Skipped {
         if buffer.consume(consumed).is_err() {
             return Skipped::Malformed;
         }
+        buffer.release_if_empty();
         total += consumed as u64;
         if !more {
             return Skipped::Partly { consumed: total };
@@ -284,6 +285,7 @@ impl Core {
             self.expect = Expect::Settled;
         }
         let event = body_event(decoder, self.peer, buffer)?;
+        buffer.release_if_empty();
         if decoder.is_complete() {
             self.input = Input::Done;
         }

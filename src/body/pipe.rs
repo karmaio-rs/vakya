@@ -18,6 +18,7 @@ pub(crate) fn channel_with_policy<T, E, P>(policy: P) -> (Producer<T, E, P>, Con
             state: State::Idle,
             producer_waker: None,
             consumer_waker: None,
+            demand: Demand::Wakes,
         }),
         policy,
     });
@@ -51,6 +52,26 @@ struct Inner<T, E> {
     state: State<T, E>,
     producer_waker: Option<Waker>,
     consumer_waker: Option<Waker>,
+    demand: Demand,
+}
+
+/// What it means for the producer that the consumer goes on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Demand {
+    Wakes,
+    /// The producer is busy with the next item, and looks again when it has it.
+    /// Only a consumer that is dropped wakes it.
+    Waits,
+}
+
+impl<T, E> Inner<T, E> {
+    /// Whom to wake when the consumer took an item or asked for one.
+    fn demanded(&mut self) -> Option<Waker> {
+        match self.demand {
+            Demand::Wakes => self.producer_waker.take(),
+            Demand::Waits => None,
+        }
+    }
 }
 
 enum State<T, E> {
@@ -76,7 +97,7 @@ impl<T, E, P> Producer<T, E, P> {
 
     /// Reports what the consumer is doing, and registers `context` for the next
     /// change. Without a context no change is reported, for a caller that looks
-    /// again before it waits.
+    /// again before it waits. Either ends what [`Self::anticipate`] began.
     pub(crate) fn poll_consumer(&mut self, context: Option<&mut Context<'_>>) -> ConsumerState {
         let mut inner = self.shared.inner.borrow_mut();
         let state = match &inner.state {
@@ -88,11 +109,26 @@ impl<T, E, P> Producer<T, E, P> {
                 unreachable!("the producer ends only by value")
             }
         };
+        inner.demand = Demand::Wakes;
         match context {
             Some(context) => replace_waker(&mut inner.producer_waker, context.waker()),
             None => inner.producer_waker = None,
         }
         state
+    }
+
+    /// Tells that the next item is on its way already. Until the next
+    /// [`Self::poll_consumer`], a consumer that takes an item or asks for one does
+    /// not wake the producer. One that is dropped does.
+    #[cfg(feature = "client")]
+    pub(crate) fn anticipate(&self) {
+        self.shared.inner.borrow_mut().demand = Demand::Waits;
+    }
+
+    /// Whether the consumer has not taken the last item yet.
+    #[cfg(feature = "client")]
+    pub(crate) fn is_offering(&self) -> bool {
+        matches!(self.shared.inner.borrow().state, State::Offered(_))
     }
 
     /// Hands one item to a consumer that is [`ConsumerState::Waiting`], or that
@@ -243,9 +279,9 @@ impl<T, E, P> Future for Take<'_, T, E, P> {
                 State::Idle => {
                     inner.state = State::Demanded;
                     replace_waker(&mut inner.consumer_waker, context.waker());
-                    (Poll::Pending, inner.producer_waker.take())
+                    (Poll::Pending, inner.demanded())
                 }
-                State::Offered(item) => (Poll::Ready(Ok(Some(item))), inner.producer_waker.take()),
+                State::Offered(item) => (Poll::Ready(Ok(Some(item))), inner.demanded()),
                 State::Closed => {
                     inner.state = State::Closed;
                     (Poll::Ready(Ok(None)), None)
@@ -369,6 +405,33 @@ mod tests {
             );
             assert_eq!(woken(&produces), usize::from(poll == 0));
         }
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn a_producer_that_anticipates_is_woken_only_by_the_end_of_its_consumer() {
+        let (mut producer, mut consumer) = channel::<_, ()>();
+        let (produces, producing) = counter();
+        assert_eq!(state(&mut producer, &producing), ConsumerState::Idle);
+        producer.deliver(1);
+        assert!(producer.is_offering());
+        producer.anticipate();
+        assert_eq!(take(&mut consumer, Waker::noop()), Poll::Ready(Ok(Some(1))));
+        assert!(!producer.is_offering());
+        assert!(take(&mut consumer, Waker::noop()).is_pending());
+        assert_eq!(woken(&produces), 0);
+
+        // It looks again when it has the item, and then it is as before.
+        assert_eq!(state(&mut producer, &producing), ConsumerState::Waiting);
+        producer.deliver(2);
+        assert_eq!(state(&mut producer, &producing), ConsumerState::Offered);
+        assert_eq!(take(&mut consumer, Waker::noop()), Poll::Ready(Ok(Some(2))));
+        assert_eq!(woken(&produces), 1);
+
+        assert_eq!(state(&mut producer, &producing), ConsumerState::Idle);
+        producer.anticipate();
+        drop(consumer);
+        assert_eq!(woken(&produces), 1);
     }
 
     #[test]

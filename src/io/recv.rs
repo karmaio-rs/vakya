@@ -16,6 +16,9 @@ pub(crate) enum ReadStatus {
 #[derive(Debug)]
 pub(crate) struct RecvBuffer {
     bytes: BytesMut,
+    /// How large the allocation behind `bytes` was when it was made. `bytes` only
+    /// knows the part of it that was not handed out.
+    allocated: usize,
     kept_when_empty: usize,
     max_retained: usize,
 }
@@ -31,6 +34,7 @@ impl RecvBuffer {
 
         Ok(Self {
             bytes: BytesMut::new(),
+            allocated: 0,
             kept_when_empty,
             max_retained,
         })
@@ -53,7 +57,8 @@ impl RecvBuffer {
         self.bytes.is_empty()
     }
 
-    /// Removes a parsed control-data prefix while preserving later bytes.
+    /// Removes a parsed control-data prefix while preserving later bytes. The
+    /// storage stays until [`Self::release_if_empty`].
     pub(crate) fn consume(&mut self, count: usize) -> Result<(), Error> {
         if count > self.len() {
             return Err(Error::new(
@@ -63,7 +68,6 @@ impl RecvBuffer {
         }
 
         self.bytes.advance(count);
-        self.compact_if_empty();
         Ok(())
     }
 
@@ -78,11 +82,12 @@ impl RecvBuffer {
         }
 
         let prefix = self.bytes.split_to(count).freeze();
-        self.compact_if_empty();
+        self.release_if_empty();
         Ok(prefix)
     }
 
-    /// Transfers a decoded payload range while discarding framing it consumed.
+    /// Transfers a decoded payload range while discarding framing it consumed. The
+    /// rest of the storage stays until [`Self::release_if_empty`].
     pub(crate) fn take_payload(&mut self, payload: Range<usize>, consumed: usize) -> Result<Bytes, Error> {
         if payload.start > payload.end || payload.end > consumed || consumed > self.len() {
             return Err(Error::new(
@@ -94,7 +99,6 @@ impl RecvBuffer {
         let mut consumed = self.bytes.split_to(consumed).freeze();
         consumed.truncate(payload.end);
         consumed.advance(payload.start);
-        self.compact_if_empty();
         Ok(consumed)
     }
 
@@ -107,12 +111,33 @@ impl RecvBuffer {
     /// buffered. Give it back with [`Self::finish_read`]. Until then the buffer is
     /// empty, so a read that is dropped takes the storage with it.
     pub(crate) fn start_read(&mut self, length: usize) -> Result<Slice<BytesMut>, Error> {
-        let target = length.min(self.max_retained.saturating_sub(self.len()));
-        if target == 0 {
-            return Err(Error::new(ErrorKind::Limit, "receive buffer limit reached")
-                .with_detail(ErrorDetail::IncomingLimit(LimitKind::RetainedInput)));
+        let target = self.permitted(length)?;
+        Ok(self.lend(target))
+    }
+
+    /// Like [`Self::start_read`], for the next piece of a body. A small piece leaves
+    /// most of the storage unused, and the next one goes there if at least half of
+    /// `length` is left. With less, a large message would take more reads.
+    #[cfg(feature = "client")]
+    pub(crate) fn start_piece(&mut self, length: usize) -> Result<Slice<BytesMut>, Error> {
+        let target = self.permitted(length)?;
+        let left = self.bytes.capacity() - self.len();
+        if left >= target / 2 {
+            return Ok(self.lend(target.min(left)));
+        }
+        if self.is_empty() && self.allocated < target {
+            self.release();
         }
         Ok(self.lend(target))
+    }
+
+    /// How much of `length` may be read behind what is buffered.
+    fn permitted(&self, length: usize) -> Result<usize, Error> {
+        match length.min(self.max_retained.saturating_sub(self.len())) {
+            0 => Err(Error::new(ErrorKind::Limit, "receive buffer limit reached")
+                .with_detail(ErrorDetail::IncomingLimit(LimitKind::RetainedInput))),
+            permitted => Ok(permitted),
+        }
     }
 
     /// Like [`Self::start_read`], for the missing `length` bytes of a payload that
@@ -126,7 +151,11 @@ impl RecvBuffer {
     fn lend(&mut self, length: usize) -> Slice<BytesMut> {
         let start = self.len();
         let mut bytes = mem::take(&mut self.bytes);
+        let rest = bytes.capacity();
         bytes.reserve(length);
+        if bytes.capacity() > rest {
+            self.allocated = bytes.capacity();
+        }
         // The reservation succeeded, so this addition cannot overflow.
         bytes.slice(start..start + length)
     }
@@ -191,7 +220,26 @@ impl RecvBuffer {
         } else {
             buffer.into_bytes_mut()
         };
+        self.allocated = self.bytes.capacity();
         Ok(ReadStatus::Data(count))
+    }
+
+    /// Lets go of storage that does not suit the next read of `length` bytes, for a
+    /// connection that may wait long for it: too small, or more than twice as large.
+    #[cfg(feature = "client")]
+    pub(crate) fn release_unsuitable(&mut self, length: usize) {
+        if self.is_empty() && (self.allocated < length || self.allocated / 2 > length) {
+            self.release();
+        }
+    }
+
+    /// Lets go of the storage of an empty buffer. Enlarging it instead would keep
+    /// the part that was handed out, and add `length` to that.
+    #[cfg(feature = "client")]
+    fn release(&mut self) {
+        debug_assert!(self.is_empty());
+        self.bytes = BytesMut::new();
+        self.allocated = 0;
     }
 
     #[cfg(test)]
@@ -200,7 +248,7 @@ impl RecvBuffer {
     }
 
     /// Lets go of a large allocation that was read out completely.
-    fn compact_if_empty(&mut self) {
+    pub(crate) fn release_if_empty(&mut self) {
         let threshold = self.kept_when_empty.saturating_mul(4).min(self.max_retained);
         if self.bytes.is_empty() && self.bytes.capacity() > threshold {
             self.bytes = BytesMut::new();
@@ -292,6 +340,54 @@ mod tests {
             assert_eq!(read_ahead, "NEXTlater");
             assert_eq!(read_ahead.as_ptr(), pointer);
         });
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn the_next_piece_uses_what_the_last_one_left_of_the_storage() {
+        use karmaio::buf::{IoBufMut, SetLen};
+        let mut buffer = RecvBuffer::new(8, 1024).unwrap();
+        let receive = |buffer: &mut RecvBuffer, length, count| {
+            let mut space = buffer.start_piece(length).unwrap();
+            let room = space.end().unwrap() - space.start();
+            space.as_uninit()[..count].fill(std::mem::MaybeUninit::new(b'x'));
+            // SAFETY: exactly this prefix has just been initialized.
+            unsafe { space.set_len(count) };
+            buffer.finish_read(Ok(count), space).unwrap();
+            (room, buffer.take_payload(0..count, count).unwrap())
+        };
+        let (room, first) = receive(&mut buffer, 256, 100);
+        assert_eq!(room, 256);
+        // More than half of the room is left, so nothing is allocated.
+        let (room, second) = receive(&mut buffer, 256, 100);
+        assert_eq!(room, 156);
+        assert_eq!(second.as_ptr(), first.as_ptr().wrapping_add(100));
+        // Now it is less. The pieces that the application holds keep their bytes.
+        let (room, third) = receive(&mut buffer, 256, 10);
+        assert_eq!(room, 256);
+        assert_ne!(third.as_ptr(), second.as_ptr().wrapping_add(100));
+        assert!(first.iter().chain(&second).chain(&third).all(|&byte| byte == b'x'));
+
+        assert!(buffer.portable_mut().capacity() > 0);
+        buffer.release_if_empty();
+        assert_eq!(buffer.portable_mut().capacity(), 0);
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn only_storage_that_suits_the_next_read_is_kept_after_all_of_it_was_handed_out() {
+        for (needed, kept) in [(511, false), (512, true), (1024, true), (1025, false)] {
+            let mut buffer = RecvBuffer::new(1024, 4096).unwrap();
+            let space = buffer.start_piece(1024).unwrap();
+            buffer.finish_read(Ok(0), space).unwrap();
+            buffer.bytes.resize(1024, b'x');
+            drop(buffer.take_payload(0..1024, 1024).unwrap());
+            buffer.release_if_empty();
+            buffer.release_unsuitable(needed);
+            // Nothing is left of it either way, but it can come back whole.
+            assert_eq!(buffer.bytes.capacity(), 0);
+            assert_eq!(buffer.bytes.try_reclaim(1024), kept, "{needed}");
+        }
     }
 
     #[test]

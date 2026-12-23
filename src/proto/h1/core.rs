@@ -66,7 +66,7 @@ pub(super) trait ReceiveBody {
 }
 
 /// Takes the next event of a body out of received bytes. `None` means that more
-/// input is needed.
+/// input is needed. The caller decides when the buffer lets go of its storage.
 fn body_event(decoder: &mut BodyDecoder, peer: Peer, buffer: &mut RecvBuffer) -> Result<Option<Event>, Error> {
     Ok(match decoder.decode(buffer.bytes(), peer == Peer::Closed)? {
         DecodeOutcome::NeedMore { consumed } => {

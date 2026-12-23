@@ -68,6 +68,10 @@ pub(super) enum Space {
     Pool,
     /// The connection's own buffer, behind what it holds already.
     Own,
+    /// The same for the next piece of a body, which prefers what the last piece
+    /// left of the storage.
+    #[cfg(feature = "client")]
+    Piece,
     /// The same, with room for all that is missing of a body which the application
     /// wants as a whole.
     Whole,

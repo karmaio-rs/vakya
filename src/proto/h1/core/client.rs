@@ -110,6 +110,9 @@ impl ReceiveBody for Core {
             self.input = Input::GivenUp;
         } else if decoder.is_complete() {
             self.input = Input::Done;
+            // Until here the storage was kept for the next piece. An idle connection
+            // does not need a large one.
+            buffer.release_if_empty();
         }
         event
     }
@@ -362,6 +365,21 @@ mod tests {
             core.start_next();
             assert!(!core.awaits_answer() && buffer.is_empty());
         }
+    }
+
+    #[test]
+    fn storage_is_kept_between_the_pieces_of_a_body_and_released_after_it() {
+        let mut core = sent(request("GET", &[], ""));
+        let mut buffer = RecvBuffer::new(4, 64 * 1024).unwrap();
+        push(&mut buffer, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nbody");
+        assert!(core.poll_head(&mut buffer).unwrap().is_some());
+        buffer.portable_mut().reserve(1024);
+        assert!(core.poll_event(&mut buffer).unwrap().is_some());
+        assert!(buffer.is_empty() && buffer.portable_mut().capacity() >= 1024);
+        push(&mut buffer, "rest");
+        assert!(core.poll_event(&mut buffer).unwrap().is_some());
+        assert_eq!(core.outcome(), Some(Outcome::Reusable));
+        assert_eq!(buffer.portable_mut().capacity(), 0);
     }
 
     #[test]
