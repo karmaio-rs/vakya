@@ -63,8 +63,8 @@ where
     type Error = E;
 
     #[inline]
-    async fn call(&self, request: R) -> Result<T, E> {
-        (self.function)(request).await
+    fn call(&self, request: R) -> impl Future<Output = Result<T, E>> {
+        (self.function)(request)
     }
 }
 
@@ -73,8 +73,8 @@ impl<R, S: Service<R> + ?Sized> Service<R> for &S {
     type Error = S::Error;
 
     #[inline]
-    async fn call(&self, request: R) -> Result<Self::Response, Self::Error> {
-        (**self).call(request).await
+    fn call(&self, request: R) -> impl Future<Output = Result<Self::Response, Self::Error>> {
+        (**self).call(request)
     }
 }
 
@@ -83,8 +83,8 @@ impl<R, S: Service<R> + ?Sized> Service<R> for Box<S> {
     type Error = S::Error;
 
     #[inline]
-    async fn call(&self, request: R) -> Result<Self::Response, Self::Error> {
-        (**self).call(request).await
+    fn call(&self, request: R) -> impl Future<Output = Result<Self::Response, Self::Error>> {
+        (**self).call(request)
     }
 }
 
@@ -93,7 +93,7 @@ impl<R, S: Service<R> + ?Sized> Service<R> for Rc<S> {
     type Error = S::Error;
 
     #[inline]
-    async fn call(&self, request: R) -> Result<Self::Response, Self::Error> {
-        (**self).call(request).await
+    fn call(&self, request: R) -> impl Future<Output = Result<Self::Response, Self::Error>> {
+        (**self).call(request)
     }
 }

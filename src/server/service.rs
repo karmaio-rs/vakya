@@ -58,9 +58,13 @@ where
     type Error = S::Error;
 
     #[inline]
-    async fn call(&self, request: Request<Incoming>, context: RequestContext) -> Result<Response<B>, S::Error> {
+    fn call(
+        &self,
+        request: Request<Incoming>,
+        context: RequestContext,
+    ) -> impl Future<Output = Result<Response<B>, S::Error>> {
         drop(context);
-        Service::call(self, request).await
+        Service::call(self, request)
     }
 }
 
@@ -106,8 +110,12 @@ where
     type Error = E;
 
     #[inline]
-    async fn call(&self, request: Request<Incoming>, context: RequestContext) -> Result<Response<B>, E> {
-        (self.function)(request, context).await
+    fn call(
+        &self,
+        request: Request<Incoming>,
+        context: RequestContext,
+    ) -> impl Future<Output = Result<Response<B>, E>> {
+        (self.function)(request, context)
     }
 }
 
@@ -127,8 +135,12 @@ macro_rules! forward_with_context {
                 type Error = E;
 
                 #[inline]
-                async fn call(&self, request: Request<Incoming>, context: RequestContext) -> Result<Response<B>, E> {
-                    (self.function)(request, context).await
+                fn call(
+                    &self,
+                    request: Request<Incoming>,
+                    context: RequestContext,
+                ) -> impl Future<Output = Result<Response<B>, E>> {
+                    (self.function)(request, context)
                 }
             }
         )*
