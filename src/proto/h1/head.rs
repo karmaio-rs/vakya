@@ -4,7 +4,9 @@ mod validate;
 
 use super::header_case::HeaderCaseMap;
 use crate::ext::ReasonPhrase;
-use super::{BodyMode, Expectation, Persistence, TargetForm, UpgradeKind};
+#[cfg(test)]
+use super::{Expectation, TargetForm};
+use super::{BodyMode, Persistence, UpgradeKind};
 use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind};
 use http::{HeaderMap, Method, StatusCode, Uri, Version};
 #[cfg(any(feature = "client", feature = "server", test))]
@@ -14,8 +16,7 @@ pub(super) use scan::RequestRole;
 #[cfg(any(feature = "client", test))]
 pub(super) use scan::ResponseRole;
 pub(super) use scan::{HeaderWorkspace, own_headers};
-#[cfg(any(feature = "client", test))]
-pub(super) use validate::RequestSemantics;
+pub(super) use validate::{RequestSemantics, ResponseSemantics};
 pub(super) use validate::{parse_content_length, parse_transfer_encoding};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,6 +110,7 @@ pub(super) struct ResponseHead {
     pub(super) header_case: Option<HeaderCaseMap>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct ValidatedRequestHead {
     pub(super) head: RequestHead,

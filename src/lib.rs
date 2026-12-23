@@ -47,8 +47,6 @@ pub mod body;
 pub mod error;
 pub mod service;
 
-mod future;
-
 #[cfg(all(any(feature = "client", feature = "server"), not(feature = "http1")))]
 compile_error!("the `client` and `server` features require a protocol feature: enable `http1`");
 

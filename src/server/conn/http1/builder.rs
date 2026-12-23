@@ -6,8 +6,8 @@ use std::future::Future;
 
 /// Configuration for low-level HTTP/1 server connections.
 ///
-/// Defaults bound heads to 64 KiB/100 fields, retained input to 128 KiB with
-/// 16 KiB reads, chunk lines to 8 KiB, total chunk extensions to 16 KiB,
+/// Defaults bound heads to 64 KiB/100 fields, retained input to 512 KiB with
+/// reads of up to 256 KiB, chunk lines to 8 KiB, total chunk extensions to 16 KiB,
 /// and trailers to 16 KiB/32 fields.
 /// Missing Date headers are inserted where HTTP requires them.
 #[derive(Clone, Debug, Default)]
@@ -69,6 +69,35 @@ impl Builder {
     /// for up to one second, so that a peer that is still sending receives it.
     pub fn auto_error_response(&mut self, enabled: bool) -> &mut Self {
         self.config.auto_error_response = enabled;
+        self
+    }
+
+    /// Set how much of a request body to read after the service dropped it.
+    ///
+    /// A client that is still sending would otherwise cost the connection: the
+    /// next request starts only where this one ends. If the rest is known to be
+    /// longer than this, turns out to be longer, or takes more than a second
+    /// after the response, the connection closes instead. The limit counts bytes
+    /// on the wire. Defaults to 64 KiB; zero reads nothing more.
+    pub fn unread_body_limit(&mut self, bytes: u64) -> &mut Self {
+        self.config.unread_body_limit = bytes;
+        self
+    }
+
+    /// Let clients close their sending side and still receive a response.
+    ///
+    /// By default that closure means that the client left: the service call or
+    /// response body in progress is dropped, and `run()` fails with `Closed`.
+    /// TCP cannot tell a client that left from one that only finished sending,
+    /// as `printf 'GET ...' | nc host 80` does. When enabled, a client that left
+    /// is noticed when the response is written.
+    ///
+    /// Either way, a request that offers an upgrade or a tunnel is not watched,
+    /// and neither is any on a connection that returns its transport with
+    /// [`run_without_shutdown`](crate::connection::Connection::run_without_shutdown).
+    /// Defaults to `false`.
+    pub fn half_close(&mut self, enabled: bool) -> &mut Self {
+        self.config.half_close = enabled;
         self
     }
 

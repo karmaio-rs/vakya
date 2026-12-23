@@ -69,6 +69,7 @@ fn server_informationals_are_acknowledged_after_write_and_enforce_limits() {
         });
         Server::new()
             .max_informational(1)
+            .half_close(true)
             .auto_date(false)
             .serve_connection(
                 (
@@ -102,8 +103,11 @@ fn continue_and_success_release_upload_before_observation() {
                 .handshake(answering(Reader::new([ReadStep::Data(Bytes::from(wire))]), writer));
             let mut pending = sender.start_request(upload()).await.unwrap();
             let mut driver = pin!(driver.run());
+            let mut ended = None;
             for _ in 0..10 {
-                assert!(poll(driver.as_mut()).is_pending());
+                if let Poll::Ready(result) = poll(driver.as_mut()) {
+                    ended = Some(result);
+                }
                 if output(&bytes).ends_with("upload") {
                     break;
                 }
@@ -122,7 +126,10 @@ fn continue_and_success_release_upload_before_observation() {
             } else {
                 assert!(pending.next_event().await.unwrap().is_none());
                 drop(pending);
-                driver.await.unwrap();
+                match ended {
+                    Some(result) => result.unwrap(),
+                    None => driver.await.unwrap(),
+                };
             }
         }
     });
@@ -470,6 +477,7 @@ fn canceled_informational_waiter_does_not_drop_in_flight_head_before_final() {
         });
         let mut driver = pin!(
             Server::new()
+                .half_close(true)
                 .auto_date(false)
                 .serve_connection(
                     (

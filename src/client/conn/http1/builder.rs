@@ -11,8 +11,8 @@ use std::future::Future;
 
 /// Configuration for low-level HTTP/1 client connections.
 ///
-/// Defaults bound heads to 64 KiB/100 fields, retained input to 128 KiB with
-/// 16 KiB reads, chunk lines to 8 KiB, total chunk extensions to 16 KiB,
+/// Defaults bound heads to 64 KiB/100 fields, retained input to 512 KiB with
+/// reads of up to 256 KiB, chunk lines to 8 KiB, total chunk extensions to 16 KiB,
 /// and trailers to 16 KiB/32 fields.
 #[derive(Clone, Debug, Default)]
 pub struct Builder {

@@ -1,12 +1,17 @@
 use super::inline::InlineBuf;
 use super::{
     decode::validate_trailers,
-    head::{HeadError, ResponseHead, parse_content_length, parse_transfer_encoding},
+    head::{HeadError, parse_content_length, parse_transfer_encoding},
     header_case::HeaderCaseMap,
 };
 #[cfg(any(feature = "client", test))]
 use super::head::{RequestHead, RequestSemantics};
+#[cfg(test)]
+use super::head::ResponseHead;
 use crate::body::{SizeHint, TrailerHint};
+#[cfg(any(feature = "server", test))]
+use super::head::ResponseSemantics;
+#[cfg(any(feature = "server", test))]
 use crate::ext::ReasonPhrase;
 use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind};
 use bytes::Bytes;
@@ -14,6 +19,8 @@ use http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
     header::{CONTENT_LENGTH, TRANSFER_ENCODING},
 };
+#[cfg(any(feature = "server", test))]
+use http::header::DATE;
 #[cfg(test)]
 use http::Uri;
 #[cfg(any(feature = "client", test))]
@@ -106,9 +113,11 @@ impl From<EncodeError> for Error {
 
 use super::BodyMode;
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(super) struct MessagePlan<H> {
-    pub(super) bytes: Bytes,
+    /// The encoded head, with spare capacity for a small body to follow it.
+    pub(super) bytes: Vec<u8>,
     pub(super) head: H,
 }
 
@@ -144,20 +153,20 @@ pub(super) fn prepare_request_head(
     original_case: Option<&HeaderCaseMap>,
     metadata: BodyMetadata,
     config: EncodeConfig,
-) -> Result<(Bytes, RequestSemantics), EncodeError> {
-    let declared_length = head.headers.contains_key(CONTENT_LENGTH);
-    let declared_encoding = head.headers.contains_key(TRANSFER_ENCODING);
-    let host = head.headers.get(HOST).cloned();
-    let result = encode_request(head, original_case, metadata, config);
+) -> Result<(Vec<u8>, RequestSemantics), EncodeError> {
+    let supplied = SuppliedFraming::among(&head.headers);
+    // Only an absolute-form target replaces the Host.
+    let host = head.target.scheme().and_then(|_| head.headers.get(HOST).cloned());
+    let result = encode_request(head, supplied, original_case, metadata, config);
     if result.is_err() {
-        if !declared_length {
+        if !supplied.length {
             head.headers.remove(CONTENT_LENGTH);
         }
-        if !declared_encoding {
+        if !supplied.encoding {
             head.headers.remove(TRANSFER_ENCODING);
         }
-        // An absolute-form target replaced a single Host value; repeated
-        // values fail before that and are still in place.
+        // It replaced a single Host value; repeated values fail before that and
+        // are still in place.
         if let Some(host) = host
             && head.headers.get(HOST) != Some(&host)
         {
@@ -167,14 +176,35 @@ pub(super) fn prepare_request_head(
     result
 }
 
+/// The framing fields that the application gave a request.
+#[cfg(any(feature = "client", test))]
+#[derive(Clone, Copy, Debug, Default)]
+struct SuppliedFraming {
+    length: bool,
+    encoding: bool,
+}
+
+#[cfg(any(feature = "client", test))]
+impl SuppliedFraming {
+    fn among(headers: &HeaderMap) -> Self {
+        let mut supplied = Self::default();
+        for name in headers.keys() {
+            supplied.length |= name == CONTENT_LENGTH;
+            supplied.encoding |= name == TRANSFER_ENCODING;
+        }
+        supplied
+    }
+}
+
 #[cfg(any(feature = "client", test))]
 fn encode_request(
     head: &mut RequestHead,
+    supplied: SuppliedFraming,
     original_case: Option<&HeaderCaseMap>,
     metadata: BodyMetadata,
     config: EncodeConfig,
-) -> Result<(Bytes, RequestSemantics), EncodeError> {
-    let mode = plan_request_framing(&head.method, &mut head.headers, head.version, metadata)?;
+) -> Result<(Vec<u8>, RequestSemantics), EncodeError> {
+    let mode = plan_request_framing(&head.method, &mut head.headers, supplied, head.version, metadata)?;
     let semantics = head.interpret(false).map_err(map_head_error)?;
     if semantics.body != mode {
         return Err(EncodeError::InvalidFraming);
@@ -183,7 +213,10 @@ fn encode_request(
     // The start line's target is not measured up front; a URI rarely needs
     // more than one growth step beyond this estimate.
     let start_line = head.method.as_str().len() + 64;
-    let mut writer = BoundedWriter::with_estimate(config.max_head_bytes, start_line + fields_len(&head.headers));
+    let mut writer = BoundedWriter::with_estimate(
+        config.max_head_bytes,
+        start_line + fields_len(&head.headers) + joined_body_len(metadata),
+    );
     writer.push(head.method.as_str().as_bytes())?;
     writer.push(b" ")?;
     write!(&mut writer, "{}", head.target)
@@ -205,68 +238,124 @@ pub(super) fn encode_response_head(
     request_method: &Method,
     config: EncodeConfig,
 ) -> Result<MessagePlan<super::head::ValidatedResponseHead>, EncodeError> {
-    prepare_response_head(status, version, headers, None, metadata, request_method, config)
+    let mut parts = http::Response::new(()).into_parts().0;
+    parts.status = status;
+    parts.headers = headers;
+    let (bytes, semantics) =
+        prepare_response_head(&mut parts, version, None, metadata, request_method, config, Vec::new())?;
+    Ok(MessagePlan {
+        bytes,
+        head: super::head::ValidatedResponseHead {
+            upgrade: semantics.upgrade,
+            head: ResponseHead {
+                version,
+                status,
+                reason: None,
+                headers: parts.headers,
+                header_case: None,
+            },
+            body: semantics.body,
+            persistence: semantics.persistence,
+        },
+    })
 }
 
-/// Encodes a response head. `extensions` supplies the optional
-/// [`HeaderCaseMap`] and [`ReasonPhrase`] of the outgoing response.
+/// The framing field that a response needs and its caller did not supply.
+///
+/// It goes straight into the encoded head: inserting it into the caller's map
+/// first would usually allocate that map.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AddedFraming {
+    None,
+    Length(u64),
+    Chunked,
+}
+
+/// Encodes a response head into `buffer`, which must be empty. The extensions of
+/// `response` supply the optional [`HeaderCaseMap`] and [`ReasonPhrase`]. `date`
+/// is the Date field to add. Fields that the encoder adds are not put into the
+/// response.
+#[cfg(any(feature = "server", test))]
+#[allow(clippy::too_many_arguments)] // The parts of one response, from different owners.
 pub(super) fn prepare_response_head(
-    status: StatusCode,
+    response: &mut http::response::Parts,
     version: Version,
-    mut headers: HeaderMap,
-    extensions: Option<&http::Extensions>,
+    date: Option<HeaderValue>,
     metadata: BodyMetadata,
     request_method: &Method,
     config: EncodeConfig,
-) -> Result<MessagePlan<super::head::ValidatedResponseHead>, EncodeError> {
+    buffer: Vec<u8>,
+) -> Result<(Vec<u8>, ResponseSemantics), EncodeError> {
+    let status = response.status;
     // Tolerated from a peer, never sent.
     if status.as_u16() > 599 {
         return Err(EncodeError::InvalidHead);
     }
-    let mode = plan_response_framing(&mut headers, version, status, metadata, request_method)?;
-    let validated = ResponseHead {
-        version,
-        status,
-        reason: None,
-        headers,
-        header_case: None,
-    }
-    .validate(request_method)
-    .map_err(map_head_error)?;
-    if validated.body != mode {
-        return Err(EncodeError::InvalidFraming);
-    }
+    let headers = &mut response.headers;
+    let (mode, added) = plan_response_framing(headers, version, status, metadata, request_method)?;
+    let semantics =
+        ResponseSemantics::of_framed(status, version, headers, request_method, mode).map_err(map_head_error)?;
 
-    let original_case = extensions.and_then(|extensions| extensions.get::<HeaderCaseMap>());
-    let reason = extensions.and_then(|extensions| extensions.get::<ReasonPhrase>());
+    let original_case = response.extensions.get::<HeaderCaseMap>();
+    let reason = response.extensions.get::<ReasonPhrase>();
     let reason = reason.map_or_else(
         || status.canonical_reason().unwrap_or("").as_bytes(),
         ReasonPhrase::as_bytes,
     );
     // "HTTP/1.1 " + status + " " + reason + CRLF.
     let start_line = 15 + reason.len();
-    let mut writer = BoundedWriter::with_estimate(
+    let mut writer = BoundedWriter::reusing(
+        buffer,
         config.max_head_bytes,
-        start_line + fields_len(&validated.head.headers),
+        start_line + fields_len(headers) + ADDED_FIELDS_LEN + joined_body_len(metadata),
     );
-    writer.push(version_bytes(version)?)?;
-    writer.push(b" ")?;
-    writer.push(status.as_str().as_bytes())?;
-    writer.push(b" ")?;
-    writer.push(reason)?;
-    writer.push(b"\r\n")?;
+    if version == Version::HTTP_11 && status == StatusCode::OK && reason == b"OK" {
+        // Most responses start like this.
+        writer.push(b"HTTP/1.1 200 OK\r\n")?;
+    } else {
+        writer.push(version_bytes(version)?)?;
+        writer.push(b" ")?;
+        writer.push(status.as_str().as_bytes())?;
+        writer.push(b" ")?;
+        writer.push(reason)?;
+        writer.push(b"\r\n")?;
+    }
     write_headers(
         &mut writer,
-        &validated.head.headers,
+        headers,
         original_case,
         config.title_case_headers,
     )?;
+    // `line` is the start of the field as it is written unless a spelling is asked for.
+    let plain = original_case.is_none() && !config.title_case_headers;
+    let mut push_added = |name: HeaderName, line: &[u8], value: &[u8]| {
+        if plain {
+            writer.push(line)?;
+            writer.push(value)?;
+            return writer.push(b"\r\n");
+        }
+        let original = original_case.and_then(|case| case.get_all(&name).next());
+        write_header_name(
+            &mut writer,
+            &name,
+            original.map(Bytes::as_ref),
+            config.title_case_headers,
+        )?;
+        writer.push(b": ")?;
+        writer.push(value)?;
+        writer.push(b"\r\n")
+    };
+    if let Some(date) = date {
+        push_added(DATE, b"date: ", date.as_bytes())?;
+    }
+    match added {
+        AddedFraming::None => {}
+        AddedFraming::Length(length) => push_added(CONTENT_LENGTH, b"content-length: ", Decimal::new(length).as_bytes())?,
+        AddedFraming::Chunked => push_added(TRANSFER_ENCODING, b"transfer-encoding: ", b"chunked")?,
+    }
     writer.push(b"\r\n")?;
 
-    Ok(MessagePlan {
-        bytes: writer.finish(),
-        head: validated,
-    })
+    Ok((writer.finish(), semantics))
 }
 
 /// Whether requests with this method normally carry content. An unknown method
@@ -278,9 +367,11 @@ fn anticipates_content(method: &Method) -> bool {
     )
 }
 
+#[cfg(any(feature = "client", test))]
 fn plan_request_framing(
     method: &Method,
     headers: &mut HeaderMap,
+    supplied: SuppliedFraming,
     version: Version,
     metadata: BodyMetadata,
 ) -> Result<BodyMode, EncodeError> {
@@ -289,11 +380,13 @@ fn plan_request_framing(
     {
         // A zero length tells the peer nothing when no content is expected
         // (RFC 9110, section 8.6). A length the caller supplied is kept.
-        let declared = headers.contains_key(CONTENT_LENGTH) || headers.contains_key(TRANSFER_ENCODING);
+        let declared = supplied.length || supplied.encoding;
         if length == 0 && !declared && !anticipates_content(method) {
             return Ok(BodyMode::None);
         }
-        set_exact_length(headers, length)?;
+        if let AddedFraming::Length(length) = exact_length(headers, length)? {
+            headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
+        }
         return Ok(BodyMode::Fixed(length));
     }
     if let Some(length) = declared_length(headers, metadata)? {
@@ -302,7 +395,9 @@ fn plan_request_framing(
     if version != Version::HTTP_11 {
         return Err(EncodeError::Unsupported);
     }
-    set_chunked(headers)?;
+    if chunked(headers)? == AddedFraming::Chunked {
+        headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+    }
     Ok(BodyMode::Chunked)
 }
 
@@ -312,7 +407,7 @@ fn plan_response_framing(
     status: StatusCode,
     metadata: BodyMetadata,
     request_method: &Method,
-) -> Result<BodyMode, EncodeError> {
+) -> Result<(BodyMode, AddedFraming), EncodeError> {
     let tunnel = request_method == Method::CONNECT && status.is_success();
     let strictly_forbidden = status.is_informational() || status == StatusCode::NO_CONTENT;
 
@@ -323,7 +418,7 @@ fn plan_response_framing(
         if headers.contains_key(CONTENT_LENGTH) || headers.contains_key(TRANSFER_ENCODING) {
             return Err(EncodeError::BodyForbidden);
         }
-        return Ok(BodyMode::None);
+        return Ok((BodyMode::None, AddedFraming::None));
     }
 
     if status == StatusCode::NOT_MODIFIED {
@@ -334,14 +429,14 @@ fn plan_response_framing(
             return Err(EncodeError::InvalidFraming);
         }
         parse_content_length(headers).map_err(map_head_error)?;
-        return Ok(BodyMode::None);
+        return Ok((BodyMode::None, AddedFraming::None));
     }
 
     if request_method == Method::HEAD {
         // HEAD describes the corresponding representation, but no producer
         // frames are sent and its payload bounds are not consumed.
-        plan_head_framing(headers, version, metadata)?;
-        return Ok(BodyMode::None);
+        let added = plan_head_framing(headers, version, metadata)?;
+        return Ok((BodyMode::None, added));
     }
 
     if status == StatusCode::RESET_CONTENT {
@@ -354,8 +449,7 @@ fn plan_response_framing(
         {
             return Err(EncodeError::BodyForbidden);
         }
-        set_exact_length(headers, 0)?;
-        return Ok(BodyMode::None);
+        return Ok((BodyMode::None, exact_length(headers, 0)?));
     }
 
     plan_representation_framing(headers, version, metadata)
@@ -365,9 +459,13 @@ fn plan_response_framing(
 /// representation: a gateway only has the origin's fields, and a handler may
 /// skip producing one. Fields supplied with it are sent as they are, and none
 /// are invented.
-fn plan_head_framing(headers: &mut HeaderMap, version: Version, metadata: BodyMetadata) -> Result<(), EncodeError> {
+fn plan_head_framing(
+    headers: &mut HeaderMap,
+    version: Version,
+    metadata: BodyMetadata,
+) -> Result<AddedFraming, EncodeError> {
     if metadata.size.exact() != Some(0) || metadata.trailers != TrailerHint::None {
-        return plan_representation_framing(headers, version, metadata).map(drop);
+        return plan_representation_framing(headers, version, metadata).map(|(_, added)| added);
     }
     let length = parse_content_length(headers).map_err(map_head_error)?;
     if parse_transfer_encoding(headers).map_err(map_head_error)?.is_some() {
@@ -378,48 +476,51 @@ fn plan_head_framing(headers: &mut HeaderMap, version: Version, metadata: BodyMe
             headers.remove(TRANSFER_ENCODING);
         }
     }
-    Ok(())
+    Ok(AddedFraming::None)
 }
 
 fn plan_representation_framing(
     headers: &mut HeaderMap,
     version: Version,
     metadata: BodyMetadata,
-) -> Result<BodyMode, EncodeError> {
+) -> Result<(BodyMode, AddedFraming), EncodeError> {
     if metadata.trailers == TrailerHint::None
         && let Some(length) = metadata.size.exact()
     {
-        set_exact_length(headers, length)?;
-        return Ok(BodyMode::Fixed(length));
+        return Ok((BodyMode::Fixed(length), exact_length(headers, length)?));
     }
     if let Some(length) = declared_length(headers, metadata)? {
-        return Ok(BodyMode::Fixed(length));
+        return Ok((BodyMode::Fixed(length), AddedFraming::None));
     }
     if version == Version::HTTP_11 {
-        set_chunked(headers)?;
-        return Ok(BodyMode::Chunked);
+        return Ok((BodyMode::Chunked, chunked(headers)?));
     }
     // HTTP/1.0 has no chunked coding, so closing the connection ends the body.
     // A forwarded response can still name the coding it was received with.
     if parse_transfer_encoding(headers).map_err(map_head_error)?.is_some() {
         headers.remove(TRANSFER_ENCODING);
     }
-    Ok(BodyMode::UntilEof)
+    Ok((BodyMode::UntilEof, AddedFraming::None))
 }
 
-fn set_exact_length(headers: &mut HeaderMap, length: u64) -> Result<(), EncodeError> {
+/// Checks an exact body length against the caller's fields, and returns the
+/// field that is missing.
+fn exact_length(headers: &HeaderMap, length: u64) -> Result<AddedFraming, EncodeError> {
+    // Small responses often have no fields to look through.
+    if headers.is_empty() {
+        return Ok(AddedFraming::Length(length));
+    }
     if parse_transfer_encoding(headers).map_err(map_head_error)?.is_some() {
         return Err(EncodeError::InvalidFraming);
     }
     if let Some(declared) = parse_content_length(headers).map_err(map_head_error)? {
         return if declared == length {
-            Ok(())
+            Ok(AddedFraming::None)
         } else {
             Err(EncodeError::LengthMismatch)
         };
     }
-    headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
-    Ok(())
+    Ok(AddedFraming::Length(length))
 }
 
 /// The Content-Length supplied with a body that does not know its own size, as
@@ -439,11 +540,11 @@ fn declared_length(headers: &HeaderMap, metadata: BodyMetadata) -> Result<Option
 }
 
 /// The caller has already ruled out a supplied Content-Length.
-fn set_chunked(headers: &mut HeaderMap) -> Result<(), EncodeError> {
-    if parse_transfer_encoding(headers).map_err(map_head_error)?.is_none() {
-        headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
-    }
-    Ok(())
+fn chunked(headers: &HeaderMap) -> Result<AddedFraming, EncodeError> {
+    Ok(match parse_transfer_encoding(headers).map_err(map_head_error)? {
+        Some(_) => AddedFraming::None,
+        None => AddedFraming::Chunked,
+    })
 }
 
 fn map_head_error(error: HeadError) -> EncodeError {
@@ -517,6 +618,51 @@ struct BoundedWriter {
     failure: Option<EncodeError>,
     bytes: Vec<u8>,
     limit: usize,
+    /// The length up to which `bytes` can grow without another look at its
+    /// capacity or the limit.
+    ready: usize,
+}
+
+/// Room for a Date field and a Content-Length field of any value.
+const ADDED_FIELDS_LEN: usize = 37 + 38;
+
+/// The largest body that is copied behind its head, so that both leave in one
+/// plain write. The copy costs less than a vectored write does.
+const JOINED_BODY_MAX: usize = 1024;
+
+/// Room to reserve behind the head for a body that will be joined to it.
+fn joined_body_len(metadata: BodyMetadata) -> usize {
+    metadata
+        .size
+        .exact()
+        .and_then(|length| usize::try_from(length).ok())
+        .filter(|&length| length <= JOINED_BODY_MAX)
+        .unwrap_or(0)
+}
+
+/// A number in decimal digits, formatted without allocating.
+struct Decimal {
+    digits: [u8; 20],
+    start: usize,
+}
+
+impl Decimal {
+    fn new(mut value: u64) -> Self {
+        let mut digits = [0; 20];
+        let mut start = digits.len();
+        loop {
+            start -= 1;
+            digits[start] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                return Self { digits, start };
+            }
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.digits[self.start..]
+    }
 }
 
 /// Encoded size of a field block, including each field's separator and CRLF
@@ -532,49 +678,37 @@ impl BoundedWriter {
     /// Preallocates for the expected output, never beyond the encoding limit,
     /// so a typical head is encoded into a single allocation.
     fn with_estimate(limit: usize, estimate: usize) -> Self {
-        let mut writer = Self::new(limit);
-        // An allocation failure here is reported by the first push instead.
-        let _ = writer.bytes.try_reserve_exact(estimate.min(limit));
-        writer
+        Self::reusing(Vec::new(), limit, estimate)
     }
 
-    fn new(limit: usize) -> Self {
+    /// Like [`Self::with_estimate`], with an empty buffer that may have room.
+    fn reusing(mut bytes: Vec<u8>, limit: usize, estimate: usize) -> Self {
+        debug_assert!(bytes.is_empty());
+        // An allocation failure here is reported by the first push instead.
+        let _ = bytes.try_reserve_exact(estimate.min(limit));
         Self {
-            bytes: Vec::new(),
+            ready: bytes.capacity().min(limit),
+            bytes,
             limit,
             kind: LimitKind::HeadBytes,
             failure: None,
         }
     }
 
+    #[cfg(test)]
+    fn new(limit: usize) -> Self {
+        Self::with_estimate(limit, 0)
+    }
+
+    #[inline]
     fn push(&mut self, value: &[u8]) -> Result<(), EncodeError> {
-        let length = self
-            .bytes
-            .len()
-            .checked_add(value.len())
-            .ok_or(EncodeError::Limit(self.kind))?;
-        if length > self.limit {
-            return Err(EncodeError::Limit(self.kind));
-        }
-        self.bytes
-            .try_reserve(value.len())
-            .map_err(|_| EncodeError::Allocation)?;
+        self.make_room(value.len())?;
         self.bytes.extend_from_slice(value);
         Ok(())
     }
 
     fn push_title_case(&mut self, value: &[u8]) -> Result<(), EncodeError> {
-        let length = self
-            .bytes
-            .len()
-            .checked_add(value.len())
-            .ok_or(EncodeError::Limit(self.kind))?;
-        if length > self.limit {
-            return Err(EncodeError::Limit(self.kind));
-        }
-        self.bytes
-            .try_reserve(value.len())
-            .map_err(|_| EncodeError::Allocation)?;
+        self.make_room(value.len())?;
         let mut capitalize = true;
         for &byte in value {
             self.bytes
@@ -584,8 +718,27 @@ impl BoundedWriter {
         Ok(())
     }
 
-    fn finish(self) -> Bytes {
-        Bytes::from(self.bytes)
+    #[inline]
+    fn make_room(&mut self, length: usize) -> Result<(), EncodeError> {
+        // Within what is allocated and allowed, nothing else can go wrong.
+        if length <= self.ready - self.bytes.len() {
+            return Ok(());
+        }
+        self.grow(length)
+    }
+
+    #[cold]
+    fn grow(&mut self, length: usize) -> Result<(), EncodeError> {
+        if length > self.limit - self.bytes.len() {
+            return Err(EncodeError::Limit(self.kind));
+        }
+        self.bytes.try_reserve(length).map_err(|_| EncodeError::Allocation)?;
+        self.ready = self.bytes.capacity().min(self.limit);
+        Ok(())
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.bytes
     }
 }
 
@@ -601,9 +754,12 @@ impl fmt::Write for BoundedWriter {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct DataFraming {
-    pub(super) prefix: InlineBuf<CHUNK_PREFIX_CAPACITY>,
+    pub(super) prefix: ChunkPrefix,
     pub(super) suffix: Bytes,
 }
+
+/// The size line in front of a chunk, or nothing.
+pub(super) type ChunkPrefix = InlineBuf<CHUNK_PREFIX_CAPACITY>;
 
 const CHUNK_PREFIX_CAPACITY: usize = usize::BITS as usize / 4 + 2;
 
@@ -727,7 +883,7 @@ impl BodyEncoder {
             return self.fail(error);
         }
         self.state = BodyState::Done;
-        Ok(writer.finish())
+        Ok(Bytes::from(writer.finish()))
     }
 
     pub(super) fn finish(&mut self) -> Result<Bytes, EncodeError> {
@@ -992,10 +1148,63 @@ mod tests {
     }
 
     #[test]
+    fn generated_lines_are_exact_in_every_version_and_spelling() {
+        let mut original = HeaderCaseMap::default();
+        for (name, spelling) in [(DATE, "DATE"), (CONTENT_LENGTH, "Content-length")] {
+            original.append(name, Bytes::from_static(spelling.as_bytes()));
+        }
+        let encode = |status, version, reason: Option<&'static str>, title_case, original: Option<&HeaderCaseMap>, size| {
+            let mut parts = http::Response::new(()).into_parts().0;
+            parts.status = status;
+            if let Some(reason) = reason {
+                let reason = ReasonPhrase::from_parsed(Bytes::from_static(reason.as_bytes()));
+                parts.extensions.insert(reason);
+            }
+            if let Some(original) = original {
+                parts.extensions.insert(original.clone());
+            }
+            let config = EncodeConfig {
+                title_case_headers: title_case,
+                ..LIMITS
+            };
+            let date = Some(HeaderValue::from_static("now"));
+            let (bytes, _) =
+                prepare_response_head(&mut parts, version, date, size, &Method::GET, config, Vec::new()).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        let plain = "date: now\r\ncontent-length: 12\r\n\r\n";
+        for (status, version, reason, line) in [
+            (StatusCode::OK, Version::HTTP_11, None, "HTTP/1.1 200 OK"),
+            (StatusCode::OK, Version::HTTP_11, Some("OK"), "HTTP/1.1 200 OK"),
+            (StatusCode::OK, Version::HTTP_11, Some("Fine"), "HTTP/1.1 200 Fine"),
+            (StatusCode::OK, Version::HTTP_10, None, "HTTP/1.0 200 OK"),
+            (StatusCode::CREATED, Version::HTTP_11, Some("OK"), "HTTP/1.1 201 OK"),
+            (StatusCode::NOT_FOUND, Version::HTTP_11, None, "HTTP/1.1 404 Not Found"),
+        ] {
+            assert_eq!(
+                encode(status, version, reason, false, None, BodyMetadata::exact(12)),
+                format!("{line}\r\n{plain}")
+            );
+        }
+        for (title_case, original, size, fields) in [
+            (true, None, BodyMetadata::exact(12), "Date: now\r\nContent-Length: 12"),
+            (false, Some(&original), BodyMetadata::exact(12), "DATE: now\r\nContent-length: 12"),
+            (true, Some(&original), BodyMetadata::exact(12), "DATE: now\r\nContent-length: 12"),
+            (false, None, BodyMetadata::unknown(), "date: now\r\ntransfer-encoding: chunked"),
+            (true, None, BodyMetadata::unknown(), "Date: now\r\nTransfer-Encoding: chunked"),
+        ] {
+            assert_eq!(
+                encode(StatusCode::OK, Version::HTTP_11, None, title_case, original, size),
+                format!("HTTP/1.1 200 OK\r\n{fields}\r\n\r\n")
+            );
+        }
+    }
+
+    #[test]
     fn title_case_capitalizes_each_field_name_word_without_growing_it() {
         let mut writer = BoundedWriter::new(11);
         writer.push_title_case(b"x-http-etag").unwrap();
-        assert_eq!(writer.finish(), "X-Http-Etag");
+        assert_eq!(writer.finish(), b"X-Http-Etag");
 
         let mut limited = BoundedWriter::new(10);
         assert_eq!(

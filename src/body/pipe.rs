@@ -60,7 +60,7 @@ enum State<T, E> {
     Closed,
     Disconnected,
     Failed(E),
-    Abandoned(Option<T>),
+    Abandoned,
 }
 
 /// The connection-owned endpoint of an incoming-body rendezvous.
@@ -74,27 +74,51 @@ impl<T, E, P> Producer<T, E, P> {
         &self.shared.policy
     }
 
-    /// Waits until the body consumer asks for another item.
-    pub(crate) fn demand(&mut self) -> Demand<'_, T, E, P> {
-        Demand { producer: self }
-    }
-
-    /// Offers one item and waits until the consumer takes or abandons it.
-    pub(crate) fn offer(&mut self, item: T) -> Offer<'_, T, E, P> {
-        Offer {
-            producer: self,
-            lifecycle: OfferLifecycle::Pending(item),
+    /// Reports what the consumer is doing, and registers `context` for the next
+    /// change. Without a context no change is reported, for a caller that looks
+    /// again before it waits.
+    pub(crate) fn poll_consumer(&mut self, context: Option<&mut Context<'_>>) -> ConsumerState {
+        let mut inner = self.shared.inner.borrow_mut();
+        let state = match &inner.state {
+            State::Idle => ConsumerState::Idle,
+            State::Demanded => ConsumerState::Waiting,
+            State::Offered(_) => ConsumerState::Offered,
+            State::Abandoned => return ConsumerState::Gone,
+            State::Closed | State::Disconnected | State::Failed(_) => {
+                unreachable!("the producer ends only by value")
+            }
+        };
+        match context {
+            Some(context) => replace_waker(&mut inner.producer_waker, context.waker()),
+            None => inner.producer_waker = None,
         }
+        state
     }
 
-    /// Waits until the consumer endpoint is dropped before completion.
-    pub(crate) fn abandoned(&mut self) -> Abandoned<'_, T, E, P> {
-        Abandoned { producer: self }
+    /// Hands one item to a consumer that is [`ConsumerState::Waiting`], or that
+    /// will ask for it. An item that it never takes is dropped with the pipe.
+    pub(crate) fn deliver(&mut self, item: T) {
+        let wake = {
+            let mut inner = self.shared.inner.borrow_mut();
+            debug_assert!(matches!(inner.state, State::Idle | State::Demanded));
+            inner.state = State::Offered(item);
+            inner.consumer_waker.take()
+        };
+        wake_one(wake);
     }
 
-    /// Returns whether the consumer endpoint has been abandoned.
+    /// Hands over the last item. The consumer knows from the item that nothing
+    /// follows, so neither end has to come back.
+    #[cfg(feature = "client")]
+    pub(crate) fn complete(mut self, item: T) {
+        self.lifecycle = EndpointLifecycle::Complete;
+        self.shared.inner.borrow_mut().producer_waker = None;
+        self.deliver(item);
+    }
+
+    /// Returns whether the consumer was dropped.
     pub(crate) fn is_abandoned(&self) -> bool {
-        matches!(self.shared.inner.borrow().state, State::Abandoned(_))
+        matches!(self.shared.inner.borrow().state, State::Abandoned)
     }
 
     /// Closes the body normally and wakes a waiting consumer.
@@ -112,21 +136,19 @@ impl<T, E, P> Producer<T, E, P> {
             return;
         }
 
-        let wake = {
+        let (replaced, wake) = {
             let mut inner = self.shared.inner.borrow_mut();
             match &inner.state {
-                State::Idle | State::Demanded => {
-                    inner.state = terminal;
-                    inner.consumer_waker.take()
+                // An item that was delivered but not taken goes with the ending.
+                State::Idle | State::Demanded | State::Offered(_) => {
+                    let replaced = std::mem::replace(&mut inner.state, terminal);
+                    (Some(replaced), inner.consumer_waker.take())
                 }
-                State::Abandoned(_) => None,
-                State::Offered(_) => {
-                    unreachable!("producer cannot finish while an offer borrows it")
-                }
-                State::Closed | State::Disconnected | State::Failed(_) => None,
+                State::Abandoned | State::Closed | State::Disconnected | State::Failed(_) => (None, None),
             }
         };
         self.lifecycle = EndpointLifecycle::Complete;
+        drop(replaced);
         wake_one(wake);
     }
 }
@@ -137,6 +159,19 @@ impl<T, E, P> Drop for Producer<T, E, P> {
             self.finish(State::Disconnected);
         }
     }
+}
+
+/// What the consumer of a body is doing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConsumerState {
+    /// It has not asked for anything.
+    Idle,
+    /// It waits for an item.
+    Waiting,
+    /// It has not taken the last item yet.
+    Offered,
+    /// It was dropped.
+    Gone,
 }
 
 /// The body-owned endpoint of an incoming-body rendezvous.
@@ -162,153 +197,20 @@ impl<T, E, P> Drop for Consumer<T, E, P> {
             return;
         }
 
-        // An offered item stays in the abandoned state for its `Offer` to reclaim.
-        let wake = {
+        let (offered, wake) = {
             let mut inner = self.shared.inner.borrow_mut();
-            let offered = match std::mem::replace(&mut inner.state, State::Abandoned(None)) {
-                State::Offered(item) => Some(item),
-                State::Abandoned(item) => item,
-                State::Idle | State::Demanded => None,
-                terminal @ (State::Closed | State::Disconnected | State::Failed(_)) => {
-                    inner.state = terminal;
-                    return;
+            match &inner.state {
+                State::Idle | State::Demanded | State::Offered(_) => {
+                    let offered = std::mem::replace(&mut inner.state, State::Abandoned);
+                    (Some(offered), inner.producer_waker.take())
                 }
-            };
-            inner.state = State::Abandoned(offered);
-            inner.producer_waker.take()
-        };
-        wake_one(wake);
-    }
-}
-
-/// A producer-side wait for consumer demand.
-pub(crate) struct Demand<'a, T, E, P> {
-    producer: &'a mut Producer<T, E, P>,
-}
-
-impl<T, E, P> Future for Demand<'_, T, E, P> {
-    type Output = Result<(), DemandError>;
-
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut inner = self.producer.shared.inner.borrow_mut();
-
-        match &inner.state {
-            State::Demanded | State::Offered(_) => Poll::Ready(Ok(())),
-            State::Idle => {
-                replace_waker(&mut inner.producer_waker, context.waker());
-                Poll::Pending
-            }
-            State::Abandoned(_) => Poll::Ready(Err(DemandError::Abandoned)),
-            State::Closed | State::Disconnected | State::Failed(_) => Poll::Ready(Err(DemandError::Closed)),
-        }
-    }
-}
-
-impl<T, E, P> Drop for Demand<'_, T, E, P> {
-    fn drop(&mut self) {
-        self.producer.shared.inner.borrow_mut().producer_waker.take();
-    }
-}
-
-/// Why waiting for body demand could not continue.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DemandError {
-    Abandoned,
-    Closed,
-}
-
-/// A producer-side wait for one offered item to be consumed.
-pub(crate) struct Offer<'a, T, E, P> {
-    producer: &'a mut Producer<T, E, P>,
-    lifecycle: OfferLifecycle<T>,
-}
-
-enum OfferLifecycle<T> {
-    Pending(T),
-    Submitted,
-}
-
-impl<T, E, P> Unpin for Offer<'_, T, E, P> {}
-
-impl<T, E, P> Future for Offer<'_, T, E, P> {
-    type Output = Result<(), OfferError<T>>;
-
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let shared = &this.producer.shared;
-
-        if let OfferLifecycle::Pending(_) = this.lifecycle {
-            let OfferLifecycle::Pending(item) = std::mem::replace(&mut this.lifecycle, OfferLifecycle::Submitted)
-            else {
-                unreachable!();
-            };
-            let wake = {
-                let mut inner = shared.inner.borrow_mut();
-                match &inner.state {
-                    State::Idle | State::Demanded => {
-                        inner.state = State::Offered(item);
-                        replace_waker(&mut inner.producer_waker, context.waker());
-                        inner.consumer_waker.take()
-                    }
-                    State::Abandoned(_) => return Poll::Ready(Err(OfferError::Abandoned(item))),
-                    State::Closed | State::Disconnected | State::Failed(_) => {
-                        return Poll::Ready(Err(OfferError::Closed(item)));
-                    }
-                    State::Offered(_) => unreachable!("one producer submitted overlapping offers"),
-                }
-            };
-            wake_one(wake);
-            return Poll::Pending;
-        }
-
-        let mut inner = shared.inner.borrow_mut();
-        match &mut inner.state {
-            State::Offered(_) => {
-                replace_waker(&mut inner.producer_waker, context.waker());
-                Poll::Pending
-            }
-            State::Idle | State::Demanded => Poll::Ready(Ok(())),
-            State::Abandoned(item) => match item.take() {
-                Some(item) => Poll::Ready(Err(OfferError::Abandoned(item))),
-                None => Poll::Ready(Ok(())),
-            },
-            State::Closed | State::Disconnected | State::Failed(_) => {
-                unreachable!("an in-flight offer cannot be terminated by its producer")
-            }
-        }
-    }
-}
-
-impl<T, E, P> Drop for Offer<'_, T, E, P> {
-    fn drop(&mut self) {
-        let (item, wake) = {
-            let mut inner = self.producer.shared.inner.borrow_mut();
-            inner.producer_waker.take();
-            if matches!(self.lifecycle, OfferLifecycle::Pending(_)) {
-                return;
-            }
-            match std::mem::replace(&mut inner.state, State::Idle) {
-                State::Offered(item) => (Some(item), inner.consumer_waker.take()),
-                State::Abandoned(item) => {
-                    inner.state = State::Abandoned(None);
-                    (item, None)
-                }
-                other => {
-                    inner.state = other;
-                    (None, None)
-                }
+                State::Abandoned | State::Closed | State::Disconnected | State::Failed(_) => return,
             }
         };
-        drop(item);
+        // An item may own application data, so it goes after the borrow.
+        drop(offered);
         wake_one(wake);
     }
-}
-
-/// An offered item returned because the consumer could not accept it.
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum OfferError<T> {
-    Abandoned(T),
-    Closed(T),
 }
 
 /// Explicit failure and unfinished producer Drop are distinct from clean EOF.
@@ -331,7 +233,14 @@ impl<T, E, P> Future for Take<'_, T, E, P> {
         let (output, wake) = {
             let mut inner = consumer.shared.inner.borrow_mut();
             match std::mem::replace(&mut inner.state, State::Idle) {
-                State::Idle | State::Demanded => {
+                // The producer learns of a demand once. Waking it for every poll of
+                // a consumer that waits would keep a task that drives both busy.
+                State::Demanded => {
+                    inner.state = State::Demanded;
+                    replace_waker(&mut inner.consumer_waker, context.waker());
+                    (Poll::Pending, None)
+                }
+                State::Idle => {
                     inner.state = State::Demanded;
                     replace_waker(&mut inner.consumer_waker, context.waker());
                     (Poll::Pending, inner.producer_waker.take())
@@ -349,10 +258,7 @@ impl<T, E, P> Future for Take<'_, T, E, P> {
                     inner.state = State::Closed;
                     (Poll::Ready(Err(TakeError::Disconnected)), None)
                 }
-                State::Abandoned(item) => {
-                    inner.state = State::Abandoned(item);
-                    unreachable!("an abandoned consumer cannot be polled")
-                }
+                State::Abandoned => unreachable!("an abandoned consumer cannot be polled"),
             }
         };
         if matches!(output, Poll::Ready(Ok(None) | Err(_))) {
@@ -366,31 +272,6 @@ impl<T, E, P> Future for Take<'_, T, E, P> {
 impl<T, E, P> Drop for Take<'_, T, E, P> {
     fn drop(&mut self) {
         self.consumer.shared.inner.borrow_mut().consumer_waker.take();
-    }
-}
-
-/// A producer-side wait for consumer abandonment during transport I/O.
-pub(crate) struct Abandoned<'a, T, E, P> {
-    producer: &'a mut Producer<T, E, P>,
-}
-
-impl<T, E, P> Future for Abandoned<'_, T, E, P> {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut inner = self.producer.shared.inner.borrow_mut();
-        if matches!(inner.state, State::Abandoned(_)) {
-            Poll::Ready(())
-        } else {
-            replace_waker(&mut inner.producer_waker, context.waker());
-            Poll::Pending
-        }
-    }
-}
-
-impl<T, E, P> Drop for Abandoned<'_, T, E, P> {
-    fn drop(&mut self) {
-        self.producer.shared.inner.borrow_mut().producer_waker.take();
     }
 }
 
@@ -408,11 +289,10 @@ fn wake_one(waker: Option<Waker>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DemandError, OfferError, TakeError, channel};
+    use super::{Consumer, ConsumerState, Producer, TakeError, channel};
     use std::{
         cell::Cell,
-        future::Future,
-        pin::{Pin, pin},
+        pin::pin,
         rc::Rc,
         sync::{
             Arc,
@@ -421,176 +301,163 @@ mod tests {
         task::{Context, Poll, Wake, Waker},
     };
 
+    #[derive(Default)]
     struct CounterWake(AtomicUsize);
 
     impl Wake for CounterWake {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
 
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.fetch_add(1, Ordering::Relaxed);
+    /// Counts how often it was woken.
+    fn counter() -> (Arc<CounterWake>, Waker) {
+        let count = Arc::new(CounterWake::default());
+        (count.clone(), Waker::from(count))
+    }
+
+    fn woken(count: &CounterWake) -> usize {
+        count.0.swap(0, Ordering::Relaxed)
+    }
+
+    fn take<T, E>(consumer: &mut Consumer<T, E>, waker: &Waker) -> Poll<Result<Option<T>, TakeError<E>>> {
+        use std::future::Future;
+        pin!(consumer.take()).poll(&mut Context::from_waker(waker))
+    }
+
+    fn state<T, E>(producer: &mut Producer<T, E>, waker: &Waker) -> ConsumerState {
+        producer.poll_consumer(Some(&mut Context::from_waker(waker)))
+    }
+
+    #[test]
+    fn each_side_is_woken_once_for_each_change() {
+        let (mut producer, mut consumer) = channel::<_, ()>();
+        let ((produces, producing), (consumes, consuming)) = (counter(), counter());
+        assert_eq!(state(&mut producer, &producing), ConsumerState::Idle);
+        assert!(take(&mut consumer, &consuming).is_pending());
+        assert_eq!(woken(&produces), 1);
+        assert_eq!(state(&mut producer, &producing), ConsumerState::Waiting);
+        producer.deliver(1);
+        assert_eq!(woken(&produces), 0);
+        assert_eq!(state(&mut producer, &producing), ConsumerState::Offered);
+        assert_eq!(take(&mut consumer, &consuming), Poll::Ready(Ok(Some(1))));
+        assert_eq!(woken(&produces), 1);
+        assert_eq!(state(&mut producer, &producing), ConsumerState::Idle);
+        assert_eq!(woken(&consumes), 0);
+    }
+
+    #[test]
+    fn a_waiting_consumer_wakes_its_producer_only_when_it_starts_to_wait() {
+        use std::future::Future;
+        let (mut producer, mut consumer) = channel::<(), ()>();
+        let (produces, producing) = counter();
+        let mut waiting = pin!(consumer.take());
+        for poll in 0..3 {
+            assert_eq!(
+                state(&mut producer, &producing),
+                if poll == 0 {
+                    ConsumerState::Idle
+                } else {
+                    ConsumerState::Waiting
+                }
+            );
+            assert!(
+                waiting
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert_eq!(woken(&produces), usize::from(poll == 0));
         }
     }
 
-    fn counter_waker() -> (Arc<CounterWake>, Waker) {
-        let counter = Arc::new(CounterWake(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&counter));
-        (counter, waker)
-    }
-
-    fn poll<F: Future>(future: Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
-        future.poll(&mut Context::from_waker(waker))
-    }
-
     #[test]
-    fn demand_before_offer_wakes_and_transfers_one_item() {
-        let (mut producer, mut consumer) = channel::<usize, &'static str>();
-        let (producer_wakes, producer_waker) = counter_waker();
-        let (consumer_wakes, consumer_waker) = counter_waker();
-        let mut take = pin!(consumer.take());
-
-        {
-            let mut demand = pin!(producer.demand());
-            assert!(poll(demand.as_mut(), &producer_waker).is_pending());
-            assert!(poll(take.as_mut(), &consumer_waker).is_pending());
-            assert_eq!(producer_wakes.0.load(Ordering::Relaxed), 1);
-            assert_eq!(poll(demand.as_mut(), &producer_waker), Poll::Ready(Ok(())));
-        }
-
-        let mut offer = pin!(producer.offer(7));
-        assert!(poll(offer.as_mut(), &producer_waker).is_pending());
-        assert_eq!(consumer_wakes.0.load(Ordering::Relaxed), 1);
-        assert_eq!(poll(take.as_mut(), &consumer_waker), Poll::Ready(Ok(Some(7))));
-        assert_eq!(poll(offer.as_mut(), &producer_waker), Poll::Ready(Ok(())));
-    }
-
-    #[test]
-    fn offer_before_demand_waits_until_take() {
-        let (mut producer, mut consumer) = channel::<usize, ()>();
-        let (_, waker) = counter_waker();
-        let mut offer = pin!(producer.offer(11));
-
-        assert!(poll(offer.as_mut(), &waker).is_pending());
-        let mut take = pin!(consumer.take());
-        assert_eq!(poll(take.as_mut(), &waker), Poll::Ready(Ok(Some(11))));
-        assert_eq!(poll(offer.as_mut(), &waker), Poll::Ready(Ok(())));
-    }
-
-    #[test]
-    fn completion_and_failure_wake_waiting_consumer() {
-        let (producer, mut consumer) = channel::<(), &'static str>();
-        let (wakes, waker) = counter_waker();
-        let mut take = pin!(consumer.take());
-        assert!(poll(take.as_mut(), &waker).is_pending());
-        producer.close();
-        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-        assert_eq!(poll(take.as_mut(), &waker), Poll::Ready(Ok(None)));
-
-        let (producer, mut consumer) = channel::<(), &'static str>();
-        let mut take = pin!(consumer.take());
-        assert!(poll(take.as_mut(), &waker).is_pending());
-        producer.fail("broken");
-        assert_eq!(
-            poll(take.as_mut(), &waker),
-            Poll::Ready(Err(TakeError::Failed("broken")))
-        );
-    }
-
-    #[test]
-    fn consumer_abandonment_returns_the_offered_item() {
-        let (mut producer, consumer) = channel::<usize, ()>();
-        let (wakes, waker) = counter_waker();
-        let mut offer = pin!(producer.offer(19));
-        assert!(poll(offer.as_mut(), &waker).is_pending());
-
+    fn a_look_without_a_context_registers_nothing() {
+        let (mut producer, consumer) = channel::<(), ()>();
+        let (produces, producing) = counter();
+        assert_eq!(state(&mut producer, &producing), ConsumerState::Idle);
+        assert_eq!(producer.poll_consumer(None), ConsumerState::Idle);
         drop(consumer);
-        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            poll(offer.as_mut(), &waker),
-            Poll::Ready(Err(OfferError::Abandoned(19)))
-        );
+        assert_eq!(woken(&produces), 0);
+        assert_eq!(producer.poll_consumer(None), ConsumerState::Gone);
     }
 
     #[test]
-    fn abandonment_after_take_still_completes_the_offer() {
-        let (mut producer, mut consumer) = channel::<usize, ()>();
-        let (_, waker) = counter_waker();
-        let mut offer = pin!(producer.offer(23));
-        assert!(poll(offer.as_mut(), &waker).is_pending());
-        {
-            let mut take = pin!(consumer.take());
-            assert_eq!(poll(take.as_mut(), &waker), Poll::Ready(Ok(Some(23))));
+    fn items_can_come_before_anyone_asks() {
+        let (mut producer, mut consumer) = channel::<_, ()>();
+        producer.deliver("early");
+        assert_eq!(take(&mut consumer, Waker::noop()), Poll::Ready(Ok(Some("early"))));
+    }
+
+    #[test]
+    fn endings_reach_a_waiting_consumer_and_stay() {
+        use std::future::Future;
+        for ending in 0..3 {
+            let (producer, mut consumer) = channel::<(), _>();
+            let (consumes, consuming) = counter();
+            let mut cx = Context::from_waker(&consuming);
+            {
+                let mut waiting = pin!(consumer.take());
+                assert!(waiting.as_mut().poll(&mut cx).is_pending());
+                let expected = match ending {
+                    0 => {
+                        producer.close();
+                        Ok(None)
+                    }
+                    1 => {
+                        producer.fail("failed");
+                        Err(TakeError::Failed("failed"))
+                    }
+                    _ => {
+                        drop(producer);
+                        Err(TakeError::Disconnected)
+                    }
+                };
+                assert_eq!(woken(&consumes), 1);
+                assert_eq!(waiting.as_mut().poll(&mut cx), Poll::Ready(expected));
+            }
+            assert_eq!(take(&mut consumer, &consuming), Poll::Ready(Ok(None)));
         }
-
-        drop(consumer);
-        assert_eq!(poll(offer.as_mut(), &waker), Poll::Ready(Ok(())));
     }
 
     #[test]
-    fn cancellation_drops_an_offered_item_once_and_reopens_the_slot() {
-        struct Tracked(Rc<Cell<usize>>);
-        impl Drop for Tracked {
+    fn an_item_that_is_never_taken_is_dropped_once() {
+        struct Item(Rc<Cell<usize>>);
+        impl Drop for Item {
             fn drop(&mut self) {
                 self.0.set(self.0.get() + 1);
             }
         }
-
-        let drops = Rc::new(Cell::new(0));
-        let (mut producer, mut consumer) = channel::<Tracked, ()>();
-        let (_, waker) = counter_waker();
-        {
-            let mut offer = pin!(producer.offer(Tracked(Rc::clone(&drops))));
-            assert!(poll(offer.as_mut(), &waker).is_pending());
+        for producer_first in [false, true] {
+            let drops = Rc::new(Cell::new(0));
+            let (mut producer, consumer) = channel::<_, ()>();
+            let (produces, producing) = counter();
+            producer.deliver(Item(drops.clone()));
+            assert_eq!(state(&mut producer, &producing), ConsumerState::Offered);
+            if producer_first {
+                producer.fail(());
+                assert_eq!(drops.get(), 1);
+                drop(consumer);
+            } else {
+                drop(consumer);
+                assert_eq!((drops.get(), woken(&produces)), (1, 1));
+                assert!(producer.is_abandoned());
+                drop(producer);
+            }
+            assert_eq!(drops.get(), 1);
         }
-        assert_eq!(drops.get(), 1);
-
-        let mut take = pin!(consumer.take());
-        assert!(poll(take.as_mut(), &waker).is_pending());
     }
 
+    #[cfg(feature = "client")]
     #[test]
-    fn endpoint_drop_wakes_registered_opposite_waiters() {
-        let (mut producer, consumer) = channel::<(), ()>();
-        let (count, waker) = counter_waker();
-        let mut demand = pin!(producer.demand());
-        assert!(poll(demand.as_mut(), &waker).is_pending());
+    fn a_last_item_needs_nothing_more_from_its_producer() {
+        let (count, waker) = counter();
+        let (mut producer, mut consumer) = channel::<_, ()>();
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(producer.poll_consumer(Some(&mut cx)), ConsumerState::Idle);
+        producer.complete("last");
+        assert_eq!(take(&mut consumer, Waker::noop()), Poll::Ready(Ok(Some("last"))));
         drop(consumer);
-        assert!(count.0.load(Ordering::Relaxed) > 0);
-        assert_eq!(poll(demand.as_mut(), &waker), Poll::Ready(Err(DemandError::Abandoned)));
-
-        let (producer, mut consumer) = channel::<(), ()>();
-        let (count, waker) = counter_waker();
-        let mut take = pin!(consumer.take());
-        assert!(poll(take.as_mut(), &waker).is_pending());
-        drop(producer);
-        assert!(count.0.load(Ordering::Relaxed) > 0);
-        assert_eq!(poll(take.as_mut(), &waker), Poll::Ready(Err(TakeError::Disconnected)));
-    }
-
-    #[test]
-    fn changed_wakers_replace_old_registrations() {
-        let (mut producer, mut consumer) = channel::<usize, ()>();
-        let (old, old_waker) = counter_waker();
-        let (new, new_waker) = counter_waker();
-        let mut take = pin!(consumer.take());
-
-        assert!(poll(take.as_mut(), &old_waker).is_pending());
-        assert!(poll(take.as_mut(), &new_waker).is_pending());
-        let mut offer = pin!(producer.offer(1));
-        assert!(poll(offer.as_mut(), &new_waker).is_pending());
-
-        assert_eq!(old.0.load(Ordering::Relaxed), 0);
-        assert_eq!(new.0.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn abandoned_offer_errors_preserve_items() {
-        let (mut producer, consumer) = channel::<usize, ()>();
-        drop(consumer);
-        let (_, waker) = counter_waker();
-        let mut offer = pin!(producer.offer(3));
-
-        assert_eq!(poll(offer.as_mut(), &waker), Poll::Ready(Err(OfferError::Abandoned(3))));
+        assert_eq!(woken(&count), 0);
     }
 }

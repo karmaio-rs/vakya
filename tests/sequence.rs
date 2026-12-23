@@ -1,0 +1,256 @@
+//! What a server connection does while a step of an exchange has to wait.
+#![cfg(all(feature = "http1", feature = "server"))]
+mod support;
+
+use bytes::Bytes;
+use karmaio::{
+    buf::{BufResult, IoBuf},
+    io::{AsyncRead, AsyncWrite},
+    net::tcp::{TcpListener, TcpStream},
+};
+use std::{
+    cell::{Cell, RefCell},
+    convert::Infallible,
+    io,
+    net::SocketAddr,
+    pin::pin,
+    time::Duration,
+};
+use support::{
+    future::{pair, poll},
+    transport::{Gate, ObservedWriter, ReadStep, Reader, WriteStep, Writer},
+};
+use vakya::{
+    Request, Response,
+    body::{Body, BodyExt, Frame, Full, Incoming},
+    error::{Error, ErrorDetail, ErrorKind, TimeoutPhase},
+    server::conn::http1::Builder,
+    service::service_fn,
+};
+
+const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: test\r\n\r\n";
+
+fn requests(count: usize) -> Reader {
+    Reader::new([ReadStep::Data(REQUEST.repeat(count).into())])
+}
+
+/// A connected pair of sockets.
+async fn sockets() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let (client, server) = pair(TcpStream::connect(address), listener.accept()).await;
+    (client.unwrap(), server.unwrap().0)
+}
+
+#[test]
+fn an_interrupted_or_partial_write_continues_where_it_stopped() {
+    let interrupted = || WriteStep::Error(io::ErrorKind::Interrupted.into());
+    karmaio::Runtime::new().unwrap().block_on(async {
+        // One is copied behind its head, and the other is written from where it is.
+        for length in [100, 5000] {
+            let content = Bytes::from((0..length).map(|index| index as u8).collect::<Vec<_>>());
+            let service =
+                service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Full::new(content.clone()))));
+            let (writer, output) = ObservedWriter::with_steps([
+                interrupted(),
+                WriteStep::Limit(7),
+                interrupted(),
+                WriteStep::Limit(90),
+                interrupted(),
+            ]);
+            Builder::new()
+                .auto_date(false)
+                .serve_connection((requests(1), writer), service)
+                .run()
+                .await
+                .unwrap();
+            let mut expected = format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n").into_bytes();
+            expected.extend_from_slice(&content);
+            assert_eq!(*output.borrow(), expected, "{length}");
+        }
+    });
+}
+
+#[test]
+fn the_next_frame_is_produced_while_the_last_one_is_written() {
+    /// Counts how often it was asked for a frame. It has five.
+    struct Frames<'a>(&'a Cell<usize>);
+
+    impl Body for Frames<'_> {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        async fn next_frame(&mut self) -> Result<Option<Frame<Bytes>>, Infallible> {
+            self.0.set(self.0.get() + 1);
+            Ok((self.0.get() <= 5).then(|| Frame::data(Bytes::from_static(b"data"))))
+        }
+    }
+
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let asked = Cell::new(0);
+        let asked = &asked;
+        let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Frames(asked))));
+        let written = Gate::default();
+        let writer = Writer::new([WriteStep::Wait(written.clone())]);
+        let mut run = pin!(Builder::new().serve_connection((requests(1), writer), service).run());
+
+        // The second one waits, and there is no room for a third.
+        assert!(poll(run.as_mut()).is_pending());
+        assert_eq!(asked.get(), 2);
+        written.open();
+        run.await.unwrap();
+        assert_eq!(asked.get(), 6);
+    });
+}
+
+#[test]
+fn a_payload_comes_back_after_an_abort_in_the_middle_of_its_write() {
+    /// One large frame, which counts how often it comes back.
+    struct Lent<'a>(Option<Bytes>, &'a Cell<usize>);
+
+    impl Body for Lent<'_> {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        async fn next_frame(&mut self) -> Result<Option<Frame<Bytes>>, Infallible> {
+            Ok(self.0.take().map(Frame::data))
+        }
+
+        fn recycle(&mut self, data: Bytes) {
+            assert_eq!(data.len(), 5000);
+            self.1.set(self.1.get() + 1);
+        }
+    }
+
+    karmaio::Runtime::new().unwrap().block_on(async {
+        // The write that is in flight can still transfer some of it, or all.
+        for count in [10, usize::MAX] {
+            let recycled = Cell::new(0);
+            let recycled = &recycled;
+            let service = service_fn(async |_: Request<Incoming>| {
+                Ok::<_, Infallible>(Response::new(Lent(Some(vec![b'x'; 5000].into()), recycled)))
+            });
+            let settled = Gate::default();
+            let writer = Writer::new([WriteStep::Wait(settled.clone()), WriteStep::Limit(count)]);
+            let connection = Builder::new().serve_connection((requests(1), writer), service);
+            let control = connection.control();
+            let mut run = pin!(connection.run());
+            assert!(poll(run.as_mut()).is_pending());
+            control.abort();
+            assert!(poll(run.as_mut()).is_pending(), "the write has not settled");
+            assert_eq!(recycled.get(), 0);
+            settled.open();
+            assert_eq!(run.await.unwrap_err().kind(), ErrorKind::Canceled);
+            assert_eq!(recycled.get(), 1, "{count}");
+        }
+    });
+}
+
+#[test]
+fn a_request_that_has_arrived_waits_until_the_last_response_is_written() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let calls = Cell::new(0);
+        let service = service_fn(async |_: Request<Incoming>| {
+            calls.set(calls.get() + 1);
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"done"))))
+        });
+        let written = Gate::default();
+        let writer = Writer::new([WriteStep::Wait(written.clone())]);
+        let mut run = pin!(Builder::new().serve_connection((requests(2), writer), service).run());
+
+        // Something else can wake the connection meanwhile.
+        for _ in 0..3 {
+            assert!(poll(run.as_mut()).is_pending());
+            assert_eq!(calls.get(), 1);
+        }
+        written.open();
+        run.await.unwrap();
+        assert_eq!(calls.get(), 2);
+    });
+}
+
+#[test]
+fn requests_that_never_pause_leave_time_for_other_tasks() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let calls = Cell::new(0);
+        let service = service_fn(async |_: Request<Incoming>| {
+            calls.set(calls.get() + 1);
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"done"))))
+        });
+        let mut run = pin!(
+            Builder::new()
+                .serve_connection((requests(200), Writer::new([])), service)
+                .run()
+        );
+        // Nothing here ever waits, so only the connection itself can stop.
+        assert!(poll(run.as_mut()).is_pending());
+        assert!((1..50).contains(&calls.get()), "{} in one poll", calls.get());
+        run.await.unwrap();
+        assert_eq!(calls.get(), 200);
+    });
+}
+
+#[test]
+fn a_request_body_that_stops_arriving_times_out() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let (mut client, server) = sockets().await;
+        let seen = RefCell::new(None);
+        let service = service_fn(async |request: Request<Incoming>| {
+            let collected = request.into_body().collect(1024).await;
+            *seen.borrow_mut() = collected.err().map(|error| error.to_string());
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
+        });
+        let mut builder = Builder::new();
+        builder.body_progress_timeout(Some(Duration::from_millis(20)));
+        let run = builder.serve_connection(server, service).run();
+
+        let request = b"POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 10\r\n\r\nhalf".to_vec();
+        let (sent, served) = karmaio::time::timeout(Duration::from_secs(5), pair(client.write(request), run))
+            .await
+            .expect("the body times out");
+        sent.0.unwrap();
+        let error: Error = served.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Timeout);
+        assert_eq!(error.detail(), Some(ErrorDetail::Timeout(TimeoutPhase::BodyProgress)));
+    });
+}
+
+#[test]
+fn an_abort_cancels_a_shutdown_that_does_not_finish() {
+    /// Its shutdown waits for a peer that never sends anything, as that of a TLS
+    /// stream can.
+    struct Stuck(TcpStream);
+
+    impl AsyncWrite for Stuck {
+        async fn write<B: IoBuf>(&mut self, buffer: B) -> BufResult<usize, B> {
+            self.0.write(buffer).await
+        }
+
+        async fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) -> io::Result<()> {
+            self.0.read(vec![0; 1]).await.0.map(drop)
+        }
+    }
+
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let (_client, server) = sockets().await;
+        let service = service_fn(async |_: Request<Incoming>| {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"done"))))
+        });
+        let connection = Builder::new().serve_connection((requests(1), Stuck(server)), service);
+        let control = connection.control();
+        let abort = async {
+            karmaio::time::sleep(Duration::from_millis(20)).await;
+            control.abort();
+        };
+        let (_, served) = karmaio::time::timeout(Duration::from_secs(5), pair(abort, connection.run()))
+            .await
+            .expect("the shutdown is cancelled");
+        assert_eq!(served.unwrap_err().kind(), ErrorKind::Canceled);
+    });
+}

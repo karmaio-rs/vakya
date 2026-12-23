@@ -233,6 +233,7 @@ fn abandoning_an_unfinished_request_body_finishes_response_and_retires_connectio
         let (writer, bytes) = ObservedWriter::new();
         let input = reader(b"POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 40\r\n\r\nbody");
         Builder::new()
+            .unread_body_limit(0)
             .serve_connection((input, writer), service)
             .run()
             .await
@@ -549,7 +550,7 @@ fn http10_clients_receive_streamed_bodies_until_close() {
             } else {
                 b"GET / HTTP/1.0\r\n\r\n"
             };
-            let (result, wire) = serve(Builder::new().auto_date(false), wire, service).await;
+            let (result, wire) = serve(Builder::new().half_close(true).auto_date(false), wire, service).await;
             assert!(matches!(result.unwrap(), vakya::connection::ConnectionOutcome::Closed));
             assert!(wire.starts_with("HTTP/1.0 200 OK\r\n"));
             assert!(wire.ends_with("\r\n\r\nhello world"), "{wire}");
@@ -819,6 +820,7 @@ fn response_write_failure_settles_an_already_submitted_request_read() {
             Ok(Response::new(Empty::new()))
         });
         let complete = Gate::default();
+        let writable = Gate::default();
         let calls = Rc::new(Cell::new(0));
         let input = Counted {
             calls: calls.clone(),
@@ -831,7 +833,10 @@ fn response_write_failure_settles_an_already_submitted_request_read() {
                 ReadStep::Error(karmaio::runtime::operation_canceled()),
             ]),
         };
-        let writer = Writer::new([WriteStep::Error(io::Error::other("original write failure"))]);
+        let writer = Writer::new([
+            WriteStep::Wait(writable.clone()),
+            WriteStep::Error(io::Error::other("original write failure")),
+        ]);
         let connection = Builder::new().serve_connection((input, writer), service);
         let mut driver = pin!(connection.run());
         for _ in 0..10 {
@@ -841,6 +846,7 @@ fn response_write_failure_settles_an_already_submitted_request_read() {
             }
         }
         assert_eq!(calls.get(), 3);
+        writable.open();
         assert!(poll(driver.as_mut()).is_pending());
         complete.open();
         let error = driver.await.unwrap_err();
@@ -975,6 +981,51 @@ fn expired_idle_timeout_closes_the_connection_cleanly() {
     assert!(matches!(result.unwrap(), vakya::connection::ConnectionOutcome::Closed));
     assert_eq!(wire, "", "an idle close sends no response");
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn every_request_restarts_the_idle_timeout() {
+    use std::{
+        io::{Read, Write},
+        time::Duration,
+    };
+    const IDLE: Duration = Duration::from_millis(300);
+    let (result, wire) = serve_tcp(
+        |builder| {
+            builder.idle_timeout(Some(IDLE));
+        },
+        |mut stream| {
+            // Each pause is within the timeout, and together they exceed it.
+            const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+            let mut response = [0; RESPONSE.len()];
+            for _ in 0..3 {
+                std::thread::sleep(IDLE / 2);
+                stream.write_all(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n").unwrap();
+                stream.read_exact(&mut response).unwrap();
+                assert_eq!(response, RESPONSE);
+            }
+            read_to_end(stream)
+        },
+    );
+    assert!(matches!(result.unwrap(), vakya::connection::ConnectionOutcome::Closed));
+    assert_eq!(wire, "", "an idle close sends no response");
+}
+
+/// Futures that are passed by value are stored twice in the future that awaits
+/// them. This was once 13.8 KB, which every idle connection pays for.
+#[test]
+fn connections_are_small_enough_to_keep_many() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let listener = karmaio::net::tcp::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let service = service_fn(async |_: Request<Incoming>| {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"hello"))))
+        });
+        let connection = Builder::new().serve_connection(stream, service);
+        let size = std::mem::size_of_val(&connection);
+        assert!(size <= 4608, "{size} bytes");
+    });
 }
 
 #[test]

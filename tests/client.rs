@@ -162,6 +162,7 @@ fn forwarded_reason_phrase_is_written_by_the_server() {
         });
         let (downstream, bytes) = ObservedWriter::new();
         let server = ServerBuilder::new()
+            .half_close(true)
             .auto_date(false)
             .serve_connection(
                 (
@@ -1020,7 +1021,11 @@ fn upload_is_finished_only_after_its_last_flush() {
             submitted: submitted.clone(),
         };
         let (sender, driver) = Builder::new().handshake(answering(
-            reader(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+            // The unused second response keeps the peer's side open while idle.
+            Reader::new([
+                ReadStep::Data(Bytes::from_static(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")),
+                ReadStep::Data(Bytes::from_static(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")),
+            ]),
             writer,
         ));
         let pending = sender.start_request(request(Empty::new())).await.unwrap();

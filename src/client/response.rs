@@ -12,51 +12,41 @@ use crate::{
     error::{Error, ErrorDetail, ErrorKind},
     upgrade::{self, OnUpgrade, PendingUpgrade, UpgradeClaim, UpgradeState, UpgradeStorage},
 };
-use karmaio::{runtime::CancellationSource, sync::local::Notify};
+use karmaio::sync::local::Notify;
 use std::{
     cell::{Cell, RefCell},
     fmt,
-    future::poll_fn,
     rc::Rc,
-    task::{Poll, Waker},
-    time::{Duration, Instant},
+    task::{Context, Waker},
 };
 
+/// What a request and the driver of its connection tell each other.
 pub(crate) struct Control {
-    pub(crate) upload: CancellationSource,
-    pub(crate) exchange: CancellationSource,
+    wish: Cell<Wish>,
+    /// The driver, while it serves this request.
+    driver: RefCell<Option<Waker>>,
     pub(crate) upload_complete: Cell<bool>,
-    /// When the upload ended, whether or not it is complete.
-    upload_over: Cell<Option<Instant>>,
+    /// Whether the upload has ended, complete or not.
+    upload_over: Cell<bool>,
     upload_ended: Notify,
-    pub(crate) aborted: Cell<bool>,
-    /// Set once the final response head arrives.
-    pub(crate) answered: Cell<bool>,
-    continue_permission: Cell<Option<ContinuePermission>>,
-    continue_waker: RefCell<Option<Waker>>,
     upgrade: RefCell<UpgradeState>,
     pub(super) completion: RefCell<CompletionState>,
+}
+
+/// What the application wants to become of a request. It only gets shorter.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Wish {
+    #[default]
+    Finish,
+    /// Do not send the rest of the request.
+    StopUpload,
+    /// Nobody waits for the response any more.
+    Abandon,
 }
 
 impl UpgradeStorage for Control {
     fn upgrade_state(&self) -> &RefCell<UpgradeState> {
         &self.upgrade
-    }
-}
-
-/// Whether a request that expects 100 Continue may send its body.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ContinuePermission {
-    Granted,
-    /// The peer already answered without wanting the body.
-    Refused,
-}
-
-struct ContinueWait<'a>(&'a RefCell<Option<Waker>>);
-
-impl Drop for ContinueWait<'_> {
-    fn drop(&mut self) {
-        self.0.borrow_mut().take();
     }
 }
 
@@ -76,7 +66,7 @@ impl ActiveUpload {
 
 impl Drop for ActiveUpload {
     fn drop(&mut self) {
-        self.0.upload_over.set(Some(Instant::now()));
+        self.0.upload_over.set(true);
         self.0.upload_ended.notify_waiters();
     }
 }
@@ -89,50 +79,33 @@ pub struct UploadControl {
 }
 
 impl Control {
-    /// Settle the Continue permission. The first decision stands.
-    pub(crate) fn decide_continue(&self, permission: ContinuePermission) {
-        if self.continue_permission.get().is_none() {
-            self.continue_permission.set(Some(permission));
+    /// Reports what the application wants, and registers the driver for the next
+    /// change.
+    pub(crate) fn poll_wish(&self, cx: &mut Context<'_>) -> Wish {
+        let mut driver = self.driver.borrow_mut();
+        if driver.as_ref().is_none_or(|waker| !waker.will_wake(cx.waker())) {
+            *driver = Some(cx.waker().clone());
         }
-        let waker = self.continue_waker.borrow_mut().take();
-        if let Some(waker) = waker {
-            waker.wake();
+        self.wish.get()
+    }
+
+    fn wish(&self, wish: Wish) {
+        self.wish.set(wish);
+        let driver = self.driver.borrow_mut().take();
+        if let Some(driver) = driver {
+            driver.wake();
         }
     }
 
-    pub(crate) async fn wait_continue(&self) -> ContinuePermission {
-        let _guard = ContinueWait(&self.continue_waker);
-        poll_fn(|cx| {
-            if let Some(permission) = self.continue_permission.get() {
-                Poll::Ready(permission)
-            } else {
-                self.continue_waker.borrow_mut().replace(cx.waker().clone());
-                Poll::Pending
-            }
-        })
-        .await
-    }
-
-    /// Wait until the upload is over and return when it ended.
-    pub(crate) async fn upload_ended(&self) -> Instant {
+    /// Wait until the upload is over.
+    async fn upload_ended(&self) {
         loop {
             let ended = self.upload_ended.notified();
-            if let Some(ended) = self.upload_over.get() {
-                return ended;
+            if self.upload_over.get() {
+                return;
             }
             ended.await;
         }
-    }
-
-    /// The deadline for the final response head, once the upload is over.
-    /// A timeout too large to represent as a deadline never elapses.
-    pub(crate) fn head_deadline(&self, timeout: Option<Duration>) -> Option<Instant> {
-        self.upload_over.get()?.checked_add(timeout?)
-    }
-
-    pub(crate) fn cancel(&self) {
-        self.exchange.cancel();
-        self.upload.cancel();
     }
 }
 
@@ -140,10 +113,13 @@ impl UploadControl {
     /// Cancel an unfinished upload and retire its HTTP/1 connection after the
     /// response is settled. This requests cancellation; the driver must keep
     /// running to recover submitted buffers. Completed uploads are unaffected.
+    ///
+    /// Many servers respond only to a complete request, so drop the
+    /// [`PendingResponse`] as well unless a response is still expected. If not
+    /// even the head was sent, the request fails with `Canceled`.
     pub fn abort(&self) {
-        if !self.inner.upload_complete.get() {
-            self.inner.aborted.set(true);
-            self.inner.upload.cancel();
+        if !self.inner.upload_complete.get() && self.inner.wish.get() == Wish::Finish {
+            self.inner.wish(Wish::StopUpload);
         }
     }
 
@@ -290,7 +266,7 @@ impl<B> PendingResponse<B> {
 impl<B> Drop for PendingResponse<B> {
     fn drop(&mut self) {
         if !self.delivered {
-            self.control.inner.cancel();
+            self.control.inner.wish(Wish::Abandon);
         }
     }
 }
@@ -306,15 +282,11 @@ type Channel<B> = (
 pub(crate) fn channel<B>() -> Channel<B> {
     let (sender, receiver) = pipe::channel();
     let control = Rc::new(Control {
-        upload: CancellationSource::new(),
-        exchange: CancellationSource::new(),
+        wish: Cell::default(),
+        driver: RefCell::new(None),
         upload_complete: Cell::new(false),
-        upload_over: Cell::new(None),
+        upload_over: Cell::new(false),
         upload_ended: Notify::new(),
-        aborted: Cell::new(false),
-        answered: Cell::new(false),
-        continue_permission: Cell::new(None),
-        continue_waker: RefCell::new(None),
         upgrade: RefCell::new(UpgradeState::default()),
         completion: RefCell::new(CompletionState::default()),
     });

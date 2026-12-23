@@ -177,6 +177,15 @@ impl BodyDecoder {
         )
     }
 
+    /// The payload bytes still to come, if the head declared a length.
+    pub(super) fn remaining(&self) -> Option<u64> {
+        match self.state {
+            DecoderState::Fixed { remaining } => Some(remaining),
+            DecoderState::Empty | DecoderState::Done => Some(0),
+            DecoderState::Chunked(_) | DecoderState::UntilEof | DecoderState::Failed(_) => None,
+        }
+    }
+
     /// Consume only the reported prefix before calling again. Payload ranges
     /// refer to this input and must be transferred or copied before its storage
     /// is reused. EOF applies after all supplied bytes, so a final data range can

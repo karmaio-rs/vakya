@@ -1,5 +1,5 @@
 //! Controls and outcomes of a caller-driven HTTP connection.
-use crate::error::{Error, ErrorDetail, ErrorKind, TimeoutPhase};
+use crate::error::Error;
 use crate::upgrade::{UpgradeKind, Upgraded};
 use std::{fmt, future::Future, pin::Pin};
 
@@ -188,13 +188,15 @@ struct ControlState {
     /// before checking `shutdown`, so a transition between the check and the
     /// wait is not lost.
     changed: karmaio::sync::local::Notify,
+    /// The driver, while it waits. It checks `shutdown` on every poll.
+    driver: std::cell::RefCell<Option<std::task::Waker>>,
 }
 
 /// Control handles request monotonic shutdown transitions. The driver escalates
 /// an expired graceful deadline to Aborted and stops admission on release.
 /// This state requests work; only the retained driver future certifies settlement.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum Shutdown {
+pub(crate) enum Shutdown {
     #[default]
     Running,
     Graceful {
@@ -233,6 +235,7 @@ impl ConnectionControl {
         self.shared.recover_transport.set(true);
     }
 
+    #[inline]
     pub(crate) fn recovering(&self) -> bool {
         self.shared.recover_transport.get()
     }
@@ -272,8 +275,50 @@ impl ConnectionControl {
 
     fn wake(&self) {
         self.shared.changed.notify_waiters();
+        let driver = self.shared.driver.borrow_mut().take();
+        if let Some(driver) = driver {
+            driver.wake();
+        }
     }
 
+    /// Marks the connection as driven until the returned guard is dropped.
+    pub(crate) fn start(&self) -> Driving<'_> {
+        self.shared.trace.lifecycle("driver started");
+        Driving(self)
+    }
+
+    /// Reports what was asked of the connection, and registers its driver for
+    /// the next request.
+    #[inline]
+    pub(crate) fn poll_shutdown(&self, cx: &mut std::task::Context<'_>) -> Shutdown {
+        let mut driver = self.shared.driver.borrow_mut();
+        if driver.as_ref().is_none_or(|waker| !waker.will_wake(cx.waker())) {
+            *driver = Some(cx.waker().clone());
+        }
+        self.shared.shutdown.get()
+    }
+
+    /// Turns a graceful shutdown whose deadline has passed into an abort.
+    #[inline]
+    pub(crate) fn aborted(&self) -> bool {
+        self.shared.shutdown.get() == Shutdown::Aborted
+    }
+
+    pub(crate) fn expire(&self) {
+        self.shared.trace.lifecycle("canceling retained operations");
+        self.shared.shutdown.set(Shutdown::Aborted);
+        self.wake();
+    }
+
+    /// Records how the driver ended.
+    pub(crate) fn settled<T>(&self, result: &Result<T, Error>) {
+        match result {
+            Ok(_) => self.shared.trace.lifecycle("driver settled"),
+            Err(error) => self.shared.trace.failure(error.kind()),
+        }
+    }
+
+    #[inline]
     pub(crate) fn stopping(&self) -> bool {
         self.shared.shutdown.get() != Shutdown::Running
     }
@@ -286,96 +331,23 @@ impl ConnectionControl {
         self.shared.changed.notified()
     }
 
-    #[cfg(feature = "server")]
-    pub(crate) async fn stopped(&self) {
-        loop {
-            let changed = self.shared.changed.notified();
-            if self.stopping() {
-                return;
-            }
-            changed.await;
-        }
-    }
-
-    async fn abort_requested(&self) -> ErrorKind {
-        use crate::future::{Race, race};
-        loop {
-            let changed = std::pin::pin!(self.shared.changed.notified());
-            let deadline = match self.shared.shutdown.get() {
-                Shutdown::Aborted => return ErrorKind::Canceled,
-                Shutdown::Graceful {
-                    deadline: Some(deadline),
-                } => deadline,
-                Shutdown::Running | Shutdown::Graceful { deadline: None } => {
-                    changed.await;
-                    continue;
-                }
-            };
-            // A transition wins a simultaneous deadline: an abort or an
-            // earlier deadline is re-read before escalating.
-            let timer = std::pin::pin!(karmaio::time::sleep_until(deadline));
-            if let Race::Second(()) = race(changed, timer).await {
-                self.shared.shutdown.set(Shutdown::Aborted);
-                self.wake();
-                return ErrorKind::Timeout;
-            }
-        }
-    }
-
     pub(crate) fn instrument<F: std::future::Future>(
         &self,
         future: F,
     ) -> impl std::future::Future<Output = F::Output> + use<F> {
         self.shared.trace.instrument(future)
     }
+}
 
-    pub(crate) async fn drive<F, T>(
-        &self,
-        source: &karmaio::runtime::CancellationSource,
-        future: std::pin::Pin<&mut F>,
-    ) -> Result<T, Error>
-    where
-        F: std::future::Future<Output = Result<T, Error>>,
-    {
-        use crate::future::{Race, race};
-        struct Guard<'a>(&'a ConnectionControl);
+/// Stops admission once the driver is gone, however it ended.
+pub(crate) struct Driving<'a>(&'a ConnectionControl);
 
-        impl Drop for Guard<'_> {
-            fn drop(&mut self) {
-                self.0.shared.shutdown.set(self.0.shared.shutdown.get().graceful(None));
-                self.0.wake();
-                self.0.shared.trace.lifecycle("driver released");
-            }
-        }
-
-        let _guard = Guard(self);
-
-        self.shared.trace.lifecycle("driver started");
-        let mut future = std::pin::pin!(future);
-        let mut abort = std::pin::pin!(self.abort_requested());
-
-        let result = match race(abort.as_mut(), future.as_mut()).await {
-            Race::Second(result) => result,
-            Race::First(kind) => {
-                self.shared.trace.lifecycle("canceling retained operations");
-                source.cancel();
-                let result = future.await;
-                match result {
-                    Err(error) if !error.is_canceled() => Err(error),
-                    _ => Err(Error::new(kind, "connection shutdown requested").classified(
-                        (kind == ErrorKind::Timeout).then_some(ErrorDetail::Timeout(TimeoutPhase::Shutdown)),
-                    )),
-                }
-            }
-        };
-
-        if let Err(error) = &result {
-            self.shared.trace.failure(error.kind());
-        } else {
-            self.shared.trace.lifecycle("driver settled");
-        }
-
-        result
+impl Drop for Driving<'_> {
+    fn drop(&mut self) {
+        let control = self.0;
+        control.shared.shutdown.set(control.shared.shutdown.get().graceful(None));
+        control.wake();
+        control.shared.trace.lifecycle("driver released");
     }
 }
 

@@ -8,7 +8,7 @@ use std::{
     cell::{Cell, RefCell},
     future::poll_fn,
     rc::Rc,
-    task::{Poll, Waker},
+    task::{Context, Poll, Waker},
 };
 
 /// Request-local controls, separate from the incoming body's lifetime.
@@ -174,15 +174,13 @@ impl RequestControl {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Shared {
     close: Cell<bool>,
     admission: Cell<Admission>,
-    automatic_continue: Cell<AutomaticContinue>,
     command: RefCell<CommandState>,
     application: RefCell<Option<Waker>>,
     writer: RefCell<Option<Waker>>,
-    receiver: RefCell<Option<Waker>>,
     upgrade: RefCell<UpgradeState>,
 }
 
@@ -194,24 +192,17 @@ impl UpgradeStorage for Shared {
 
 // The service may queue commands while Open. The service-call coordinator
 // selects FinalSelected; only dropping the driver endpoint enters Closed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Admission {
+    #[default]
     Open,
     FinalSelected,
     Closed,
 }
 
-// Receive demand requests Continue once; the writer completes it after flush.
-// Final selection releases demand without pretending a Continue was written.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AutomaticContinue {
-    Idle,
-    Requested,
-    Complete,
-}
-
-#[derive(Debug)]
+#[derive(Debug, Default)]
 enum CommandState {
+    #[default]
     Idle,
     Queued(Response<()>),
     Writing,
@@ -236,22 +227,17 @@ impl Drop for SendGuard<'_> {
 pub(crate) struct InformationalReceiver {
     shared: Rc<Shared>,
 }
-pub(crate) enum Command {
-    Continue,
-    Application(Response<()>),
-}
+/// The storage behind the controls of a request, which a connection uses again
+/// for its next request unless the application still holds a control.
+#[derive(Default)]
+pub(crate) struct ControlStorage(Rc<Shared>);
 
-pub(crate) fn channel() -> (RequestContext, InformationalReceiver, PendingUpgrade) {
-    let shared = Rc::new(Shared {
-        close: Cell::new(false),
-        admission: Cell::new(Admission::Open),
-        automatic_continue: Cell::new(AutomaticContinue::Idle),
-        command: RefCell::new(CommandState::Idle),
-        application: RefCell::new(None),
-        writer: RefCell::new(None),
-        receiver: RefCell::new(None),
-        upgrade: RefCell::new(UpgradeState::default()),
-    });
+pub(crate) fn channel(storage: &mut ControlStorage) -> (RequestContext, InformationalReceiver, PendingUpgrade) {
+    match Rc::get_mut(&mut storage.0) {
+        Some(shared) => *shared = Shared::default(),
+        None => *storage = ControlStorage::default(),
+    }
+    let shared = Rc::clone(&storage.0);
     let (upgrade, upgrade_slot) = upgrade::channel(shared.clone());
     (
         RequestContext {
@@ -264,12 +250,14 @@ pub(crate) fn channel() -> (RequestContext, InformationalReceiver, PendingUpgrad
 }
 
 impl InformationalReceiver {
+    #[inline]
     pub(crate) fn close_flag(&self) -> &Cell<bool> {
         &self.shared.close
     }
 
-    /// Stop admission of new heads, reject any unstarted command, and release
-    /// Continue demand. A head already being written must still be settled.
+    /// Stop admission of new heads and reject any unstarted command. A head
+    /// already being written must still be settled.
+    #[inline]
     pub(crate) fn select_final(&self) {
         if self.shared.admission.get() == Admission::Open {
             self.shared.admission.set(Admission::FinalSelected);
@@ -281,54 +269,24 @@ impl InformationalReceiver {
             }
         }
         wake(&self.shared.application);
-        wake(&self.shared.writer);
-        wake(&self.shared.receiver);
     }
 
-    pub(crate) async fn continue_permission(&self) -> Result<(), Error> {
-        if self.shared.automatic_continue.get() == AutomaticContinue::Idle {
-            self.shared.automatic_continue.set(AutomaticContinue::Requested);
+    /// Takes a head that the application wants to send, and registers `cx` for
+    /// the next one. Acknowledge it with [`Self::complete`].
+    #[inline]
+    pub(crate) fn poll_command(&self, cx: &mut Context<'_>) -> Option<Response<()>> {
+        let mut state = self.shared.command.borrow_mut();
+        if matches!(*state, CommandState::Queued(_)) {
+            let CommandState::Queued(response) = std::mem::replace(&mut *state, CommandState::Writing) else {
+                unreachable!()
+            };
+            return Some(response);
         }
-        wake(&self.shared.writer);
-        poll_fn(|cx| {
-            if self.shared.admission.get() == Admission::Closed {
-                return Poll::Ready(Err(closed()));
-            }
-            if self.shared.admission.get() == Admission::FinalSelected
-                || self.shared.automatic_continue.get() == AutomaticContinue::Complete
-            {
-                return Poll::Ready(Ok(()));
-            }
-            self.shared.receiver.borrow_mut().replace(cx.waker().clone());
-            Poll::Pending
-        })
-        .await
-    }
-
-    pub(crate) fn continued(&self) {
-        self.shared.automatic_continue.set(AutomaticContinue::Complete);
-        wake(&self.shared.receiver);
-    }
-
-    pub(crate) async fn next(&self) -> Option<Command> {
-        poll_fn(|cx| {
-            if self.shared.admission.get() != Admission::Open {
-                return Poll::Ready(None);
-            }
-            if self.shared.automatic_continue.get() == AutomaticContinue::Requested {
-                return Poll::Ready(Some(Command::Continue));
-            }
-            let mut state = self.shared.command.borrow_mut();
-            if matches!(*state, CommandState::Queued(_)) {
-                let CommandState::Queued(response) = std::mem::replace(&mut *state, CommandState::Writing) else {
-                    unreachable!()
-                };
-                return Poll::Ready(Some(Command::Application(response)));
-            }
-            self.shared.writer.borrow_mut().replace(cx.waker().clone());
-            Poll::Pending
-        })
-        .await
+        let mut writer = self.shared.writer.borrow_mut();
+        if writer.as_ref().is_none_or(|waker| !waker.will_wake(cx.waker())) {
+            *writer = Some(cx.waker().clone());
+        }
+        None
     }
 
     pub(crate) fn complete(&self, result: Result<(), Error>) {
@@ -348,7 +306,6 @@ impl Drop for InformationalReceiver {
     fn drop(&mut self) {
         self.shared.admission.set(Admission::Closed);
         wake(&self.shared.application);
-        wake(&self.shared.receiver);
     }
 }
 fn wake(slot: &RefCell<Option<Waker>>) {
@@ -381,46 +338,48 @@ mod tests {
 
     #[test]
     fn upgrade_endpoints_share_the_existing_server_context_allocation() {
-        let (context, receiver, upgrade) = channel();
+        let (context, receiver, upgrade) = channel(&mut ControlStorage::default());
         assert!(upgrade.uses_storage(context.control.shared.as_ref()));
         assert!(Rc::ptr_eq(&context.control.shared, &receiver.shared));
     }
 
     #[test]
-    fn continue_completion_is_not_reset_by_repeated_demand() {
-        let (_, receiver, _upgrade) = channel();
-        {
-            let mut permission = pin!(receiver.continue_permission());
-            assert!(poll(permission.as_mut()).is_pending());
-            let mut command = pin!(receiver.next());
-            assert!(matches!(poll(command.as_mut()), Poll::Ready(Some(Command::Continue))));
-            receiver.continued();
-            assert!(matches!(poll(permission.as_mut()), Poll::Ready(Ok(()))));
-        }
-        let mut permission = pin!(receiver.continue_permission());
-        assert!(matches!(poll(permission.as_mut()), Poll::Ready(Ok(()))));
-        let mut command = pin!(receiver.next());
-        assert!(poll(command.as_mut()).is_pending());
-        assert_eq!(receiver.shared.automatic_continue.get(), AutomaticContinue::Complete);
+    fn storage_is_used_again_unless_a_control_is_still_held() {
+        let mut storage = ControlStorage::default();
+        let (context, receiver, upgrade) = channel(&mut storage);
+        let first = Rc::as_ptr(&receiver.shared);
+        context.close_connection();
+        drop((receiver, upgrade));
+        let held = context;
+
+        let (context, receiver, upgrade) = channel(&mut storage);
+        let second = Rc::as_ptr(&receiver.shared);
+        assert_ne!(first, second);
+        assert!(!receiver.close_flag().get());
+        assert!(held.control.shared.close.get());
+        context.close_connection();
+        drop((context, receiver, upgrade));
+
+        let (_context, receiver, _upgrade) = channel(&mut storage);
+        assert_eq!(second, Rc::as_ptr(&receiver.shared));
+        assert!(!receiver.close_flag().get());
+        assert_eq!(receiver.shared.admission.get(), Admission::Open);
+    }
+
+    fn next(receiver: &InformationalReceiver) -> Option<Response<()>> {
+        receiver.poll_command(&mut Context::from_waker(Waker::noop()))
     }
 
     #[test]
-    fn final_selection_releases_continue_without_claiming_it_was_written() {
-        let (mut context, receiver, _upgrade) = channel();
-        {
-            let mut permission = pin!(receiver.continue_permission());
-            assert!(poll(permission.as_mut()).is_pending());
-            receiver.select_final();
-            receiver.select_final();
-            assert!(matches!(poll(permission.as_mut()), Poll::Ready(Ok(()))));
-            assert_eq!(receiver.shared.automatic_continue.get(), AutomaticContinue::Requested);
-            let mut command = pin!(receiver.next());
-            assert!(matches!(poll(command.as_mut()), Poll::Ready(None)));
-        }
+    fn sends_after_the_final_response_or_the_driver_fail() {
+        let (mut context, receiver, _upgrade) = channel(&mut ControlStorage::default());
+        receiver.select_final();
+        receiver.select_final();
         {
             let mut send = pin!(context.send_informational(head()));
             assert!(matches!(poll(send.as_mut()), Poll::Ready(Err(error)) if error.kind() == ErrorKind::LocalMessage));
         }
+        assert!(next(&receiver).is_none());
         drop(receiver);
         assert_eq!(context.control.shared.admission.get(), Admission::Closed);
         let mut send = pin!(context.send_informational(head()));
@@ -429,23 +388,16 @@ mod tests {
 
     #[test]
     fn canceled_commands_release_queue_but_retain_in_flight_writes() {
-        let (mut context, receiver, _upgrade) = channel();
+        let (mut context, receiver, _upgrade) = channel(&mut ControlStorage::default());
         {
             let mut send = pin!(context.send_informational(head()));
             assert!(poll(send.as_mut()).is_pending());
         }
-        {
-            let mut next = pin!(receiver.next());
-            assert!(poll(next.as_mut()).is_pending());
-        }
+        assert!(next(&receiver).is_none());
         {
             let mut send = pin!(context.send_informational(head()));
             assert!(poll(send.as_mut()).is_pending());
-            let mut next = pin!(receiver.next());
-            assert!(matches!(
-                poll(next.as_mut()),
-                Poll::Ready(Some(Command::Application(_)))
-            ));
+            assert_eq!(next(&receiver).unwrap().status(), 103);
         }
         {
             let mut send = pin!(context.send_informational(head()));
@@ -460,7 +412,7 @@ mod tests {
             receiver.select_final();
             assert!(matches!(poll(send.as_mut()), Poll::Ready(Err(error)) if error.kind()==ErrorKind::LocalMessage));
         }
-        let (mut context, receiver, _upgrade) = channel();
+        let (mut context, receiver, _upgrade) = channel(&mut ControlStorage::default());
         let mut send = pin!(context.send_informational(head()));
         assert!(poll(send.as_mut()).is_pending());
         drop(receiver);

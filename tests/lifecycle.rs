@@ -67,7 +67,7 @@ fn abort_terminates_pending_service_and_closes_reservations() {
             gate.wait().await;
             Ok::<_, Infallible>(Response::new(Empty::new()))
         });
-        let connection = Server::new().serve_connection(
+        let connection = Server::new().half_close(true).serve_connection(
             (reader(b"GET / HTTP/1.1\r\nhost: example\r\n\r\n"), Writer::new([])),
             service,
         );
@@ -94,7 +94,7 @@ fn graceful_deadline_escalates_while_service_waits() {
             std::future::pending::<()>().await;
             Ok::<_, Infallible>(Response::new(Empty::new()))
         });
-        let connection = Server::new().serve_connection(
+        let connection = Server::new().half_close(true).serve_connection(
             (reader(b"GET / HTTP/1.1\r\nhost: example\r\n\r\n"), Writer::new([])),
             service,
         );
@@ -120,7 +120,9 @@ fn write_progress_timeout_excludes_waiting_for_application_frames() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Waiting)));
         let mut builder = Server::new();
-        builder.write_progress_timeout(Some(std::time::Duration::from_millis(2)));
+        builder
+            .half_close(true)
+            .write_progress_timeout(Some(std::time::Duration::from_millis(2)));
         let connection = builder.serve_connection(
             (reader(b"GET / HTTP/1.1\r\nhost: example\r\n\r\n"), Writer::new([])),
             service,
@@ -221,6 +223,8 @@ fn tcp_head_and_demanded_body_timeouts_cancel_real_reads() {
 
 #[test]
 fn write_timeout_recovers_payload_before_recycling() {
+    // Too large to be copied behind the head, so the write owns the payload.
+    const PAYLOAD: &[u8] = &[b'x'; 4096];
     struct One {
         data: Option<Bytes>,
         recycled: Rc<Cell<usize>>,
@@ -232,7 +236,7 @@ fn write_timeout_recovers_payload_before_recycling() {
             Ok(self.data.take().map(Frame::data))
         }
         fn size_hint(&self) -> SizeHint {
-            SizeHint::with_exact(1)
+            SizeHint::with_exact(PAYLOAD.len() as u64)
         }
         fn trailer_hint(&self) -> TrailerHint {
             TrailerHint::None
@@ -267,7 +271,7 @@ fn write_timeout_recovers_payload_before_recycling() {
         let gate = Gate::default();
         let service = service_fn(async |_: Request<Incoming>| {
             Ok::<_, Infallible>(Response::new(One {
-                data: Some(Bytes::from_static(b"x")),
+                data: Some(Bytes::from_static(PAYLOAD)),
                 recycled: recycled.clone(),
             }))
         });
@@ -398,7 +402,7 @@ impl AsyncWrite for ShutdownGate {
 }
 
 #[test]
-fn normal_server_closure_settles_idle_read_then_shuts_down_once() {
+fn normal_server_closure_shuts_down_once_and_settles_an_idle_read() {
     karmaio::Runtime::new().unwrap().block_on(async {
         for mode in ["before", "active", "idle", "eof", "close"] {
             let read_done = Gate::default();
@@ -440,11 +444,17 @@ fn normal_server_closure_settles_idle_read_then_shuts_down_once() {
             let mut run = pin!(connection.run());
             assert!(poll(run.as_mut()).is_pending(), "{mode}");
             if mode == "idle" {
+                // Canceling the read of a TLS stream would fail its writer too, so
+                // the closure is announced first.
                 control.graceful_shutdown();
                 assert!(poll(run.as_mut()).is_pending());
-                assert_eq!(calls.get(), 0, "shutdown preceded read settlement");
+                assert_eq!(calls.get(), 1);
+                complete.open();
+                assert!(poll(run.as_mut()).is_pending(), "the read has not settled");
                 read_done.open();
-                assert!(poll(run.as_mut()).is_pending());
+                assert!(matches!(run.await.unwrap(), ConnectionOutcome::Closed));
+                assert_eq!(calls.get(), 1);
+                continue;
             }
             assert_eq!(calls.get(), 1, "{mode}");
             assert!(poll(run.as_mut()).is_pending());
@@ -618,7 +628,7 @@ fn both_roles_flush_heads_and_streamed_data_before_production_finishes() {
                 sent: false,
             }))
         });
-        let connection = Server::new().serve_connection(
+        let connection = Server::new().half_close(true).serve_connection(
             (
                 reader(b"GET / HTTP/1.1\r\nhost: example\r\n\r\n"),
                 Buffered {

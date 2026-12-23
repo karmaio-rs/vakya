@@ -127,9 +127,7 @@ impl GracefulShutdown {
     /// Creates an empty group that has not begun shutting down.
     #[inline]
     pub fn new() -> Self {
-        Self {
-            group: Rc::default(),
-        }
+        Self { group: Rc::default() }
     }
 
     /// Returns a handle that can watch connections from other local tasks.
@@ -224,9 +222,9 @@ impl fmt::Debug for Watcher {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::Shutdown, *};
     use crate::error::ErrorKind;
-    use std::time::Duration;
+    use std::{future::poll_fn, task::Poll, time::Duration};
 
     type Outcome = Result<ConnectionOutcome<(), ()>, Error>;
 
@@ -235,23 +233,20 @@ mod tests {
         let control = ConnectionControl::new("test");
         let driver = control.clone();
         let future = async move {
-            let source = karmaio::runtime::CancellationSource::new();
-            let token = source.token();
-            let work = async {
-                loop {
-                    let changed = driver.shared.changed.notified();
-                    if driver.stopping() {
-                        break;
-                    }
-                    changed.await;
-                }
-                // Like transport I/O, the remaining work observes connection cancellation.
-                match crate::future::cancellable_wait(karmaio::time::sleep(work), Some(token)).await {
-                    Some(()) => Ok(ConnectionOutcome::Closed),
-                    None => Err(Error::new(ErrorKind::Canceled, "test work canceled")),
-                }
-            };
-            driver.drive(&source, std::pin::pin!(work)).await
+            let _driving = driver.start();
+            let deadline = poll_fn(|cx| match driver.poll_shutdown(cx) {
+                Shutdown::Graceful { deadline } => Poll::Ready(deadline),
+                Shutdown::Running | Shutdown::Aborted => Poll::Pending,
+            })
+            .await;
+            let work = karmaio::time::sleep(work);
+            match deadline {
+                Some(deadline) => karmaio::time::timeout_at(deadline, work)
+                    .await
+                    .map_err(|_| Error::new(ErrorKind::Timeout, "test work took too long"))?,
+                None => work.await,
+            }
+            Ok(ConnectionOutcome::Closed)
         };
         Connection::new(future, control)
     }

@@ -1,18 +1,10 @@
 use super::{
     Persistence, UpgradeKind,
-    head::{ResponseHead, ValidatedRequestHead, ValidatedResponseHead},
+    head::{RequestSemantics, ResponseHead, ResponseSemantics, ValidatedResponseHead},
     upgrade_protocols_match,
 };
 use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind};
-use http::{HeaderValue, Method, header::UPGRADE};
-
-/// Successful terminal results returned by already-settled directional activities.
-/// Retirement includes abandonment and explicit upload abort, never pending I/O.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ActivityEnd {
-    Complete,
-    Retired,
-}
+use http::{HeaderMap, HeaderValue, Method, header::UPGRADE};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ResponsePhase {
@@ -35,12 +27,10 @@ pub(super) enum Outcome {
     Handoff(UpgradeKind),
 }
 
-/// Message policy for one exchange, independent of directional activity lifetime.
+/// What the heads of one exchange say about its connection.
 ///
-/// Heads select policy; they do not assert I/O completion. The driver retains and
-/// awaits both activities, including producer terminal checks and canceled owned
-/// operations, before consuming this policy in `finish`. Originating failures
-/// remain driver errors. No transport, body allocation, or scheduling lives here.
+/// Heads select policy; they do not assert that a message is complete. The cores
+/// know that, and ask for the [`outcome`](Self::outcome) only then.
 #[derive(Debug)]
 pub(super) struct ExchangePolicy {
     phase: ResponsePhase,
@@ -53,14 +43,19 @@ pub(super) struct ExchangePolicy {
 }
 
 impl ExchangePolicy {
-    pub(super) fn new(request: &ValidatedRequestHead, max_informational: usize) -> Self {
+    pub(super) fn new(
+        method: &Method,
+        headers: &HeaderMap,
+        semantics: &RequestSemantics,
+        max_informational: usize,
+    ) -> Self {
         Self {
             phase: ResponsePhase::AwaitingHead,
-            persistence: request.persistence,
-            method: request.head.method.clone(),
-            upgrade: request.upgrade,
-            offered_protocols: if request.upgrade == Some(UpgradeKind::Protocol) {
-                request.head.headers.get_all(UPGRADE).iter().cloned().collect()
+            persistence: semantics.persistence,
+            method: method.clone(),
+            upgrade: semantics.upgrade,
+            offered_protocols: if semantics.upgrade == Some(UpgradeKind::Protocol) {
+                headers.get_all(UPGRADE).iter().cloned().collect()
             } else {
                 Vec::new()
             },
@@ -127,12 +122,12 @@ impl ExchangePolicy {
     }
 
     /// Validate the server's chosen transition before committing any bytes.
-    pub(super) fn sent_response(&mut self, head: &ValidatedResponseHead) -> Result<(), Error> {
-        if let Some(upgrade) = head.upgrade {
+    pub(super) fn sent_response(&mut self, semantics: &ResponseSemantics, headers: &HeaderMap) -> Result<(), Error> {
+        if let Some(upgrade) = semantics.upgrade {
             if self.phase != ResponsePhase::AwaitingHead
                 || self.upgrade != Some(upgrade)
                 || (upgrade == UpgradeKind::Protocol
-                    && !upgrade_protocols_match(&self.offered_protocols, &head.head.headers))
+                    && !upgrade_protocols_match(&self.offered_protocols, headers))
             {
                 return Err(Error::new(
                     ErrorKind::Upgrade,
@@ -144,7 +139,7 @@ impl ExchangePolicy {
 
             Ok(())
         } else {
-            self.sent_final(head.persistence)
+            self.sent_final(semantics.persistence)
         }
     }
 
@@ -154,26 +149,24 @@ impl ExchangePolicy {
         self.persistence == Persistence::Close
     }
 
+    /// Whether the request offers to transfer the transport.
+    #[cfg(feature = "server")]
+    pub(super) fn offers_upgrade(&self) -> bool {
+        self.upgrade.is_some()
+    }
+
     /// Prevent reuse without pretending that outstanding work has completed.
     pub(super) fn close_after_exchange(&mut self) {
         self.persistence = Persistence::Close;
     }
 
-    /// Compose terminal activity results exactly once. The driver must await
-    /// both directions before calling, even when either was asked to stop.
-    pub(super) fn finish(self, request: ActivityEnd, response: ActivityEnd) -> Result<Outcome, Error> {
-        if request == ActivityEnd::Retired || response == ActivityEnd::Retired {
-            return Ok(Outcome::Close);
-        }
-        match self.phase {
-            ResponsePhase::AwaitingHead => {
-                Err(Error::new(ErrorKind::Internal, "exchange completed without final head"))
-            }
-            ResponsePhase::Upgrade(kind) => Ok(Outcome::Handoff(kind)),
-            ResponsePhase::Final => Ok(match self.persistence {
-                Persistence::Reusable => Outcome::Reusable,
-                Persistence::Close => Outcome::Close,
-            }),
+    /// What two complete messages lead to. `None` before the final head.
+    pub(super) fn outcome(&self) -> Option<Outcome> {
+        match (self.phase, self.persistence) {
+            (ResponsePhase::AwaitingHead, _) => None,
+            (ResponsePhase::Upgrade(kind), _) => Some(Outcome::Handoff(kind)),
+            (ResponsePhase::Final, Persistence::Reusable) => Some(Outcome::Reusable),
+            (ResponsePhase::Final, Persistence::Close) => Some(Outcome::Close),
         }
     }
 }
@@ -191,8 +184,9 @@ mod tests {
         let config = Config::default();
         let mut parser = HeadParser::<RequestRole>::request(config.head);
         let consumed = parser.head_len(wire).unwrap().expect("complete request fixture");
-        let head = parser.parse_shared(Bytes::copy_from_slice(&wire[..consumed])).unwrap();
-        ExchangePolicy::new(&head.validate().unwrap(), config.max_informational)
+        let mut head = parser.parse_shared(Bytes::copy_from_slice(&wire[..consumed])).unwrap();
+        let semantics = head.interpret(false).unwrap();
+        ExchangePolicy::new(&head.method, &head.headers, &semantics, config.max_informational)
     }
 
     fn response(wire: &[u8]) -> ResponseHead {
@@ -214,43 +208,16 @@ mod tests {
                 .unwrap();
             assert_eq!(action, HeadAction::Final);
             assert_eq!(
-                state.finish(ActivityEnd::Complete, ActivityEnd::Complete).unwrap(),
+                state.outcome().unwrap(),
                 Outcome::Reusable
             );
         }
     }
 
     #[test]
-    fn retired_activity_prevents_handoff_or_reuse() {
-        for request in [ActivityEnd::Complete, ActivityEnd::Retired] {
-            for response_end in [ActivityEnd::Complete, ActivityEnd::Retired] {
-                let mut state = exchange(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n");
-                state
-                    .receive_head(response(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
-                    .unwrap();
-                let outcome = state.finish(request, response_end).unwrap();
-                assert_eq!(
-                    outcome,
-                    if request == ActivityEnd::Complete && response_end == ActivityEnd::Complete {
-                        Outcome::Reusable
-                    } else {
-                        Outcome::Close
-                    }
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn clean_completion_requires_a_final_head() {
+    fn there_is_no_outcome_before_a_final_head() {
         let state = exchange(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n");
-        assert_eq!(
-            state
-                .finish(ActivityEnd::Complete, ActivityEnd::Complete)
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Internal
-        );
+        assert_eq!(state.outcome(), None);
     }
 
     #[test]
@@ -282,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_require_matching_intent_and_settled_directions() {
+    fn upgrades_require_matching_intent() {
         for (request, reply, kind) in [
             (
                 b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n".as_slice(),
@@ -301,14 +268,8 @@ mod tests {
                 HeadAction::Upgrade(kind)
             );
             assert_eq!(
-                state.finish(ActivityEnd::Complete, ActivityEnd::Complete).unwrap(),
+                state.outcome().unwrap(),
                 Outcome::Handoff(kind)
-            );
-            let mut state = exchange(request);
-            state.receive_head(response(reply)).unwrap();
-            assert_eq!(
-                state.finish(ActivityEnd::Retired, ActivityEnd::Complete).unwrap(),
-                Outcome::Close
             );
         }
         for request in [
@@ -337,7 +298,7 @@ mod tests {
             let mut state = exchange(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n");
             state.receive_head(response(reply)).unwrap();
             assert_eq!(
-                state.finish(ActivityEnd::Complete, ActivityEnd::Complete).unwrap(),
+                state.outcome().unwrap(),
                 Outcome::Close
             );
         }

@@ -10,6 +10,7 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 
 - Client connections watch the transport between requests. If the peer closes an idle connection or sends unsolicited data, the driver ends and `SendRequest::is_closed` becomes true. `Connection::run_without_shutdown` keeps its earlier behavior and does not watch.
 - `SendError::into_error`.
+- `half_close` and `unread_body_limit` for HTTP/1 servers.
 - `CloseReason::UploadRejected` reports a peer that responded without taking the whole request.
 - Services can return any error that converts into `Box<dyn std::error::Error>`, including that box itself.
 - `UploadControl::finished` waits until a request's upload is over, whether it was sent, failed, or was aborted.
@@ -17,8 +18,11 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 ### Changed (breaking)
 
 - Vakya requires Karmaio 0.3.
+- An HTTP/1 server notices when the client leaves while a request is being served. It then drops the service call or the response body, and the connection's `run` returns a `Closed` error. A client that only closes its sending side looks the same, so it gets no response if the service has to wait. To answer such clients, enable `half_close`. Requests that offer an upgrade or a tunnel, and connections run with `run_without_shutdown`, are not watched.
 - A queued request that the driver never started, because the connection closed first, comes back unchanged in `SendError::Submission`. For this, `PendingResponse` has the request body type as a parameter, and its `response` and `next_event` methods return `SendError` instead of `Error`.
 - A request that cannot be sent, for example without `Host` or with a head above the outgoing limit, also comes back in `SendError::Submission`, and the connection stays open. Before, it ended the connection and was lost. Check `Error::kind` before you retry a `Submission`: only `Closed` means that another connection can help.
+- The first argument of `read_buffer_limits` is now the largest read instead of the size of every read. HTTP/1 connections start with small reads and enlarge them while they fill up, which makes large uploads and downloads much faster. The defaults are 256 KB for the largest read and 512 KB for retained input, from 16 KB and 128 KB.
+- An HTTP/1 client connection is free as soon as the response has arrived, even if the application has not taken it yet. `SendRequest::is_ready` and the completion receipt report that earlier, and dropping a response that has arrived no longer closes the connection. While a part of the response or of the request is missing, nothing changes. A request that is sent right after a response can meet a connection that the server has just closed. It then fails with `SendError::Exchange` instead of coming back in `SendError::Submission`, so retry it only if it is safe to repeat.
 - `SendError` is `#[non_exhaustive]`, so matching it needs a fallback arm.
 - The client `head_timeout` starts when the upload is over, not when the request starts.
 - The `source` of `SendError`, `SubmitError`, and `body::Either` errors is the cause of the error they display, not that same error again. To reach the `Error`, use `SendError::error`, `SubmitError::error`, or the `Either` variants.
@@ -32,9 +36,18 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 - A `HEAD` response with an empty body no longer gets a synthesized `Content-Length: 0`.
 - The connection decides the HTTP version of the messages it sends. Requests marked HTTP/2 or HTTP/3 are sent as HTTP/1.1, and responses use the version of their request. Before, forwarding an HTTP/2 message failed, and a response marked HTTP/1.0 was sent as such to HTTP/1.1 clients.
 - A server that closes a connection before the client finished sending discards input after its response, until the client closes or for up to one second, so that the client receives the response instead of a connection reset. This applies to services that respond without reading a large body, and to 400, 408, and 431 replies to rejected request heads.
+- An HTTP/1 server that answers without reading the whole request body reads and discards up to 64 KB more, so that the connection can serve the next request. Before, it closed the connection unless all of the body had arrived.
+- HTTP/1 connections remember how large their last messages were, so that a body can arrive with its head. A server connection that received uploads therefore keeps more memory while it is idle, up to about the size of the last one.
+- A response body is asked for its next frame while the previous one is still being written.
+- HTTP/1 servers and clients are rebuilt around one state per connection, and spend much less time per message. The gain is largest for many small requests and for requests with many headers.
+- An HTTP/1 server connection takes about 3 KB instead of 14 KB, plus the state of your service.
+- HTTP/1 messages with a body of up to 1 KB leave in one plain write, with the body copied behind the head. `Body::recycle` then gets its buffer back before the write instead of after it.
 
 ### Fixed
 
+- A request whose upload is aborted before its head was sent fails with `Canceled`. Before, it waited for a response that could not come.
+- TLS clients get the closing message when a server ends an idle connection, and the 408 response when a request head takes too long. Before, the server cancelled its read first, which also ended the sending side of the TLS session.
+- On Linux, connections no longer fail with "No buffer space available" when more of them receive data at once than the runtime's buffer pool has buffers, 64 by default. They read into a buffer of their own instead.
 - `HEAD` responses with an empty body keep a supplied `Content-Length` or `Transfer-Encoding`. Before, the connection failed, which broke gateways.
 - Servers accept requests that have only one of `Upgrade` and `Connection: upgrade`, or a malformed offer, and serve them without an upgrade. Before, they replied 400.
 - Empty members in `Connection`, as in `close, `, are ignored in both roles.

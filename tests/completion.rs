@@ -210,8 +210,12 @@ fn closing_receipts_wait_for_shutdown_and_outer_failure_composition() {
 fn receipt_drop_does_not_cancel_and_driver_drop_never_certifies_settlement() {
     karmaio::Runtime::new().unwrap().block_on(async {
         for active in [false, true] {
+            // The exchange is not over while a part of the response is missing.
             let (sender, driver) = Builder::new().handshake(answering(
-                reader(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"),
+                Reader::new([
+                    ReadStep::Data(Bytes::from_static(b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n")),
+                    ReadStep::Wait(Gate::default()),
+                ]),
                 Writer::new([]),
             ));
             let mut pending = sender.start_request(request(Empty::new())).await.unwrap();

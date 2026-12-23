@@ -7,6 +7,10 @@ pub(crate) struct Config {
     pub(crate) idle_timeout: Option<std::time::Duration>,
     pub(crate) auto_date: bool,
     pub(crate) auto_error_response: bool,
+    /// How much of a request body to read after the service dropped it.
+    pub(crate) unread_body_limit: u64,
+    /// Whether a client that closed its sending side still gets its response.
+    pub(crate) half_close: bool,
 }
 
 impl Default for Config {
@@ -19,6 +23,8 @@ impl Default for Config {
             idle_timeout: Some(std::time::Duration::from_secs(60)),
             auto_date: true,
             auto_error_response: true,
+            unread_body_limit: 64 * 1024,
+            half_close: false,
         }
     }
 }

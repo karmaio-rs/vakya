@@ -69,13 +69,13 @@ fn client_recovery_waits_for_flush_preserves_read_ahead_and_avoids_shutdown() {
             .unwrap();
         let mut run = pin!(connection.run_without_shutdown());
         assert!(poll(run.as_mut()).is_pending());
-        assert!(poll(run.as_mut()).is_pending()); // The peer answered.
-        pending.response().await.unwrap();
         assert!(poll(run.as_mut()).is_pending());
         assert!(flags.flushing.get());
         assert_eq!(flags.shutdowns.get(), 0);
         flags.flush.open();
-        let ConnectionOutcome::Recovered(parts) = run.await.unwrap() else {
+        let (outcome, response) = support::future::pair(run, pending.response()).await;
+        response.unwrap();
+        let ConnectionOutcome::Recovered(parts) = outcome.unwrap() else {
             panic!("missing recovered parts")
         };
         assert_eq!(parts.read_ahead, "prefix");

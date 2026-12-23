@@ -18,7 +18,8 @@ pub(crate) struct Config {
     pub(crate) head_timeout: Option<Duration>,
     pub(crate) body_progress_timeout: Option<Duration>,
     pub(crate) write_progress_timeout: Option<Duration>,
-    pub(crate) preferred_read: usize,
+    /// The largest read. Smaller ones are used until reads fill up.
+    pub(crate) max_read: usize,
     /// The explicit bound on retained input. See [`Config::retained_input`].
     pub(crate) max_retained: Option<usize>,
     pub(crate) managed_receive: bool,
@@ -38,7 +39,7 @@ impl Default for Config {
             head_timeout: None,
             body_progress_timeout: None,
             write_progress_timeout: None,
-            preferred_read: 16 * 1024,
+            max_read: 256 * 1024,
             max_retained: None,
             managed_receive: true,
         }
@@ -76,12 +77,12 @@ impl Config {
         self.encode.title_case_headers = enabled;
     }
 
-    pub(crate) fn set_read_buffer_limits(&mut self, preferred: usize, retained: usize) {
+    pub(crate) fn set_read_buffer_limits(&mut self, max_read: usize, retained: usize) {
         assert!(
-            preferred > 0 && preferred <= retained,
+            max_read > 0 && max_read <= retained,
             "receive limits must be nonzero and ordered"
         );
-        self.preferred_read = preferred;
+        self.max_read = max_read;
         self.max_retained = Some(retained);
     }
 
@@ -91,7 +92,7 @@ impl Config {
     pub(crate) fn retained_input(&self) -> usize {
         self.max_retained.unwrap_or_else(|| {
             let element = self.head.max_bytes().max(self.decode.max_buffered_bytes());
-            element.saturating_add(1).max(128 * 1024)
+            element.saturating_add(1).max(512 * 1024)
         })
     }
 }
@@ -205,19 +206,22 @@ macro_rules! shared_builder_setters {
             self
         }
 
-        /// Set preferred read size and the maximum initialized input retained by
-        /// the parser. Body data is delivered on demand; application-retained data
-        /// is outside this limit.
+        /// Set the largest read and the maximum initialized input retained by the
+        /// parser. Body data is delivered on demand; application-retained data is
+        /// outside this limit.
         ///
-        /// Defaults to 16 KiB reads and 128 KiB retained, or more when an incoming
-        /// head, trailer, or chunk-line limit needs it. An explicit `retained` is
-        /// never raised, so a head that does not fit in it is rejected even when
+        /// Reads start small and grow while they fill up, so only a fast upload or
+        /// download uses the largest size. Up to that many bytes are allocated for
+        /// each connection that transfers at such a speed. Defaults to 256 KiB
+        /// reads and 512 KiB retained, or more when an incoming head, trailer, or
+        /// chunk-line limit needs it. An explicit `retained` is never raised, so a
+        /// head that does not fit in it is rejected even when
         /// [`Self::incoming_head_limits`] would allow it.
         ///
         /// # Panics
-        /// Panics if `preferred` is zero or greater than `retained`.
-        pub fn read_buffer_limits(&mut self, preferred: usize, retained: usize) -> &mut Self {
-            self.config.h1.set_read_buffer_limits(preferred, retained);
+        /// Panics if `max_read` is zero or greater than `retained`.
+        pub fn read_buffer_limits(&mut self, max_read: usize, retained: usize) -> &mut Self {
+            self.config.h1.set_read_buffer_limits(max_read, retained);
             self
         }
 
@@ -247,11 +251,11 @@ mod tests {
     #[test]
     fn retained_input_grows_with_element_limits_unless_it_is_set() {
         let mut config = Config::default();
-        assert_eq!(config.retained_input(), 128 * 1024);
-        config.set_incoming_head_limits(512 * 1024, 100);
-        assert_eq!(config.retained_input(), 512 * 1024 + 1);
-        config.set_incoming_trailer_limits(1024 * 1024, 32);
+        assert_eq!(config.retained_input(), 512 * 1024);
+        config.set_incoming_head_limits(1024 * 1024, 100);
         assert_eq!(config.retained_input(), 1024 * 1024 + 1);
+        config.set_incoming_trailer_limits(2048 * 1024, 32);
+        assert_eq!(config.retained_input(), 2048 * 1024 + 1);
         config.set_incoming_chunk_line_limit(usize::MAX);
         assert_eq!(config.retained_input(), usize::MAX);
         config.set_read_buffer_limits(16, 32);

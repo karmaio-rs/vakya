@@ -142,9 +142,8 @@ mod tests {
         let (mut producer, incoming) = Incoming::channel(SizeHint::new(), TrailerHint::None);
         let mut body = Limited::new(incoming, 1);
         {
-            let mut offer = pin!(producer.offer(Frame::data(Bytes::from_static(b"ab"))));
+            producer.deliver(Frame::data(Bytes::from_static(b"ab")));
             let mut cx = Context::from_waker(Waker::noop());
-            assert!(offer.as_mut().poll(&mut cx).is_pending());
             assert!(matches!(
                 pin!(body.next_frame()).as_mut().poll(&mut cx),
                 Poll::Ready(Err(LimitError::LimitExceeded { limit: 1 }))

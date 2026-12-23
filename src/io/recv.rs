@@ -1,12 +1,7 @@
 use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind};
 use bytes::{Buf, Bytes, BytesMut};
-use karmaio::{
-    buf::IoBufExt,
-    io::AsyncRead,
-    runtime::{CancellationToken, FutureExt, operation_canceled},
-};
-use std::mem;
-use std::ops::Range;
+use karmaio::buf::{IoBufExt, Slice};
+use std::{io, mem, ops::Range};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ReadStatus {
@@ -21,13 +16,13 @@ pub(crate) enum ReadStatus {
 #[derive(Debug)]
 pub(crate) struct RecvBuffer {
     bytes: BytesMut,
-    preferred_read: usize,
+    kept_when_empty: usize,
     max_retained: usize,
 }
 
 impl RecvBuffer {
-    pub(crate) fn new(preferred_read: usize, max_retained: usize) -> Result<Self, Error> {
-        if preferred_read == 0 || preferred_read > max_retained {
+    pub(crate) fn new(kept_when_empty: usize, max_retained: usize) -> Result<Self, Error> {
+        if kept_when_empty == 0 || kept_when_empty > max_retained {
             return Err(Error::new(
                 ErrorKind::Limit,
                 "receive limits must be nonzero and ordered",
@@ -35,8 +30,8 @@ impl RecvBuffer {
         }
 
         Ok(Self {
-            bytes: BytesMut::with_capacity(preferred_read),
-            preferred_read,
+            bytes: BytesMut::new(),
+            kept_when_empty,
             max_retained,
         })
     }
@@ -51,6 +46,11 @@ impl RecvBuffer {
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.bytes.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
     }
 
     /// Removes a parsed control-data prefix while preserving later bytes.
@@ -103,46 +103,37 @@ impl RecvBuffer {
         mem::take(&mut self.bytes).freeze()
     }
 
-    /// Append one bounded completion read. Taking `self` prevents accidental
-    /// reuse of an emptied receive buffer if this future is dropped while I/O
-    /// owns its allocation. Only awaiting completion recovers the buffer.
-    pub(crate) async fn read<R: AsyncRead>(
-        mut self,
-        reader: &mut R,
-        cancellation: Option<CancellationToken>,
-    ) -> (Result<ReadStatus, Error>, Self) {
-        if cancellation.is_some_and(|token| token.is_cancel_requested()) {
-            return (Err(Error::from(operation_canceled())), self);
+    /// Lends out the space for one read of up to `length` bytes behind what is
+    /// buffered. Give it back with [`Self::finish_read`]. Until then the buffer is
+    /// empty, so a read that is dropped takes the storage with it.
+    pub(crate) fn start_read(&mut self, length: usize) -> Result<Slice<BytesMut>, Error> {
+        let target = length.min(self.max_retained.saturating_sub(self.len()));
+        if target == 0 {
+            return Err(Error::new(ErrorKind::Limit, "receive buffer limit reached")
+                .with_detail(ErrorDetail::IncomingLimit(LimitKind::RetainedInput)));
         }
+        Ok(self.lend(target))
+    }
 
-        let available = self.max_retained - self.len();
-
-        if available == 0 {
-            return (
-                Err(Error::new(ErrorKind::Limit, "receive buffer limit reached")
-                    .with_detail(ErrorDetail::IncomingLimit(LimitKind::RetainedInput))),
-                self,
-            );
-        }
-
-        let target = available.min(self.preferred_read);
+    fn lend(&mut self, length: usize) -> Slice<BytesMut> {
         let start = self.len();
-        // target <= max_retained - start, so this addition cannot overflow.
-        let end = start + target;
-
         let mut bytes = mem::take(&mut self.bytes);
-        bytes.reserve(target);
-        let slice = bytes.slice(start..end);
+        bytes.reserve(length);
+        // The reservation succeeded, so this addition cannot overflow.
+        bytes.slice(start..start + length)
+    }
 
-        let (result, slice) = match cancellation {
-            Some(token) => reader.read(slice).with_cancellation(token).await.into_parts(),
-            None => reader.read(slice).await.into_parts(),
-        };
-
-        self.bytes = slice.into_inner();
-
-        let status = match result {
-            Ok(count) if count > target || self.len() != start + count => Err(Error::new(
+    /// Takes back the space of [`Self::start_read`] with what was read into it.
+    pub(crate) fn finish_read(
+        &mut self,
+        result: io::Result<usize>,
+        space: Slice<BytesMut>,
+    ) -> Result<ReadStatus, Error> {
+        let start = space.start();
+        let end = space.end().expect("the space of a read is bounded");
+        self.bytes = space.into_inner();
+        match result {
+            Ok(count) if count > end - start || self.len() != start + count => Err(Error::new(
                 ErrorKind::Io,
                 "reader reported an inconsistent initialized length",
             )),
@@ -152,54 +143,24 @@ impl RecvBuffer {
                 Ok(ReadStatus::Data(count))
             }
             Err(error) => Err(Error::from(error)),
-        };
-
-        (status, self)
+        }
     }
 
-    /// Wait for input without holding a buffer, when the reader has a managed
-    /// receive path that selects a runtime pool buffer as data arrives.
-    ///
-    /// Only an empty buffer waits this way: a partial head or framing boundary
-    /// must stay contiguous, so it is extended with an ordinary read, as is
-    /// every read from a reader without a managed receive path. A large
-    /// receive keeps the pool's allocation, which leaves the pool; a small one
-    /// is copied so its buffer returns to the pool and the connection does not
-    /// retain a mostly empty allocation.
-    pub(crate) async fn read_managed<R: AsyncRead>(
-        self,
-        reader: &mut R,
-        cancellation: Option<CancellationToken>,
-    ) -> (Result<ReadStatus, Error>, Self) {
-        if cancellation.is_some_and(|token| token.is_cancel_requested()) {
-            return (Err(Error::from(operation_canceled())), self);
-        }
-
-        if !self.bytes.is_empty() {
-            return self.read(reader, cancellation).await;
-        }
-
-        #[cfg(target_os = "linux")]
-        if let Some(mut managed) = reader.managed_reader() {
-            use karmaio::io::AsyncReadManaged;
-
-            let mut this = self;
-            // An idle connection holds no receive allocation while it waits.
-            this.bytes = BytesMut::new();
-            let target = this.preferred_read.min(this.max_retained);
-            let result = match cancellation {
-                Some(token) => managed.read_managed(target).with_cancellation(token).await,
-                None => managed.read_managed(target).await,
-            };
-            let status = this.accept_managed(result, target);
-            return (status, this);
-        }
-
-        self.read(reader, cancellation).await
-    }
-
+    /// Lets go of the storage while a managed receive waits, so that an idle
+    /// connection holds none. Only an empty buffer can wait this way.
     #[cfg(target_os = "linux")]
-    fn accept_managed(
+    pub(crate) fn start_managed(&mut self) {
+        debug_assert!(self.is_empty());
+        self.bytes = BytesMut::new();
+    }
+
+    /// Takes the buffer of a managed receive for up to `target` bytes.
+    ///
+    /// A large receive keeps the pool's allocation, which leaves the pool. A small
+    /// one is copied, so that its buffer returns to the pool and the connection
+    /// does not retain a mostly empty allocation.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn accept_managed(
         &mut self,
         result: std::io::Result<Option<karmaio::buf::PooledBuf>>,
         target: usize,
@@ -226,14 +187,15 @@ impl RecvBuffer {
     }
 
     #[cfg(test)]
-    fn portable_mut(&mut self) -> &mut BytesMut {
+    pub(crate) fn portable_mut(&mut self) -> &mut BytesMut {
         &mut self.bytes
     }
 
+    /// Lets go of a large allocation that was read out completely.
     fn compact_if_empty(&mut self) {
-        let replacement_threshold = self.preferred_read.saturating_mul(4).min(self.max_retained);
-        if self.bytes.is_empty() && self.bytes.capacity() > replacement_threshold {
-            self.bytes = BytesMut::with_capacity(self.preferred_read);
+        let threshold = self.kept_when_empty.saturating_mul(4).min(self.max_retained);
+        if self.bytes.is_empty() && self.bytes.capacity() > threshold {
+            self.bytes = BytesMut::new();
         }
     }
 }
@@ -248,16 +210,27 @@ const COPY_BREAK_DIVISOR: usize = 4;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        io::transport::ReceivePolicy,
-        test_transport::{Gate, ReadStep, Reader},
+    use crate::test_transport::{Gate, ReadStep, Reader};
+    use karmaio::{
+        io::AsyncRead,
+        runtime::{CancellationSource, operation_canceled},
     };
-    use karmaio::runtime::CancellationSource;
     use std::{
         future::Future,
         pin::pin,
         task::{Context, Poll, Waker},
     };
+
+    /// Reads once, for as much as the buffer was created for.
+    async fn read(mut buffer: RecvBuffer, reader: &mut Reader) -> (Result<ReadStatus, Error>, RecvBuffer) {
+        let space = match buffer.start_read(buffer.kept_when_empty) {
+            Ok(space) => space,
+            Err(error) => return (Err(error), buffer),
+        };
+        let (result, space) = reader.read(space).await.into_parts();
+        let result = buffer.finish_read(result, space);
+        (result, buffer)
+    }
 
     #[test]
     fn short_reads_obey_retained_bound_and_eof_preserves_read_ahead() {
@@ -267,21 +240,21 @@ mod tests {
                 ReadStep::Data(Bytes::from_static(b"cdefgh")),
             ]);
             let buffer = RecvBuffer::new(3, 7).unwrap();
-            let (result, buffer) = ReceivePolicy::new(false).read(&mut reader, buffer, None).await;
+            let (result, buffer) = read(buffer, &mut reader).await;
             assert_eq!(result.unwrap(), ReadStatus::Data(2));
-            let (result, buffer) = buffer.read(&mut reader, None).await;
+            let (result, buffer) = read(buffer, &mut reader).await;
             assert_eq!(result.unwrap(), ReadStatus::Data(3));
-            let (result, buffer) = buffer.read(&mut reader, None).await;
+            let (result, buffer) = read(buffer, &mut reader).await;
             assert_eq!(result.unwrap(), ReadStatus::Data(2));
             assert_eq!(buffer.bytes(), b"abcdefg");
-            let (result, mut buffer) = buffer.read(&mut reader, None).await;
+            let (result, mut buffer) = read(buffer, &mut reader).await;
             assert_eq!(result.unwrap_err().kind(), ErrorKind::Limit);
             assert_eq!(reader.submissions, 3);
             assert_eq!(reader.capacities, [3, 3, 2]);
             buffer.consume(4).unwrap();
-            let (result, buffer) = buffer.read(&mut reader, None).await;
+            let (result, buffer) = read(buffer, &mut reader).await;
             assert_eq!(result.unwrap(), ReadStatus::Data(1));
-            let (result, buffer) = buffer.read(&mut reader, None).await;
+            let (result, buffer) = read(buffer, &mut reader).await;
             assert_eq!(result.unwrap(), ReadStatus::Eof);
             assert_eq!(buffer.bytes(), b"efgh");
         });
@@ -295,7 +268,7 @@ mod tests {
                 ReadStep::Data(Bytes::from_static(b"later")),
             ]);
             let buffer = RecvBuffer::new(32, 32).unwrap();
-            let (result, mut buffer) = buffer.read(&mut reader, None).await;
+            let (result, mut buffer) = read(buffer, &mut reader).await;
             result.unwrap();
             buffer.consume(4).unwrap();
             let pointer = buffer.bytes()[3..].as_ptr();
@@ -303,7 +276,7 @@ mod tests {
             assert_eq!(body.as_ref().as_ptr(), pointer);
             assert_eq!(body.as_ref(), b"body");
             assert_eq!(buffer.bytes(), b"NEXT");
-            let (result, mut buffer) = buffer.read(&mut reader, None).await;
+            let (result, mut buffer) = read(buffer, &mut reader).await;
             result.unwrap();
             assert_eq!(body.as_ref(), b"body");
             let pointer = buffer.bytes().as_ptr();
@@ -355,8 +328,8 @@ mod tests {
                     },
                 ]);
                 let buffer = RecvBuffer::new(8, 16).unwrap();
-                let (_, buffer) = buffer.read(&mut reader, None).await;
-                let mut future = pin!(buffer.read(&mut reader, Some(source.token())));
+                let (_, buffer) = read(buffer, &mut reader).await;
+                let mut future = pin!(read(buffer, &mut reader));
                 let mut cx = Context::from_waker(Waker::noop());
                 assert!(future.as_mut().poll(&mut cx).is_pending());
                 source.cancel();
@@ -380,18 +353,12 @@ mod tests {
     }
 
     #[test]
-    fn pre_submission_cancel_and_io_error_preserve_existing_input() {
+    fn an_io_error_preserves_existing_input() {
         karmaio::Runtime::new().unwrap().block_on(async {
-            let source = CancellationSource::new();
-            source.cancel();
             let mut reader = Reader::new([ReadStep::Error(std::io::Error::other("failed"))]);
             let mut buffer = RecvBuffer::new(8, 16).unwrap();
             buffer.portable_mut().extend_from_slice(b"prefix");
-            let (result, buffer) = buffer.read(&mut reader, Some(source.token())).await;
-            assert_eq!(result.unwrap_err().kind(), ErrorKind::Canceled);
-            assert_eq!(reader.submissions, 0);
-            assert_eq!(buffer.bytes(), b"prefix");
-            let (result, buffer) = buffer.read(&mut reader, None).await;
+            let (result, buffer) = read(buffer, &mut reader).await;
             assert_eq!(result.unwrap_err().kind(), ErrorKind::Io);
             assert_eq!(buffer.bytes(), b"prefix");
         });
@@ -406,10 +373,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     async fn managed_read(buffer: &mut RecvBuffer, reader: &mut OwnedReadHalf<TcpStream>) -> Result<ReadStatus, Error> {
-        let owned = mem::replace(buffer, RecvBuffer::new(1, 1).unwrap());
-        let (result, returned) = ReceivePolicy::new(true).read(reader, owned, None).await;
-        *buffer = returned;
-        result
+        use karmaio::io::AsyncReadManaged;
+        let target = buffer.kept_when_empty;
+        buffer.start_managed();
+        let received = reader.read_managed(target).await;
+        buffer.accept_managed(received, target)
     }
 
     #[cfg(target_os = "linux")]

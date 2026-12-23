@@ -246,9 +246,6 @@ impl<B> SendRequest<B> {
     ///
     /// # Errors
     /// Returns the unchanged request if admission fails before ownership transfer.
-    ///
-    /// # Panics
-    /// Panics when submitting outside an active Karmaio runtime.
     pub async fn start_request(&self, request: Request<B>) -> Result<PendingResponse<B>, SubmitError<B>> {
         match self.reserve().await {
             Ok(permit) => permit.send(request),
@@ -264,9 +261,6 @@ impl<B> SendRequest<B> {
     /// connection closed first, or the request cannot be sent as it is, is
     /// returned in [`SendError::Submission`].
     /// Later failures are returned as [`SendError::Exchange`].
-    ///
-    /// # Panics
-    /// Panics when submitting outside an active Karmaio runtime.
     pub async fn send_request(&self, request: Request<B>) -> Result<Response<Incoming>, SendError<B>> {
         self.start_request(request)
             .await
@@ -321,9 +315,6 @@ impl<B> RequestPermit<B> {
     ///
     /// # Errors
     /// Returns the unchanged request if the driver closed before submission.
-    ///
-    /// # Panics
-    /// Panics when submitting outside an active Karmaio runtime.
     pub fn send(mut self, request: Request<B>) -> Result<PendingResponse<B>, SubmitError<B>> {
         let mut state = self.shared.borrow_mut();
 
@@ -486,28 +477,25 @@ pub(crate) fn channel<B>(control: crate::connection::ConnectionControl) -> (Send
 }
 
 impl<B> Receiver<B> {
-    pub(crate) async fn next(&mut self) -> Option<Job<B>> {
-        let control = self.shared.borrow().control.clone();
-        let mut stopping = pin!(control.changed());
-        poll_fn(|cx| {
-            let mut state = self.shared.borrow_mut();
-            if let Some(job) = state.admission.take_job() {
-                return Poll::Ready(Some(job));
-            }
-
-            if state.stopped() || (state.senders == 0 && !state.admission.is_busy()) {
-                return Poll::Ready(None);
-            }
-
+    /// Takes the next request. `None` means that there will be none. The driver
+    /// has to be woken when the connection is asked to stop, see
+    /// [`ConnectionControl::poll_shutdown`](crate::connection::ConnectionControl).
+    pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Job<B>>> {
+        let mut state = self.shared.borrow_mut();
+        if let Some(job) = state.admission.take_job() {
+            return Poll::Ready(Some(job));
+        }
+        if state.stopped() || (state.senders == 0 && !state.admission.is_busy()) {
+            return Poll::Ready(None);
+        }
+        if state.driver.as_ref().is_none_or(|waker| !waker.will_wake(cx.waker())) {
             state.driver = Some(cx.waker().clone());
-            drop(state);
-            poll_stopping(stopping.as_mut(), cx)
-        })
-        .await
+        }
+        Poll::Pending
     }
 
     /// Reopen admission after returning a request that was never started. Unlike
-    /// [`Self::release`], this leaves stopping to the next call to `next`.
+    /// [`Self::release`], this leaves stopping to the next call to [`Self::poll_next`].
     pub(crate) fn reopen(&mut self) {
         release(&self.shared);
     }

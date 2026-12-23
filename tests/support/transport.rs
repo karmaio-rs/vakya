@@ -7,7 +7,7 @@ use karmaio::{
     runtime::CancellationToken,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     future::{Future, poll_fn},
     io,
@@ -114,6 +114,16 @@ impl AsyncRead for Reader {
                 None => return BufResult(Ok(0), buffer),
             }
         }
+    }
+}
+
+/// Counts the reads that were submitted.
+pub struct Counted(pub Reader, pub Rc<Cell<usize>>);
+
+impl AsyncRead for Counted {
+    async fn read<B: IoBufMut>(&mut self, buffer: B) -> BufResult<usize, B> {
+        self.1.set(self.1.get() + 1);
+        self.0.read(buffer).await
     }
 }
 
@@ -248,10 +258,18 @@ impl ObservedWriter {
     }
 
     pub fn limited(width: usize) -> (Self, Rc<RefCell<Vec<u8>>>) {
+        Self::observe(Writer::limited(width))
+    }
+
+    pub fn with_steps(steps: impl IntoIterator<Item = WriteStep>) -> (Self, Rc<RefCell<Vec<u8>>>) {
+        Self::observe(Writer::new(steps))
+    }
+
+    fn observe(writer: Writer) -> (Self, Rc<RefCell<Vec<u8>>>) {
         let output = Rc::new(RefCell::new(Vec::new()));
         (
             Self {
-                writer: Writer::limited(width),
+                writer,
                 output: output.clone(),
             },
             output,

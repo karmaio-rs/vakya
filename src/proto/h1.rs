@@ -1,16 +1,21 @@
 mod syntax;
 use syntax::trim_ows;
 
-#[cfg(any(feature = "client", feature = "server"))]
-mod activity;
-pub(super) mod body_io;
 pub(crate) mod config;
+#[cfg(any(feature = "client", feature = "server"))]
+mod core;
+#[cfg(any(feature = "client", feature = "server"))]
+mod driver;
 pub(super) mod decode;
 pub(super) mod encode;
 pub(super) mod exchange;
 pub(super) mod head;
 mod header_case;
 mod inline;
+#[cfg(any(feature = "client", feature = "server"))]
+mod link;
+#[cfg(any(feature = "client", feature = "server"))]
+mod transfer;
 #[cfg(feature = "server")]
 pub(crate) mod server;
 

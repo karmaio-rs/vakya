@@ -2,7 +2,9 @@
 //! Locally generated and received requests keep separate validation entry points.
 use super::super::syntax::{is_tchar, quoted_string_len, trim_ows};
 use super::super::{BodyMode, Expectation, Persistence, TargetForm, UpgradeKind};
-use super::{HeadError, RequestHead, ResponseHead, ValidatedRequestHead, ValidatedResponseHead};
+#[cfg(test)]
+use super::ValidatedRequestHead;
+use super::{HeadError, RequestHead, ResponseHead, ValidatedResponseHead};
 use http::{
     HeaderMap, HeaderValue, Method, StatusCode, Uri, Version,
     header::{CONNECTION, CONTENT_LENGTH, EXPECT, HOST, TRANSFER_ENCODING, UPGRADE},
@@ -16,12 +18,12 @@ impl RequestHead {
     }
 
     /// Apply recipient semantics without weakening locally generated requests.
-    #[cfg(any(feature = "server", test))]
+    #[cfg(test)]
     pub(in crate::proto::h1) fn validate_received(self) -> Result<ValidatedRequestHead, HeadError> {
         self.validate_for(true)
     }
 
-    #[cfg(any(feature = "server", test))]
+    #[cfg(test)]
     fn validate_for(mut self, received: bool) -> Result<ValidatedRequestHead, HeadError> {
         let semantics = self.interpret(received)?;
         Ok(semantics.attach(self))
@@ -30,33 +32,125 @@ impl RequestHead {
     /// Validates this head in place, so a caller can keep a head that fails.
     /// The only field it changes is the Host of an absolute-form target.
     pub(in crate::proto::h1) fn interpret(&mut self, received: bool) -> Result<RequestSemantics, HeadError> {
-        let target_form = validate_request_target(&self.method, &self.target)?;
-        validate_host(&self.headers, self.version)?;
+        let semantics = RequestSemantics::of(&self.method, &self.target, self.version, &self.headers, received)?;
+        if let Some(host) = semantics.replaced_host(&self.target)? {
+            self.headers.insert(HOST, host);
+        }
+        Ok(semantics)
+    }
+}
+
+/// The Host field of a request.
+#[derive(Clone, Copy, Debug, Default)]
+enum Host<'a> {
+    #[default]
+    Missing,
+    Once(&'a HeaderValue),
+    Repeated,
+}
+
+/// What a message has of the fields that decide how it is received.
+///
+/// Most messages have one or none of them. Going through the fields once costs
+/// less than looking each of them up.
+#[derive(Clone, Copy, Debug, Default)]
+struct Present<'a> {
+    host: Host<'a>,
+    content_length: bool,
+    transfer_encoding: bool,
+    connection: bool,
+    expect: bool,
+    upgrade: bool,
+}
+
+impl<'a> Present<'a> {
+    fn among(headers: &'a HeaderMap) -> Self {
+        let mut present = Self::default();
+        // A repeated field comes up once for each of its values.
+        for (name, value) in headers {
+            if name == HOST {
+                present.host = match present.host {
+                    Host::Missing => Host::Once(value),
+                    Host::Once(_) | Host::Repeated => Host::Repeated,
+                };
+            } else if name == CONTENT_LENGTH {
+                present.content_length = true;
+            } else if name == TRANSFER_ENCODING {
+                present.transfer_encoding = true;
+            } else if name == CONNECTION {
+                present.connection = true;
+            } else if name == EXPECT {
+                present.expect = true;
+            } else if name == UPGRADE {
+                present.upgrade = true;
+            }
+        }
+        present
+    }
+}
+
+/// What a validated request head means, apart from the head itself.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::proto::h1) struct RequestSemantics {
+    pub(in crate::proto::h1) body: BodyMode,
+    pub(in crate::proto::h1) persistence: Persistence,
+    target_form: TargetForm,
+    pub(in crate::proto::h1) expectation: Expectation,
+    pub(in crate::proto::h1) upgrade: Option<UpgradeKind>,
+}
+
+impl RequestSemantics {
+    /// Validates a request and tells what it means. An absolute-form target
+    /// also replaces the Host; see [`Self::replaced_host`].
+    pub(in crate::proto::h1) fn of(
+        method: &Method,
+        target: &Uri,
+        version: Version,
+        headers: &HeaderMap,
+        received: bool,
+    ) -> Result<Self, HeadError> {
+        let target_form = validate_request_target(method, target)?;
+        let present = Present::among(headers);
+        validate_host(present.host, version)?;
         if target_form == TargetForm::Absolute {
-            normalize_absolute_host(&mut self.headers, &self.target)?;
+            absolute_host(target)?;
         }
 
-        let content_length = parse_content_length(&self.headers)?;
-        let transfer_encoding = parse_transfer_encoding(&self.headers)?;
+        let content_length = match present.content_length {
+            true => parse_content_length(headers)?,
+            false => None,
+        };
+        let transfer_encoding = match present.transfer_encoding {
+            true => parse_transfer_encoding(headers)?,
+            false => None,
+        };
         if content_length.is_some() && transfer_encoding.is_some() {
             return Err(HeadError::AmbiguousMessageLength);
         }
-        if transfer_encoding.is_some() && self.version != Version::HTTP_11 {
+        if transfer_encoding.is_some() && version != Version::HTTP_11 {
             return Err(HeadError::InvalidTransferEncoding);
         }
 
-        let connection = connection_options(&self.headers)?;
-        let persistence = persistence(self.version, connection);
-        let expectation = expectation(&self.headers, self.version, received)?;
+        let connection = match present.connection {
+            true => connection_options(headers)?,
+            false => ConnectionOptions::default(),
+        };
+        let persistence = persistence(version, connection);
+        let expectation = match present.expect {
+            true => expectation(headers, version, received)?,
+            false => Expectation::None,
+        };
         // CONNECT tunneling is independent of protocol upgrade.
         let upgrade = if target_form == TargetForm::Authority {
             Some(UpgradeKind::Tunnel)
         } else if received {
-            received_upgrade_intent(&self.headers, connection, self.version)
+            received_upgrade_intent(headers, connection, version)
+        } else if present.upgrade || connection.upgrade {
+            upgrade_intent(headers, connection)?
         } else {
-            upgrade_intent(&self.headers, connection)?
+            None
         };
-        if upgrade == Some(UpgradeKind::Protocol) && self.version != Version::HTTP_11 {
+        if upgrade == Some(UpgradeKind::Protocol) && version != Version::HTTP_11 {
             return Err(HeadError::InvalidUpgrade);
         }
         let body = match (transfer_encoding, content_length) {
@@ -74,20 +168,18 @@ impl RequestHead {
             upgrade,
         })
     }
-}
 
-/// What a validated request head means, apart from the head itself.
-#[derive(Clone, Copy, Debug)]
-pub(in crate::proto::h1) struct RequestSemantics {
-    pub(in crate::proto::h1) body: BodyMode,
-    persistence: Persistence,
-    target_form: TargetForm,
-    expectation: Expectation,
-    upgrade: Option<UpgradeKind>,
-}
+    /// The Host field to put in place of the received one: the target decides
+    /// which host an absolute-form request is for (RFC 9112, section 3.2.2).
+    pub(in crate::proto::h1) fn replaced_host(&self, target: &Uri) -> Result<Option<HeaderValue>, HeadError> {
+        match self.target_form {
+            TargetForm::Absolute => absolute_host(target).map(Some),
+            _ => Ok(None),
+        }
+    }
 
-impl RequestSemantics {
     /// Joins these semantics with the head they were read from.
+    #[cfg(test)]
     pub(in crate::proto::h1) fn attach(self, head: RequestHead) -> ValidatedRequestHead {
         ValidatedRequestHead {
             head,
@@ -100,21 +192,71 @@ impl RequestSemantics {
     }
 }
 
+/// What a validated response head means, apart from the head itself.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::proto::h1) struct ResponseSemantics {
+    pub(in crate::proto::h1) body: BodyMode,
+    pub(in crate::proto::h1) persistence: Persistence,
+    pub(in crate::proto::h1) upgrade: Option<UpgradeKind>,
+}
+
+impl ResponseSemantics {
+    /// Validates a response that this side sends with framing it has already
+    /// chosen. The framing field may still be missing from `headers`.
+    #[cfg(any(feature = "server", test))]
+    pub(in crate::proto::h1) fn of_framed(
+        status: StatusCode,
+        version: Version,
+        headers: &HeaderMap,
+        request_method: &Method,
+        body: BodyMode,
+    ) -> Result<Self, HeadError> {
+        let connection = connection_options(headers)?;
+        let (persistence, upgrade) = response_connection(status, version, headers, connection, request_method)?;
+        Ok(Self {
+            body,
+            persistence: if body == BodyMode::UntilEof {
+                Persistence::Close
+            } else {
+                persistence
+            },
+            upgrade,
+        })
+    }
+}
+
+/// What a response means for its connection.
+fn response_connection(
+    status: StatusCode,
+    version: Version,
+    headers: &HeaderMap,
+    connection: ConnectionOptions,
+    request_method: &Method,
+) -> Result<(Persistence, Option<UpgradeKind>), HeadError> {
+    let persistence = persistence(version, connection);
+    let upgrade = if status == StatusCode::SWITCHING_PROTOCOLS {
+        if version != Version::HTTP_11 {
+            return Err(HeadError::InvalidUpgrade);
+        }
+        validate_protocol_upgrade(headers, connection)?;
+        Some(UpgradeKind::Protocol)
+    } else if request_method == Method::CONNECT && status.is_success() {
+        Some(UpgradeKind::Tunnel)
+    } else {
+        None
+    };
+    Ok((persistence, upgrade))
+}
+
 impl ResponseHead {
     pub(in crate::proto::h1) fn validate(self, request_method: &Method) -> Result<ValidatedResponseHead, HeadError> {
-        let connection = connection_options(&self.headers)?;
-        let mut persistence = persistence(self.version, connection);
-        let upgrade = if self.status == StatusCode::SWITCHING_PROTOCOLS {
-            if self.version != Version::HTTP_11 {
-                return Err(HeadError::InvalidUpgrade);
-            }
-            validate_protocol_upgrade(&self.headers, connection)?;
-            Some(UpgradeKind::Protocol)
-        } else if request_method == Method::CONNECT && self.status.is_success() {
-            Some(UpgradeKind::Tunnel)
-        } else {
-            None
+        let present = Present::among(&self.headers);
+        let connection = match present.connection {
+            true => connection_options(&self.headers)?,
+            false => ConnectionOptions::default(),
         };
+        let (mut persistence, upgrade) =
+            response_connection(self.status, self.version, &self.headers, connection, request_method)?;
         let body = if upgrade.is_some()
             || request_method == Method::HEAD
             || self.status.is_informational()
@@ -124,8 +266,14 @@ impl ResponseHead {
         {
             BodyMode::None
         } else {
-            let content_length = parse_content_length(&self.headers)?;
-            let transfer_encoding = parse_transfer_encoding(&self.headers)?;
+            let content_length = match present.content_length {
+                true => parse_content_length(&self.headers)?,
+                false => None,
+            };
+            let transfer_encoding = match present.transfer_encoding {
+                true => parse_transfer_encoding(&self.headers)?,
+                false => None,
+            };
             if content_length.is_some() && transfer_encoding.is_some() {
                 return Err(HeadError::AmbiguousMessageLength);
             }
@@ -168,14 +316,15 @@ struct ConnectionOptions {
 }
 
 fn validate_request_target(method: &Method, target: &Uri) -> Result<TargetForm, HeadError> {
-    let form = if target.path() == "*" && target.scheme().is_none() && target.authority().is_none() {
+    // The most common form comes first. No target has more than one.
+    let form = if target.scheme().is_none() && target.authority().is_none() && target.path().starts_with('/') {
+        TargetForm::Origin
+    } else if target.path() == "*" && target.scheme().is_none() && target.authority().is_none() {
         TargetForm::Asterisk
     } else if target.scheme().is_some() && target.authority().is_some() {
         TargetForm::Absolute
     } else if target.scheme().is_none() && target.authority().is_some() && target.path_and_query().is_none() {
         TargetForm::Authority
-    } else if target.scheme().is_none() && target.authority().is_none() && target.path().starts_with('/') {
-        TargetForm::Origin
     } else {
         return Err(HeadError::InvalidTargetForm);
     };
@@ -189,36 +338,28 @@ fn validate_request_target(method: &Method, target: &Uri) -> Result<TargetForm, 
     }
 }
 
-fn normalize_absolute_host(headers: &mut HeaderMap, target: &Uri) -> Result<(), HeadError> {
+/// The Host that an absolute-form target stands for.
+fn absolute_host(target: &Uri) -> Result<HeaderValue, HeadError> {
     let authority = target.authority().ok_or(HeadError::InvalidTargetForm)?;
     if authority.as_str().contains('@') {
         return Err(HeadError::InvalidTarget);
     }
-    let value = HeaderValue::from_str(authority.as_str()).map_err(|_| HeadError::InvalidHost)?;
-    headers.insert(HOST, value);
-    Ok(())
+    HeaderValue::from_str(authority.as_str()).map_err(|_| HeadError::InvalidHost)
 }
 
-fn validate_host(headers: &HeaderMap, version: Version) -> Result<(), HeadError> {
-    let mut values = headers.get_all(HOST).iter();
-    let first = values.next();
-    if first.is_none() {
-        return if version == Version::HTTP_11 {
-            Err(HeadError::MissingHost)
-        } else {
-            Ok(())
-        };
-    }
-    if values.next().is_some() {
-        return Err(HeadError::InvalidHost);
-    }
-
-    let bytes = trim_ows(first.expect("checked above").as_bytes());
-    if bytes.is_empty() || bytes.contains(&b',') || bytes.contains(&b'@') {
-        return Err(HeadError::InvalidHost);
-    }
+fn validate_host(host: Host<'_>, version: Version) -> Result<(), HeadError> {
+    let value = match host {
+        Host::Once(value) => value,
+        Host::Missing if version == Version::HTTP_11 => return Err(HeadError::MissingHost),
+        Host::Missing => return Ok(()),
+        Host::Repeated => return Err(HeadError::InvalidHost),
+    };
+    let bytes = trim_ows(value.as_bytes());
     if is_plain_host(bytes) {
         return Ok(());
+    }
+    if bytes.is_empty() || bytes.contains(&b',') || bytes.contains(&b'@') {
+        return Err(HeadError::InvalidHost);
     }
     let text = std::str::from_utf8(bytes).map_err(|_| HeadError::InvalidHost)?;
     text.parse::<Authority>()
@@ -497,6 +638,66 @@ fn is_token(value: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_needs_exactly_one_valid_host_wherever_it_is() {
+        let check = |hosts: &[&'static str], version| {
+            let mut results = Vec::new();
+            // Before, between and behind other fields.
+            for position in 0..3 {
+                let mut headers = HeaderMap::new();
+                for index in 0..3 {
+                    if index == position {
+                        for host in hosts {
+                            headers.append(HOST, HeaderValue::from_static(host));
+                        }
+                    }
+                    let other = [CONNECTION, CONTENT_LENGTH, http::header::ACCEPT][index].clone();
+                    headers.append(other, HeaderValue::from_static(["close", "0", "*/*"][index]));
+                }
+                let target = Uri::from_static("/");
+                let semantics = RequestSemantics::of(&Method::GET, &target, version, &headers, true);
+                results.push(semantics.map(|semantics| {
+                    assert_eq!(semantics.body, BodyMode::Fixed(0));
+                    assert_eq!(semantics.persistence, Persistence::Close);
+                }));
+            }
+            results.dedup();
+            assert_eq!(results.len(), 1, "the position of {hosts:?} matters");
+            results.remove(0)
+        };
+        for version in [Version::HTTP_10, Version::HTTP_11] {
+            for valid in ["a.test", " a.test:80 ", "[::1]:80", "a_b"] {
+                assert_eq!(check(&[valid], version), Ok(()), "{valid}");
+            }
+            for invalid in ["", " ", "a,b", "user@a.test", "a b", "a/b"] {
+                assert_eq!(check(&[invalid], version), Err(HeadError::InvalidHost), "{invalid}");
+            }
+            for repeated in [&["a.test", "a.test"][..], &["a.test", "b.test", "a.test"]] {
+                assert_eq!(check(repeated, version), Err(HeadError::InvalidHost));
+            }
+        }
+        assert_eq!(check(&[], Version::HTTP_11), Err(HeadError::MissingHost));
+        assert_eq!(check(&[], Version::HTTP_10), Ok(()));
+    }
+
+    #[test]
+    fn every_target_has_one_form_and_only_its_methods() {
+        let form = |method: &Method, target: &'static str| validate_request_target(method, &Uri::from_static(target)).ok();
+        for (target, get, options, connect) in [
+            ("/", Some(TargetForm::Origin), Some(TargetForm::Origin), None),
+            ("/*?a=b", Some(TargetForm::Origin), Some(TargetForm::Origin), None),
+            ("*", None, Some(TargetForm::Asterisk), None),
+            ("http://a.test", Some(TargetForm::Absolute), Some(TargetForm::Absolute), None),
+            ("http://a.test/b", Some(TargetForm::Absolute), Some(TargetForm::Absolute), None),
+            ("a.test:80", None, None, Some(TargetForm::Authority)),
+            ("a.test", None, None, None),
+        ] {
+            assert_eq!(form(&Method::GET, target), get, "GET {target}");
+            assert_eq!(form(&Method::OPTIONS, target), options, "OPTIONS {target}");
+            assert_eq!(form(&Method::CONNECT, target), connect, "CONNECT {target}");
+        }
+    }
 
     #[test]
     fn plain_hosts_are_a_subset_of_valid_authorities() {

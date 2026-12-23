@@ -62,11 +62,21 @@ impl Default for DrainConfig {
 /// can be retained, sent to other threads, or kept past the connection and
 /// runtime without holding the body endpoint or any receive pool.
 pub struct Incoming {
-    consumer: Option<IncomingConsumer>,
+    source: Source,
     size: SizeHint,
     trailers: TrailerHint,
     trailers_seen: bool,
     drain: DrainConfig,
+}
+
+/// Where the rest of a body comes from.
+enum Source {
+    /// Nothing is left.
+    End,
+    /// All of the content is here. The driver is done with it.
+    Whole(Bytes),
+    /// The driver delivers one frame at a time.
+    Driver(IncomingConsumer),
 }
 
 impl Incoming {
@@ -82,7 +92,7 @@ impl Incoming {
     /// dropping this future abandons the body; the driver cancels and settles
     /// pending reads. This operation itself does not wait for driver completion.
     pub async fn drain(mut self, max_payload_bytes: u64) -> Result<(), Error> {
-        if let Some(consumer) = &self.consumer {
+        if let Source::Driver(consumer) = &self.source {
             consumer.drain_budget(max_payload_bytes, self.drain.wire_allowance);
         }
         // A timeout too large to represent as a deadline never elapses.
@@ -112,11 +122,22 @@ impl Incoming {
     /// Used only when protocol semantics establish that no body frames remain.
     pub(crate) fn empty() -> Self {
         Self {
-            consumer: None,
+            source: Source::End,
             size: SizeHint::with_exact(0),
             trailers: TrailerHint::None,
             trailers_seen: false,
             drain: DrainConfig::default(),
+        }
+    }
+
+    /// A body whose whole content has arrived. It needs nothing from the driver,
+    /// and the driver learns nothing from it.
+    #[cfg(all(feature = "http1", feature = "client"))]
+    pub(crate) fn whole(content: Bytes) -> Self {
+        Self {
+            size: SizeHint::with_exact(content.len() as u64),
+            source: Source::Whole(content),
+            ..Self::empty()
         }
     }
 
@@ -126,7 +147,7 @@ impl Incoming {
         (
             producer,
             Self {
-                consumer: Some(consumer),
+                source: Source::Driver(consumer),
                 size,
                 trailers,
                 trailers_seen: false,
@@ -142,7 +163,7 @@ impl Incoming {
     }
 
     fn finish(&mut self) {
-        self.consumer = None;
+        self.source = Source::End;
         self.size = SizeHint::with_exact(0);
         self.trailers = TrailerHint::None;
     }
@@ -184,8 +205,14 @@ impl Body for Incoming {
     type Error = Error;
 
     async fn next_frame(&mut self) -> Result<Option<Frame<Bytes>>, Error> {
-        let Some(consumer) = &mut self.consumer else {
-            return Ok(None);
+        let consumer = match &mut self.source {
+            Source::End => return Ok(None),
+            Source::Whole(content) => {
+                let content = std::mem::take(content);
+                self.finish();
+                return Ok(Some(Frame::data(content)));
+            }
+            Source::Driver(consumer) => consumer,
         };
         let result = match consumer.take().await {
             Ok(Some(frame)) => self.observe(&frame).map(|()| Some(frame)),
@@ -219,7 +246,7 @@ impl Body for Incoming {
 
     #[inline]
     fn is_end_stream(&self) -> bool {
-        self.consumer.is_none()
+        matches!(self.source, Source::End)
     }
 }
 
@@ -256,6 +283,28 @@ mod tests {
         future.poll(&mut Context::from_waker(Waker::noop()))
     }
 
+    #[cfg(all(feature = "http1", feature = "client"))]
+    #[test]
+    fn whole_content_is_one_frame_and_respects_drain_limits() {
+        karmaio::Runtime::new().unwrap().block_on(async {
+            let mut body = Incoming::whole(Bytes::from_static(b"abc"));
+            assert_eq!(body.size_hint().exact(), Some(3));
+            assert!(!body.is_end_stream());
+            let frame = body.next_frame().await.unwrap().unwrap();
+            assert_eq!(frame.into_data().unwrap().as_ref(), b"abc");
+            assert_eq!(body.size_hint().exact(), Some(0));
+            assert!(body.is_end_stream());
+            assert!(body.next_frame().await.unwrap().is_none());
+
+            Incoming::whole(Bytes::from_static(b"abc")).drain(3).await.unwrap();
+            let error = Incoming::whole(Bytes::from_static(b"abc")).drain(2).await.unwrap_err();
+            assert_eq!(
+                error.detail(),
+                Some(ErrorDetail::IncomingLimit(LimitKind::DrainPayload))
+            );
+        });
+    }
+
     #[test]
     fn exact_zero_does_not_hide_trailers_or_disconnect() {
         let (mut producer, mut incoming) = Incoming::channel(SizeHint::with_exact(0), TrailerHint::MayHave);
@@ -267,14 +316,12 @@ mod tests {
         let mut trailers = http::HeaderMap::new();
         trailers.insert("x-end", http::HeaderValue::from_static("yes"));
         {
-            let mut offer = pin!(producer.offer(Frame::trailers(trailers)));
-            assert!(poll(offer.as_mut()).is_pending());
+            producer.deliver(Frame::trailers(trailers));
             let mut next = pin!(incoming.next_frame());
             let Poll::Ready(Ok(Some(frame))) = poll(next.as_mut()) else {
                 panic!("missing trailers")
             };
             assert_eq!(frame.trailers_ref().unwrap()["x-end"], "yes");
-            assert!(matches!(poll(offer.as_mut()), Poll::Ready(Ok(()))));
         }
         assert_eq!(incoming.trailer_hint(), TrailerHint::None);
         assert!(!incoming.is_end_stream());
@@ -326,12 +373,10 @@ mod tests {
         let bytes = Bytes::from(b"payload".to_vec());
         let pointer = bytes.as_ptr();
         let data = {
-            let mut offer = pin!(producer.offer(Frame::data(bytes)));
-            assert!(poll(offer.as_mut()).is_pending());
+            producer.deliver(Frame::data(bytes));
             let Poll::Ready(Ok(Some(frame))) = poll(pin!(incoming.next_frame())) else {
                 panic!("missing payload")
             };
-            assert!(matches!(poll(offer.as_mut()), Poll::Ready(Ok(()))));
             frame.into_data().unwrap()
         };
         assert_eq!(incoming.size_hint().exact(), Some(0));

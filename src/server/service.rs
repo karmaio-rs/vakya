@@ -157,13 +157,7 @@ mod tests {
         service::service_fn,
     };
     use bytes::Bytes;
-    use std::{
-        cell::Cell,
-        convert::Infallible,
-        future::Future,
-        pin::pin,
-        task::{Context, Poll, Waker},
-    };
+    use std::{cell::Cell, convert::Infallible};
 
     #[test]
     fn plain_services_borrow_local_state_and_preserve_body_ownership() {
@@ -174,7 +168,7 @@ mod tests {
                 Ok::<_, Infallible>(Response::new(request.into_body()))
             });
             let (mut producer, incoming) = Incoming::channel(SizeHint::with_exact(1), TrailerHint::None);
-            let (context, _receiver, _upgrade) = super::super::context::channel();
+            let (context, _receiver, _upgrade) = super::super::context::channel(&mut Default::default());
             let mut incoming = HttpService::call(&service, Request::new(incoming), context)
                 .await
                 .unwrap()
@@ -183,19 +177,9 @@ mod tests {
             assert!(!producer.is_abandoned());
             let bytes = Bytes::from_static(b"x");
             let address = bytes.as_ptr();
-            let mut offer = pin!(producer.offer(Frame::data(bytes)));
-            assert!(
-                offer
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
+            producer.deliver(Frame::data(bytes));
             let frame = incoming.next_frame().await.unwrap().unwrap();
             assert_eq!(frame.data_ref().unwrap().as_ref().as_ptr(), address);
-            assert!(matches!(
-                offer.as_mut().poll(&mut Context::from_waker(Waker::noop())),
-                Poll::Ready(Ok(()))
-            ));
         });
     }
 
@@ -219,7 +203,7 @@ mod tests {
                 Err::<Response<crate::body::Empty>, _>(reason.as_str())
             });
             let (_producer, incoming) = Incoming::channel(SizeHint::with_exact(0), TrailerHint::None);
-            let (context, receiver, _upgrade) = super::super::context::channel();
+            let (context, receiver, _upgrade) = super::super::context::channel(&mut Default::default());
             let result = service.call(Request::new(incoming), context).await;
             assert_eq!(result.unwrap_err(), "local failure");
             assert!(receiver.close_flag().get());
