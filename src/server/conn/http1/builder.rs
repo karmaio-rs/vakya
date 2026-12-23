@@ -126,9 +126,7 @@ impl Builder {
 
     /// Create a connection from established, independently splittable Karmaio I/O.
     /// The caller must have selected HTTP/1 on any negotiated transport.
-    /// Transports with a Karmaio managed receive path, such as TCP on Linux, use
-    /// it while idle unless [`Self::managed_receive`] is disabled; others use
-    /// ordinary reads. No dialing, accepting, or spawning occurs here. Any [`HttpService`] works: a plain service over
+    /// No dialing, accepting, or spawning occurs here. Any [`HttpService`] works: a plain service over
     /// `Request<Incoming>`, or [`crate::server::with_context`] for request controls.
     /// Its error can be any [`std::error::Error`], `Box<dyn std::error::Error>`, or another
     /// type that converts into that box.
@@ -237,10 +235,10 @@ mod timeout_tests {
     }
 
     #[test]
-    fn managed_receive_defaults_to_enabled_and_can_be_disabled() {
+    fn managed_receive_is_off_until_it_is_enabled() {
         let mut builder = Builder::new();
-        assert!(builder.config.h1.managed_receive);
-        builder.managed_receive(false);
         assert!(!builder.config.h1.managed_receive);
+        builder.managed_receive(true);
+        assert!(builder.config.h1.managed_receive);
     }
 }

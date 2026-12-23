@@ -41,7 +41,7 @@ impl Default for Config {
             write_progress_timeout: None,
             max_read: 256 * 1024,
             max_retained: None,
-            managed_receive: true,
+            managed_receive: false,
         }
     }
 }
@@ -226,15 +226,20 @@ macro_rules! shared_builder_setters {
         }
 
         /// Wait for input with Karmaio managed receives where the transport
-        /// supports them. Defaults to `true`.
+        /// supports them. Defaults to `false`: each connection reads into a
+        /// buffer of its own, which takes about 4 KiB while it is idle.
         ///
-        /// On Linux, TCP and Unix streams then wait with an io_uring receive
-        /// into a runtime pool buffer chosen when data arrives, so an idle
-        /// connection holds no receive buffer; this requires Linux 6.12+ with
-        /// io_uring enabled, and the runtime pool must be available. Other
-        /// transports and platforms always use ordinary reads. Set `false` to
-        /// use ordinary reads everywhere, for example when the runtime pool is
-        /// sized for the application's own receives.
+        /// Enable this for very many connections that are mostly idle. On Linux,
+        /// TCP and Unix streams then wait with an io_uring receive into a buffer
+        /// of the runtime's pool, chosen when data arrives, so an idle connection
+        /// holds no receive buffer. This requires Linux 6.12+ with io_uring
+        /// enabled. Other transports and platforms always use ordinary reads.
+        ///
+        /// All connections of a runtime share its pool. Give it as many buffers
+        /// as connections may receive at once, with
+        /// `karmaio::RuntimeBuilder::buffer_pool_size`; the default is 64. A
+        /// connection that finds the pool empty reads into a buffer of its own
+        /// instead, which works but costs an extra operation each time.
         pub fn managed_receive(&mut self, enabled: bool) -> &mut Self {
             self.config.h1.managed_receive = enabled;
             self

@@ -79,8 +79,6 @@ impl Builder {
     /// Create a sender and unboxed driver over established Karmaio I/O.
     /// The caller selects HTTP/1 on negotiated transports and drives `run()`
     /// concurrently with sender operations. No dialing or spawning occurs.
-    /// Transports with a Karmaio managed receive path, such as TCP on Linux,
-    /// use it while idle unless [`Self::managed_receive`] is disabled.
     #[allow(clippy::type_complexity)] // Preserve concrete halves and an unboxed future without transport erasure.
     pub fn handshake<I, B>(
         &self,

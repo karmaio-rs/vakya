@@ -45,7 +45,7 @@ See the [API documentation](https://docs.rs/vakya) for the complete public surfa
 
 ## Platform notes
 
-On Linux, TCP and Unix connections wait for input with io_uring managed receive, so idle connections hold no receive buffer; that path requires Linux **6.12+** with io_uring enabled. Disable it with `managed_receive(false)` on the HTTP/1 builder.
+Each connection reads into a buffer of its own, which takes about 4 KB while it is idle. Servers with very many idle connections on Linux can enable `managed_receive(true)` on the HTTP/1 builder instead: TCP and Unix connections then wait with an io_uring managed receive and hold no receive buffer. That path requires Linux **6.12+** with io_uring enabled. Set `buffer_pool_size` on the Karmaio runtime to the number of connections that may receive at once.
 The library does not perform any runtime checks, so it is up to you to ensure that the Linux kernel baseline is met.
 
 ## Examples

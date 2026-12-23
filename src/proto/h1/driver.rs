@@ -61,7 +61,8 @@ fn poll_operation<F: Future>(mut slot: Pin<&mut Option<F>>, cx: &mut Context<'_>
 /// Where the bytes of a receive go.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Space {
-    /// A buffer of the runtime's pool, chosen when data arrives. A connection
+    /// A buffer of the runtime's pool, chosen when data arrives, if the
+    /// application enabled that. A connection
     /// that waits this way holds no memory for it. Transports that cannot do
     /// this, and an empty pool, use a buffer of the connection instead.
     Pool,
