@@ -28,26 +28,28 @@ pub(in crate::proto::h1) struct HeadParser<R> {
 
 #[derive(Debug)]
 enum HeadScan {
-    Scanning { scanned: usize, line: ScanLine },
-    Complete { length: usize },
+    Scanning {
+        /// Input already searched for line ends.
+        scanned: usize,
+        /// Where the line that is still incomplete starts.
+        line: usize,
+        /// Whether a line with content came before it. Blank lines ahead of
+        /// the start line are skipped, and the first one after it ends the head.
+        started: bool,
+    },
+    Complete {
+        length: usize,
+    },
 }
 
 impl Default for HeadScan {
     fn default() -> Self {
         Self::Scanning {
             scanned: 0,
-            line: ScanLine::Leading,
+            line: 0,
+            started: false,
         }
     }
-}
-
-#[derive(Debug, Default)]
-enum ScanLine {
-    #[default]
-    Leading,
-    Content,
-    End,
-    EndCr,
 }
 
 impl HeadScan {
@@ -62,25 +64,49 @@ impl HeadScan {
             *self = Self::default();
         }
 
-        let Self::Scanning { scanned, line } = self else {
+        let Self::Scanning { scanned, line, started } = self else {
             unreachable!("complete scan returned above")
         };
-        for &byte in &input[*scanned..] {
-            *scanned += 1;
-            if matches!((&*line, byte), (ScanLine::End | ScanLine::EndCr, b'\n')) {
-                let length = *scanned;
-                *self = Self::Complete { length };
-                return Some(length);
+        while let Some(offset) = find_newline(&input[*scanned..]) {
+            let end = *scanned + offset;
+            let content = &input[*line..end];
+            *scanned = end + 1;
+            *line = end + 1;
+            if !*started {
+                *started = content.iter().any(|&byte| byte != b'\r');
+            } else if matches!(content, b"" | b"\r") {
+                *self = Self::Complete { length: end + 1 };
+                return Some(end + 1);
             }
-            *line = match (&*line, byte) {
-                (ScanLine::Leading, b'\r' | b'\n') => ScanLine::Leading,
-                (ScanLine::End, b'\r') => ScanLine::EndCr,
-                (_, b'\n') => ScanLine::End,
-                _ => ScanLine::Content,
-            };
         }
+        *scanned = input.len();
         None
     }
+}
+
+/// The index of the first `\n`, searching eight bytes at a time.
+///
+/// Every byte of every head passes through here before httparse sees it.
+fn find_newline(input: &[u8]) -> Option<usize> {
+    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
+    const HIGH_BITS: u64 = u64::from_ne_bytes([0x80; 8]);
+    const NEWLINES: u64 = u64::from_ne_bytes([b'\n'; 8]);
+
+    let (words, rest) = input.as_chunks::<8>();
+    for (index, word) in words.iter().enumerate() {
+        // A newline becomes a zero byte. Subtracting one borrows into the high
+        // bit of the lowest zero byte. Bytes above it can be marked by mistake,
+        // but the lowest mark is always right, and it is the first in memory.
+        let difference = u64::from_le_bytes(*word) ^ NEWLINES;
+        let zeros = difference.wrapping_sub(ONES) & !difference & HIGH_BITS;
+        if zeros != 0 {
+            return Some(index * 8 + zeros.trailing_zeros() as usize / 8);
+        }
+    }
+    let searched = words.len() * 8;
+    rest.iter()
+        .position(|&byte| byte == b'\n')
+        .map(|offset| searched + offset)
 }
 
 impl<R> HeadParser<R> {
@@ -322,5 +348,66 @@ fn map_response_error(error: httparse::Error) -> HeadError {
         httparse::Error::HeaderName | httparse::Error::HeaderValue => HeadError::InvalidHeader,
         httparse::Error::Version => HeadError::UnsupportedVersion,
         httparse::Error::NewLine | httparse::Error::Status | httparse::Error::Token => HeadError::InvalidStartLine,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The terminator rule, one byte at a time.
+    fn reference(input: &[u8]) -> Option<usize> {
+        #[derive(Clone, Copy)]
+        enum Line {
+            Leading,
+            Content,
+            End,
+            EndCr,
+        }
+        let mut line = Line::Leading;
+        for (index, &byte) in input.iter().enumerate() {
+            line = match (line, byte) {
+                (Line::End | Line::EndCr, b'\n') => return Some(index + 1),
+                (Line::Leading, b'\r' | b'\n') => Line::Leading,
+                (Line::End, b'\r') => Line::EndCr,
+                (_, b'\n') => Line::End,
+                _ => Line::Content,
+            };
+        }
+        None
+    }
+
+    #[test]
+    fn terminator_is_found_in_every_short_input_at_every_split() {
+        for length in 0..=9_u32 {
+            for number in 0..3_usize.pow(length) {
+                let input: Vec<u8> = (0..length)
+                    .map(|digit| b"\r\na"[number / 3_usize.pow(digit) % 3])
+                    .collect();
+                let expected = reference(&input);
+                assert_eq!(HeadScan::default().complete(&input), expected, "{input:?}");
+                for split in 0..=input.len() {
+                    let mut scan = HeadScan::default();
+                    if scan.complete(&input[..split]).is_none() {
+                        assert_eq!(scan.complete(&input), expected, "{input:?} split at {split}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn newline_search_finds_the_first_one_among_similar_bytes() {
+        // 0x0b directly after a newline is what the borrow marks by mistake.
+        for filler in [0x00, 0x09, 0x0b, 0x7f, 0x8a, 0xff] {
+            for length in 0..40 {
+                let mut input = vec![filler; length];
+                assert_eq!(find_newline(&input), None);
+                for index in (0..length).rev() {
+                    input[index] = b'\n';
+                    assert_eq!(find_newline(&input), Some(index), "{filler:#x} {length}");
+                }
+            }
+        }
     }
 }

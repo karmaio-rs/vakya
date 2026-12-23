@@ -217,10 +217,30 @@ fn validate_host(headers: &HeaderMap, version: Version) -> Result<(), HeadError>
     if bytes.is_empty() || bytes.contains(&b',') || bytes.contains(&b'@') {
         return Err(HeadError::InvalidHost);
     }
+    if is_plain_host(bytes) {
+        return Ok(());
+    }
     let text = std::str::from_utf8(bytes).map_err(|_| HeadError::InvalidHost)?;
     text.parse::<Authority>()
         .map(|_| ())
         .map_err(|_| HeadError::InvalidHost)
+}
+
+/// Whether a Host value is a plain name or IPv4 address with an optional port.
+///
+/// Nearly every request has one, and parsing an [`Authority`] allocates. This
+/// accepts only values that parse as one; anything else takes the full parser.
+fn is_plain_host(host: &[u8]) -> bool {
+    let name = host
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+        .count();
+    match &host[name..] {
+        _ if name == 0 => false,
+        [] => true,
+        [b':', port @ ..] => (1..=4).contains(&port.len()) && port.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
 }
 
 pub(in crate::proto::h1) fn parse_content_length(headers: &HeaderMap) -> Result<Option<u64>, HeadError> {
@@ -472,4 +492,29 @@ fn for_each_list_member(
 
 fn is_token(value: &[u8]) -> bool {
     !value.is_empty() && value.iter().all(|byte| is_tchar(*byte))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_hosts_are_a_subset_of_valid_authorities() {
+        let parses = |host: &str| host.parse::<Authority>().is_ok();
+        for plain in ["localhost", "example.test", "a-b.example:8080", "127.0.0.1:1", "X.Y"] {
+            assert!(is_plain_host(plain.as_bytes()) && parses(plain), "{plain}");
+        }
+        for other in [
+            "", ":80", "a:", "a:12345", "a:8o", "[::1]:80", "a_b", "a b", "a@b", "a/b", "a:1:2",
+        ] {
+            assert!(!is_plain_host(other.as_bytes()), "{other}");
+        }
+        // Every short value over the characters that matter.
+        for number in 0..5_usize.pow(5) {
+            let host: String = (0..5)
+                .map(|digit| ['a', '1', '.', '-', ':'][number / 5_usize.pow(digit) % 5])
+                .collect();
+            assert!(!is_plain_host(host.as_bytes()) || parses(&host), "{host}");
+        }
+    }
 }
