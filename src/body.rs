@@ -103,6 +103,19 @@ pub trait Body {
     fn recycle(&mut self, data: Self::Data) {
         drop(data);
     }
+
+    /// Tells the body that its consumer needs all of the remaining content, up to
+    /// `max_bytes`, before it can use any.
+    ///
+    /// A body that receives its content can then wait for all of it and yield a
+    /// single frame, which saves the consumer from joining many. This is only
+    /// advice: the consumer has to accept any number of frames, and it still
+    /// enforces its own limit. The advice holds until the body ends.
+    /// [`BodyExt::collect`] gives it. Bodies that wrap another one pass it on.
+    #[inline]
+    fn prefer_whole(&mut self, max_bytes: usize) {
+        let _ = max_bytes;
+    }
 }
 
 impl<B: Body + ?Sized> Body for &mut B {
@@ -132,6 +145,11 @@ impl<B: Body + ?Sized> Body for &mut B {
     #[inline]
     fn recycle(&mut self, data: Self::Data) {
         (**self).recycle(data);
+    }
+
+    #[inline]
+    fn prefer_whole(&mut self, max_bytes: usize) {
+        (**self).prefer_whole(max_bytes);
     }
 }
 

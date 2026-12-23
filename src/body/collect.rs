@@ -34,6 +34,7 @@ async fn collect_into<B: Body + ?Sized>(
     if hint.lower() > max_length {
         return Err(CollectError::LimitExceeded { limit: max_bytes });
     }
+    body.prefer_whole(max_bytes);
     let shareable = shares_without_copy::<B::Data>();
     let mut data: Option<Vec<u8>> = None;
     let mut len = 0;

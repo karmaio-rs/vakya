@@ -26,7 +26,7 @@ use crate::{
             ReceiveBody, Want,
             client::{Answer, Core, Permission, Prepared},
         },
-        driver::{Cause, End, Fed, Production, Space, TURNS, abort_error, arrived, feed_body, incoming},
+        driver::{Cause, End, Fed, Production, Space, TURNS, abort_error, arrived, feed_body, incoming, missing},
         exchange::Outcome,
         link::{Arrival, Link, Progress},
         transfer::{Filled, Outbound, Target},
@@ -473,7 +473,11 @@ where
             },
             Want::Body { remaining } if self.hungry => {
                 timeout = self.config.h1.body_progress_timeout;
-                (Space::Own, self.link.size.body(remaining))
+                let body = self.exchange.as_ref().and_then(|exchange| exchange.incoming.as_ref());
+                match body.and_then(|body| missing(body, &self.core, self.link.unread())) {
+                    Some(missing) => (Space::Whole, missing),
+                    None => (Space::Own, self.link.size.body(remaining)),
+                }
             }
             _ => return Ok(None),
         };

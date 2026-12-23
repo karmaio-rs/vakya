@@ -212,7 +212,9 @@ macro_rules! shared_builder_setters {
         ///
         /// Reads start small and grow while they fill up, so only a fast upload or
         /// download uses the largest size. Up to that many bytes are allocated for
-        /// each connection that transfers at such a speed. Defaults to 256 KiB
+        /// each connection that transfers at such a speed. A body of known length
+        /// that is collected with [`BodyExt::collect`](crate::body::BodyExt::collect)
+        /// is received in one piece instead, within the limit given there. Defaults to 256 KiB
         /// reads and 512 KiB retained, or more when an incoming head, trailer, or
         /// chunk-line limit needs it. An explicit `retained` is never raised, so a
         /// head that does not fit in it is rejected even when

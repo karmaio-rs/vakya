@@ -7,14 +7,14 @@
 //! and keeps polling.
 use super::{
     BodyMode,
-    core::{Event, ReceiveBody},
+    core::{Event, ReceiveBody, Want},
     link::Link,
     transfer::{Filled, Outbound, Target},
 };
 use crate::{
     body::{
         Frame, Incoming, SizeHint, TrailerHint,
-        incoming::IncomingProducer,
+        incoming::{Delivery, IncomingProducer},
         pipe::ConsumerState,
     },
     connection::{ConnectionControl, Shutdown},
@@ -68,6 +68,9 @@ pub(super) enum Space {
     Pool,
     /// The connection's own buffer, behind what it holds already.
     Own,
+    /// The same, with room for all that is missing of a body which the application
+    /// wants as a whole.
+    Whole,
 }
 
 /// The operations that a connection has in flight.
@@ -316,6 +319,23 @@ pub(super) enum Fed {
     Failed(Error),
 }
 
+/// How much is missing of a body that the application wants as a whole. `None` if
+/// it can get what there is: all of it, or any part.
+pub(super) fn missing<C: ReceiveBody>(producer: &IncomingProducer, core: &C, buffered: usize) -> Option<usize> {
+    match (producer.delivery(), core.wants()) {
+        (
+            Delivery::Whole,
+            Want::Body {
+                remaining: Some(remaining),
+            },
+        ) => usize::try_from(remaining)
+            .ok()?
+            .checked_sub(buffered)
+            .filter(|&missing| missing > 0),
+        _ => None,
+    }
+}
+
 /// Gives the application what it asked for of a body. `buffer` is `None` while a
 /// receive has it. Without `cx` the caller looks again before it waits.
 pub(super) fn feed_body<C: ReceiveBody>(
@@ -346,6 +366,9 @@ pub(super) fn feed_body<C: ReceiveBody>(
     let Some(buffer) = buffer else {
         return Fed::Hungry;
     };
+    if missing(producer, core, buffer.len()).is_some() {
+        return Fed::Hungry;
+    }
     let before = buffer.len();
     let event = match core.poll_event(buffer) {
         Ok(event) => event,

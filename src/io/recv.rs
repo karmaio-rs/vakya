@@ -115,6 +115,14 @@ impl RecvBuffer {
         Ok(self.lend(target))
     }
 
+    /// Like [`Self::start_read`], for the missing `length` bytes of a payload that
+    /// goes to the application in one piece. The caller bounds them: the limit of
+    /// this buffer is for input that the connection has to keep.
+    pub(crate) fn start_payload(&mut self, length: usize) -> Slice<BytesMut> {
+        debug_assert!(length > 0);
+        self.lend(length)
+    }
+
     fn lend(&mut self, length: usize) -> Slice<BytesMut> {
         let start = self.len();
         let mut bytes = mem::take(&mut self.bytes);

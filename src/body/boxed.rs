@@ -11,6 +11,7 @@ trait ErasedBody<D, E> {
     fn trailer_hint(&self) -> TrailerHint;
     fn is_end_stream(&self) -> bool;
     fn recycle(&mut self, data: D);
+    fn prefer_whole(&mut self, max_bytes: usize);
 }
 
 impl<B: Body> ErasedBody<B::Data, B::Error> for B {
@@ -33,6 +34,10 @@ impl<B: Body> ErasedBody<B::Data, B::Error> for B {
     #[inline]
     fn recycle(&mut self, data: B::Data) {
         Body::recycle(self, data);
+    }
+    #[inline]
+    fn prefer_whole(&mut self, max_bytes: usize) {
+        Body::prefer_whole(self, max_bytes);
     }
 }
 
@@ -88,5 +93,9 @@ impl<D: IoBuf, E> Body for BoxBody<'_, D, E> {
     #[inline]
     fn recycle(&mut self, data: D) {
         self.body.recycle(data);
+    }
+    #[inline]
+    fn prefer_whole(&mut self, max_bytes: usize) {
+        self.body.prefer_whole(max_bytes);
     }
 }

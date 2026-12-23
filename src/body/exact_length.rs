@@ -116,6 +116,12 @@ impl<B: Body> Body for ExactLength<B> {
             body.recycle(data);
         }
     }
+    #[inline]
+    fn prefer_whole(&mut self, max_bytes: usize) {
+        if let Some(body) = &mut self.body {
+            body.prefer_whole(max_bytes);
+        }
+    }
 }
 
 /// Source failure or violation of an exact-length body contract.

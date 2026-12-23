@@ -95,6 +95,12 @@ impl<B: Body> Body for Limited<B> {
             body.recycle(data);
         }
     }
+    #[inline]
+    fn prefer_whole(&mut self, max_bytes: usize) {
+        if let Some(body) = &mut self.body {
+            body.prefer_whole(max_bytes.min(usize::try_from(self.remaining).unwrap_or(usize::MAX)));
+        }
+    }
 }
 
 /// A source failure or configured streaming payload limit violation.

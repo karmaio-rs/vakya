@@ -156,6 +156,7 @@ where
             return Ok(Some(reception));
         }
         let vacancy = match space {
+            Space::Whole => self.buffer.start_payload(length),
             Space::Pool | Space::Own => self.buffer.start_read(length)?,
         };
         self.read_limit = Limit::starting(after(timeout));

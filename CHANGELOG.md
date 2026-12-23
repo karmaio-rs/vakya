@@ -13,6 +13,7 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 - `half_close` and `unread_body_limit` for HTTP/1 servers.
 - `CloseReason::UploadRejected` reports a peer that responded without taking the whole request.
 - Services can return any error that converts into `Box<dyn std::error::Error>`, including that box itself.
+- `Body::prefer_whole` tells a body that its consumer needs all of the content at once. `collect` calls it, and bodies that wrap another one should pass it on.
 - `UploadControl::finished` waits until a request's upload is over, whether it was sent, failed, or was aborted.
 
 ### Changed (breaking)
@@ -38,6 +39,7 @@ The project follows [Semantic Versioning](https://semver.org/). Before 1.0, brea
 - The connection decides the HTTP version of the messages it sends. Requests marked HTTP/2 or HTTP/3 are sent as HTTP/1.1, and responses use the version of their request. Before, forwarding an HTTP/2 message failed, and a response marked HTTP/1.0 was sent as such to HTTP/1.1 clients.
 - A server that closes a connection before the client finished sending discards input after its response, until the client closes or for up to one second, so that the client receives the response instead of a connection reset. This applies to services that respond without reading a large body, and to 400, 408, and 431 replies to rejected request heads.
 - An HTTP/1 server that answers without reading the whole request body reads and discards up to 64 KB more, so that the connection can serve the next request. Before, it closed the connection unless all of the body had arrived.
+- `collect` gets an HTTP/1 body of known length, up to 16 MB, in one piece and no longer copies it. `read_buffer_limits` does not bound such a body. The limit that is given to `collect` does.
 - HTTP/1 connections remember how large their last messages were, so that a body can arrive with its head. A server connection that received uploads therefore keeps more memory while it is idle, up to about the size of the last one.
 - A response body is asked for its next frame while the previous one is still being written.
 - HTTP/1 servers and clients are rebuilt around one state per connection, and spend much less time per message. The gain is largest for many small requests and for requests with many headers.

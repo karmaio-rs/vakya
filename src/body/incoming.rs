@@ -1,22 +1,38 @@
 use super::{Body, Frame, SizeHint, TrailerHint, frame::Kind, pipe};
 use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind, TimeoutPhase};
 use bytes::Bytes;
-use std::fmt;
+use std::{cell::Cell, fmt};
 
-/// Incoming-only accounting, stored inline in the rendezvous allocation.
+/// What the application wants of the whole body, stored inline in the rendezvous
+/// allocation.
 #[derive(Default)]
-pub(crate) struct DrainPolicy {
-    remaining: std::cell::Cell<Option<(u64, u64)>>,
+pub(crate) struct Policy {
+    /// What draining may still take: wire bytes and payload.
+    drain: Cell<Option<(u64, u64)>>,
+    delivery: Cell<Delivery>,
 }
 
-pub(crate) type IncomingProducer = pipe::Producer<Frame<Bytes>, Error, DrainPolicy>;
-type IncomingConsumer = pipe::Consumer<Frame<Bytes>, Error, DrainPolicy>;
+/// In which pieces the application gets a body.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Delivery {
+    #[default]
+    AsItArrives,
+    /// All that is left at once. Its length is known.
+    Whole,
+}
+
+/// The longest rest of a body that is delivered in one piece. Its memory is
+/// reserved before it arrives, only because the peer announced it.
+const MAX_WHOLE: u64 = 16 * 1024 * 1024;
+
+pub(crate) type IncomingProducer = pipe::Producer<Frame<Bytes>, Error, Policy>;
+type IncomingConsumer = pipe::Consumer<Frame<Bytes>, Error, Policy>;
 
 impl IncomingProducer {
     /// Charge consumed framing bytes only after a consumer opts into draining.
     #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
     pub(crate) fn charge_drain(&self, bytes: usize, payload: usize) -> Result<(), crate::error::LimitKind> {
-        let Some((wire, data)) = self.policy().remaining.get() else {
+        let Some((wire, data)) = self.policy().drain.get() else {
             return Ok(());
         };
         let data = data
@@ -25,15 +41,20 @@ impl IncomingProducer {
         let wire = wire
             .checked_sub(bytes as u64)
             .ok_or(crate::error::LimitKind::DrainWire)?;
-        self.policy().remaining.set(Some((wire, data)));
+        self.policy().drain.set(Some((wire, data)));
         Ok(())
+    }
+
+    #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
+    pub(crate) fn delivery(&self) -> Delivery {
+        self.policy().delivery.get()
     }
 }
 
 impl IncomingConsumer {
     pub(crate) fn drain_budget(&self, bytes: u64, wire_allowance: u64) {
         self.policy()
-            .remaining
+            .drain
             .set(Some((bytes.saturating_add(wire_allowance), bytes)));
     }
 }
@@ -143,7 +164,7 @@ impl Incoming {
 
     /// Even exact zero retains its endpoint: metadata alone is not completion.
     pub(crate) fn channel(size: SizeHint, trailers: TrailerHint) -> (IncomingProducer, Self) {
-        let (producer, consumer) = pipe::channel_with_policy(DrainPolicy::default());
+        let (producer, consumer) = pipe::channel_with_policy(Policy::default());
         (
             producer,
             Self {
@@ -248,6 +269,16 @@ impl Body for Incoming {
     fn is_end_stream(&self) -> bool {
         matches!(self.source, Source::End)
     }
+
+    #[inline]
+    fn prefer_whole(&mut self, max_bytes: usize) {
+        let limit = MAX_WHOLE.min(max_bytes as u64);
+        if let Source::Driver(consumer) = &self.source
+            && self.size.exact().is_some_and(|length| length <= limit)
+        {
+            consumer.policy().delivery.set(Delivery::Whole);
+        }
+    }
 }
 
 impl fmt::Debug for Incoming {
@@ -269,7 +300,7 @@ mod tests {
     #[test]
     fn drain_limits_distinguish_payload_and_wire_without_partial_charging() {
         use crate::error::LimitKind;
-        let (producer, consumer) = pipe::channel_with_policy::<Frame<Bytes>, Error, _>(DrainPolicy::default());
+        let (producer, consumer) = pipe::channel_with_policy::<Frame<Bytes>, Error, _>(Policy::default());
         assert!(std::ptr::eq(producer.policy(), consumer.policy()));
         assert_eq!(producer.charge_drain(usize::MAX, usize::MAX), Ok(()));
         consumer.drain_budget(2, 1);
@@ -384,5 +415,66 @@ mod tests {
         drop(incoming);
         assert_eq!(data.as_ptr(), pointer);
         assert_eq!(data, b"payload"[..]);
+    }
+
+    #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
+    #[test]
+    fn a_body_comes_whole_if_its_length_is_known_and_allowed() {
+        let exact = SizeHint::with_exact;
+        for (size, limit, expected) in [
+            (exact(10), 10, Delivery::Whole),
+            (exact(10), 9, Delivery::AsItArrives),
+            (exact(MAX_WHOLE), usize::MAX, Delivery::Whole),
+            (exact(MAX_WHOLE + 1), usize::MAX, Delivery::AsItArrives),
+            (exact(u64::MAX), usize::MAX, Delivery::AsItArrives),
+            (SizeHint::new(), usize::MAX, Delivery::AsItArrives),
+        ] {
+            let (producer, mut body) = Incoming::channel(size, TrailerHint::None);
+            assert_eq!(producer.delivery(), Delivery::AsItArrives);
+            body.prefer_whole(limit);
+            assert_eq!(producer.delivery(), expected, "{size:?} {limit}");
+        }
+    }
+
+    #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
+    #[test]
+    fn wrappers_pass_on_that_the_body_is_wanted_whole() {
+        use crate::body::{BodyExt, BoxBody, Either};
+        type Wrap = fn(Incoming) -> BoxBody<'static, Bytes, String>;
+        fn boxed<B: Body<Data = Bytes, Error: fmt::Debug> + 'static>(body: B) -> BoxBody<'static, Bytes, String> {
+            body.map_err(|error| format!("{error:?}")).boxed()
+        }
+        fn ask(mut body: impl Body) {
+            body.prefer_whole(10);
+        }
+        let wraps: [(Wrap, Delivery); 8] = [
+            (|body| boxed(body), Delivery::Whole),
+            (|body| boxed(body.map_data(|data| data)), Delivery::Whole),
+            (|body| boxed(body.inspect_frame(|_| {})), Delivery::Whole),
+            (
+                |body| boxed(body.with_trailers(http::HeaderMap::new())),
+                Delivery::Whole,
+            ),
+            (
+                |body| boxed(body.with_exact_length(10, TrailerHint::None)),
+                Delivery::Whole,
+            ),
+            (|body| boxed(body.limit(10)), Delivery::Whole),
+            // The limit fails such a body, so there is no use in waiting for it.
+            (|body| boxed(body.limit(9)), Delivery::AsItArrives),
+            (|body| boxed(body.boxed()), Delivery::Whole),
+        ];
+        for (index, (wrap, expected)) in wraps.into_iter().enumerate() {
+            let (producer, body) = Incoming::channel(SizeHint::with_exact(10), TrailerHint::None);
+            let mut body = wrap(body);
+            ask(&mut body);
+            assert_eq!(producer.delivery(), expected, "wrapper {index}");
+        }
+        for left in [false, true] {
+            let (producer, body) = Incoming::channel(SizeHint::with_exact(10), TrailerHint::None);
+            let mut body = if left { Either::Left(body) } else { Either::Right(body) };
+            body.prefer_whole(10);
+            assert_eq!(producer.delivery(), Delivery::Whole);
+        }
     }
 }

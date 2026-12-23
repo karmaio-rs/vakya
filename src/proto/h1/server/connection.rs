@@ -13,7 +13,7 @@ use crate::{
             ReceiveBody, Want,
             server::{Closing, Core, Failure, Head, Next},
         },
-        driver::{Cause, End, Fed, Production, Space, TURNS, abort_error, feed_body, incoming},
+        driver::{Cause, End, Fed, Production, Space, TURNS, abort_error, feed_body, incoming, missing},
         encode::BodyMetadata,
         link::{Arrival, Link, Progress},
         transfer::{Filled, Outbound, Target},
@@ -272,7 +272,11 @@ where
             Want::Head => (Space::Own, head),
             Want::Body { remaining } if self.demanded && !self.core.owes_permission() => {
                 timeout = self.config.h1.body_progress_timeout;
-                (Space::Own, self.link.size.body(remaining))
+                let body = self.exchange.as_ref().and_then(|exchange| exchange.body.as_ref());
+                match body.and_then(|body| missing(body, &self.core, unread)) {
+                    Some(missing) => (Space::Whole, missing),
+                    None => (Space::Own, self.link.size.body(remaining)),
+                }
             }
             Want::Discard => (Space::Own, self.link.size.body(None)),
             // Early, to notice a client that leaves while the application works.

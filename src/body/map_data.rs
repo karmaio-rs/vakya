@@ -61,4 +61,8 @@ where
     fn is_end_stream(&self) -> bool {
         self.done || self.body.is_end_stream()
     }
+    #[inline]
+    fn prefer_whole(&mut self, max_bytes: usize) {
+        self.body.prefer_whole(max_bytes);
+    }
 }

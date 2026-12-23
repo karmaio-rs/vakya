@@ -80,6 +80,14 @@ where
             (_, data) => drop(data),
         }
     }
+
+    #[inline]
+    fn prefer_whole(&mut self, max_bytes: usize) {
+        match self {
+            Self::Left(body) => body.prefer_whole(max_bytes),
+            Self::Right(body) => body.prefer_whole(max_bytes),
+        }
+    }
 }
 
 fn map_frame<A, B>(frame: Option<Frame<A>>, map: impl FnOnce(A) -> B) -> Option<Frame<B>> {
@@ -163,6 +171,11 @@ where
     fn recycle(&mut self, data: Self::Data) {
         self.body.recycle(data);
     }
+
+    #[inline]
+    fn prefer_whole(&mut self, max_bytes: usize) {
+        self.body.prefer_whole(max_bytes);
+    }
 }
 
 /// A body that observes frames without changing payloads or metadata.
@@ -209,6 +222,11 @@ impl<B: Body, F: FnMut(&Frame<B::Data>)> Body for InspectFrame<B, F> {
     #[inline]
     fn recycle(&mut self, data: Self::Data) {
         self.body.recycle(data);
+    }
+
+    #[inline]
+    fn prefer_whole(&mut self, max_bytes: usize) {
+        self.body.prefer_whole(max_bytes);
     }
 }
 
@@ -291,6 +309,11 @@ impl<B: Body> Body for WithTrailers<B> {
     #[inline]
     fn recycle(&mut self, data: Self::Data) {
         self.body.recycle(data);
+    }
+
+    #[inline]
+    fn prefer_whole(&mut self, max_bytes: usize) {
+        self.body.prefer_whole(max_bytes);
     }
 }
 
