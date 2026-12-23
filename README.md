@@ -25,7 +25,7 @@ Rust **1.95** or newer is required.
 ```toml
 [dependencies]
 vakya = { version = "0.1", features = ["http1", "client", "server"] }
-karmaio = { version = "0.2", features = ["macros", "net"] }
+karmaio = { version = "0.3", features = ["macros", "net"] }
 ```
 
 No Vakya features are enabled by default:
