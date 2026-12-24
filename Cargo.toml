@@ -1,6 +1,6 @@
 [package]
 name = "vakya"
-version = "0.1.0"
+version = "0.2.0"
 description = "Completion-native HTTP building blocks for the Karmaio runtime"
 repository = "https://github.com/karmaio-rs/vakya"
 documentation = "https://docs.rs/vakya"
