@@ -1,28 +1,28 @@
-//! The parts of a connection driver that do not depend on its role.
+//! The driver of a connection, which is the same for both roles.
 //!
-//! A driver keeps its operations in slots: pinned options that live as long as
+//! A connection is one sequence of steps, and the module of each role spells it
+//! out. Whatever else can happen, such as an upload that goes on, a deadline or a
+//! shutdown, is looked after while a step has to wait. A step that is ready at
+//! once costs nothing beyond itself.
+//!
+//! The driver keeps its operations in slots: pinned options that live as long as
 //! the connection. An operation owns the transport half and the buffer that it
 //! uses, and gives both back when it completes. Emptying a slot in any other way
 //! would lose them, so a driver that wants an operation to end cancels its scope
 //! and keeps polling.
 use super::{
-    BodyMode,
-    core::{Event, ReceiveBody, Want},
-    link::Link,
-    transfer::{Filled, Outbound, Target},
+    core::Output,
+    link::{Arrival, Link, Reception, Transmission},
+    transfer::{Filled, Outbound, Target, shut_down},
 };
 use crate::{
-    body::{
-        Frame, Incoming, SizeHint, TrailerHint,
-        incoming::{Delivery, IncomingProducer},
-        pipe::ConsumerState,
-    },
-    connection::{ConnectionControl, Shutdown},
+    body::{Body, Frame},
+    connection::{ConnectionControl, ConnectionOutcome, ConnectionParts, Shutdown},
     error::{Error, ErrorDetail, ErrorKind, TimeoutPhase},
-    io::recv::RecvBuffer,
-    upgrade::UpgradeKind,
+    io::deadline::after,
+    trace,
+    upgrade::{PendingUpgrade, UpgradeKind, Upgraded},
 };
-use bytes::Bytes;
 use karmaio::{
     buf::IoBuf,
     io::{AsyncRead, AsyncWrite},
@@ -31,123 +31,163 @@ use karmaio::{
 use std::{
     future::poll_fn,
     io,
-    pin::Pin,
+    pin::{Pin, pin},
     task::{Context, Poll, ready},
+    time::{Duration, Instant},
 };
 
 /// How often one poll of a driver starts over before it lets other tasks run.
-pub(super) const TURNS: usize = 16;
+const TURNS: usize = 16;
 
-/// Polls the operation in a slot, and empties the slot when it completes. An
-/// empty slot is pending.
-#[inline(always)]
-pub(super) fn poll_slot<F: Future>(slot: Pin<&mut Option<F>>, cx: &mut Context<'_>) -> Poll<F::Output> {
-    // Most slots are empty at most polls. The call is worth avoiding then.
-    match slot.is_none() {
-        true => Poll::Pending,
-        false => poll_operation(slot, cx),
-    }
-}
+/// How long a connection that ends before its peer finished sending keeps
+/// discarding input. Closing a socket with unread input can reset it and destroy
+/// the response before the peer reads it (RFC 9112, section 9.6).
+const LINGER: Duration = Duration::from_secs(1);
 
-fn poll_operation<F: Future>(mut slot: Pin<&mut Option<F>>, cx: &mut Context<'_>) -> Poll<F::Output> {
-    let Some(operation) = slot.as_mut().as_pin_mut() else {
-        return Poll::Pending;
-    };
-    let output = ready!(operation.poll(cx));
-    slot.set(None);
-    Poll::Ready(output)
-}
+/// The link of a connection with its types spelled out.
+type LinkOf<C> = Link<<C as Role>::Reader, <C as Role>::Writer, <C as Role>::Data>;
 
-/// Where the bytes of a receive go.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Space {
-    /// A buffer of the runtime's pool, chosen when data arrives, if the
-    /// application enabled that. A connection
-    /// that waits this way holds no memory for it. Transports that cannot do
-    /// this, and an empty pool, use a buffer of the connection instead.
-    Pool,
-    /// The connection's own buffer, behind what it holds already.
-    Own,
-    /// The same for the next piece of a body, which prefers what the last piece
-    /// left of the storage.
-    #[cfg(feature = "client")]
-    Piece,
-    /// The same, with room for all that is missing of a body which the application
-    /// wants as a whole.
-    Whole,
-}
-
-/// The operations that a connection has in flight.
+/// The state of a connection in one of the roles.
 ///
-/// `read` and `write` start one. They are fields because the types of their
-/// futures have no names.
-pub(super) struct Operations<'s, FR, FW, SR, SW> {
-    pub(super) reading: Pin<&'s mut Option<FR>>,
-    pub(super) writing: Pin<&'s mut Option<FW>>,
-    pub(super) read: SR,
-    pub(super) write: SW,
+/// It takes every decision, and nothing in it waits. The [`Driver`] asks, carries
+/// out what it is told, and brings back what came of it.
+pub(super) trait Role: Sized {
+    type Reader: AsyncRead + 'static;
+    type Writer: AsyncWrite + 'static;
+    /// The payloads of the bodies that this side sends.
+    type Data: IoBuf;
+
+    /// What is said about a body that fails while it is sent.
+    const BODY_FAILED: &'static str;
+
+    fn control(&self) -> &ConnectionControl;
+
+    /// The link, and the message that goes out through it.
+    fn sending(&mut self) -> (&mut LinkOf<Self>, &mut Output);
+
+    /// The span of the current exchange.
+    fn span(&self) -> &trace::Scope;
+
+    /// Whether an exchange has started and is not over.
+    fn in_exchange(&self) -> bool;
+
+    /// Takes a receive back.
+    fn received(&mut self, reader: Self::Reader, filled: Filled) -> Result<(), Stopped>;
+
+    /// Takes a write back.
+    fn wrote(
+        &mut self,
+        writer: Self::Writer,
+        result: io::Result<usize>,
+        output: Outbound<Self::Data>,
+    ) -> Result<(), Stopped>;
+
+    /// Takes a write back after the last exchange.
+    fn wrote_last(
+        &mut self,
+        writer: Self::Writer,
+        result: io::Result<usize>,
+        output: Outbound<Self::Data>,
+    ) -> Result<(), Error>;
+
+    /// Passes on what arrived, before the current step looks again.
+    fn collected(&mut self, cx: &mut Context<'_>) -> Result<(), Stopped>;
+
+    /// Looks after the application, which the current step may just have run.
+    /// Returns whether it got something.
+    fn attend(&mut self, cx: &mut Context<'_>) -> Result<bool, Stopped>;
+
+    /// The next receive, if input is wanted. `unsettled` tells that the
+    /// application has something new to look at.
+    fn reception(&mut self, unsettled: bool) -> Result<Option<Reception<Self::Reader>>, Stopped>;
+
+    /// Whether the current step only waits for a receive to be in flight.
+    fn awaits_reception(&self) -> bool;
+
+    /// Whether the body that is being sent is still wanted.
+    fn sends_body(&self) -> bool;
+
+    /// The connection is about to wait.
+    fn rest(&mut self, cx: &mut Context<'_>);
+
+    /// Until when the connection may wait.
+    fn deadline(&self) -> Option<Instant>;
+
+    /// Applies the [`Self::deadline`] that has passed.
+    fn expired(&mut self, deadline: Instant) -> Result<(), Stopped>;
+
+    /// Ends what the application still waits for, before the operations in flight
+    /// are awaited.
+    fn close(&mut self);
+
+    #[inline]
+    fn link(&mut self) -> &mut LinkOf<Self> {
+        self.sending().0
+    }
+
+    /// Queues one frame. It is submitted when the sequence has to wait.
+    fn offer<B: Body<Data = Self::Data>>(&mut self, frame: Frame<Self::Data>, body: &mut B) -> Result<(), Stopped> {
+        let (link, message) = self.sending();
+        link.offer(frame, body, message).map_err(|error| self.fail(error))
+    }
+
+    /// Follows a body that has ended, if its last frame did not say so.
+    fn end_body(&mut self) -> Result<(), Stopped> {
+        let (link, message) = self.sending();
+        link.end_body(message).map_err(|error| self.fail(error))
+    }
+
+    /// Ends the connection at once, without telling the peer.
+    #[cold]
+    fn fail(&self, error: Error) -> Stopped {
+        if self.in_exchange() {
+            self.span().failure(error.kind());
+        }
+        Box::new(Stop::Settle {
+            result: Err(error),
+            cause: Cause::Ended,
+        })
+    }
+
+    /// Ends the connection at once because it was asked to, or ran out of time.
+    #[cold]
+    fn abort(&self, kind: ErrorKind) -> Stopped {
+        if self.in_exchange() {
+            self.span().failure(kind);
+        }
+        Box::new(Stop::Settle {
+            result: Err(abort_error(kind)),
+            cause: Cause::Aborted,
+        })
+    }
 }
 
-impl<FR, FW, SR, SW> Operations<'_, FR, FW, SR, SW> {
-    pub(super) fn start_read<R, W, D>(&mut self, link: &Link<'_, R, W, D>, (reader, target): (R, Target))
-    where
-        SR: Fn(R, Target, CancellationToken) -> FR,
-    {
-        self.reading
-            .set(Some((self.read)(reader, target, link.reading.token())));
-    }
+/// Why the sequence of exchanges is over.
+pub(super) enum Stop {
+    /// The connection ends in good order.
+    Finish(Farewell),
+    /// What is in flight is cancelled and awaited.
+    Settle { result: Result<End, Error>, cause: Cause },
+    /// Both messages are complete, and the transport goes to a new owner.
+    HandOff(UpgradeKind),
+}
 
-    pub(super) fn start_write<R, W, D>(&mut self, link: &Link<'_, R, W, D>, (writer, output): (W, Outbound<D>))
-    where
-        SW: Fn(W, Outbound<D>, CancellationToken) -> FW,
-    {
-        self.writing
-            .set(Some((self.write)(writer, output, link.writing.token())));
-    }
+/// Boxed, because it happens once and the result of every step carries it.
+pub(super) type Stopped = Box<Stop>;
 
-    /// Cancels what is in flight, and waits until all of it is back.
-    pub(super) async fn settle<R, W, D>(
-        &mut self,
-        link: &mut Link<'_, R, W, D>,
-        control: &ConnectionControl,
-        mut result: Result<End, Error>,
-        mut cause: Cause,
-    ) -> Result<End, Error>
-    where
-        R: AsyncRead + 'static,
-        W: AsyncWrite + 'static,
-        D: IoBuf,
-        FR: Future<Output = (R, Filled)>,
-        FW: Future<Output = (W, io::Result<usize>, Outbound<D>)>,
-    {
-        link.reading.cancel();
-        link.writing.cancel();
-        poll_fn(|cx| {
-            if control.poll_shutdown(cx) == Shutdown::Aborted && result.is_ok() {
-                result = Err(abort_error(ErrorKind::Canceled));
-                cause = Cause::Aborted;
-            }
-            let mut failed = None;
-            if let Poll::Ready((reader, filled)) = poll_slot(self.reading.as_mut(), cx) {
-                failed = link.received(reader, filled).err();
-            }
-            if let Poll::Ready((writer, written, output)) = poll_slot(self.writing.as_mut(), cx) {
-                failed = link.wrote(writer, written, output).err().or(failed);
-            }
-            if cause == Cause::Aborted
-                && let Some(error) = failed.filter(|error| !error.is_canceled())
-            {
-                result = Err(error);
-            }
-            match self.reading.is_none() && self.writing.is_none() {
-                true => Poll::Ready(()),
-                false => Poll::Pending,
-            }
-        })
-        .await;
-        link.give_up_output();
-        result
-    }
+/// What one step of the sequence has come to.
+pub(super) type Step<T> = Poll<Result<T, Stopped>>;
+
+/// The end of a connection in good order: remaining output is sent, and the
+/// writer is shut down.
+pub(super) struct Farewell {
+    /// What the connection comes to if nothing else goes wrong.
+    pub(super) result: Result<(), Error>,
+    /// Whether to discard input afterwards, until the peer closes.
+    pub(super) linger: bool,
+    /// Whether the peer closed its side before. Then there may be nothing left to
+    /// shut down, and a failure to do so means nothing.
+    pub(super) peer_closed: bool,
 }
 
 /// How a connection ended.
@@ -167,264 +207,420 @@ pub(super) enum Cause {
 }
 
 /// Why a connection could not end in good order.
-pub(super) enum Interruption {
+enum Interruption {
     Failed(Error),
     Aborted(ErrorKind),
 }
 
-pub(super) fn abort_error(kind: ErrorKind) -> Error {
+/// Which time has run out.
+enum Elapsed {
+    /// That of an operation, which is cancelled now.
+    Operation,
+    /// The one that the caller asked for.
+    Deadline,
+}
+
+fn abort_error(kind: ErrorKind) -> Error {
     Error::new(kind, "connection shutdown requested")
         .classified((kind == ErrorKind::Timeout).then_some(ErrorDetail::Timeout(TimeoutPhase::Shutdown)))
 }
 
-/// Output that is encoded and not submitted yet: heads, and at most one frame of
-/// a body.
-pub(super) struct Outbox<D> {
-    /// Heads, chunk framing and payloads small enough to copy.
-    bytes: Vec<u8>,
-    /// A payload that is written from where it is, with the framing behind it.
-    payload: Option<(D, Bytes)>,
-    room: Room,
-    /// An empty buffer for the next head.
-    spare: Vec<u8>,
-}
-
-/// The largest buffer that a connection keeps for its next head.
-const SPARE_MAX: usize = 1024;
-
-/// Whether a body frame can still join the outbox.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Room {
-    Free,
-    /// A frame is waiting already.
-    Taken,
-}
-
-impl<D: IoBuf> Outbox<D> {
-    pub(super) const fn new() -> Self {
-        Self {
-            bytes: Vec::new(),
-            payload: None,
-            room: Room::Free,
-            spare: Vec::new(),
-        }
-    }
-
-    /// Takes back a buffer that was written.
-    pub(super) fn restore(&mut self, mut bytes: Vec<u8>) {
-        if bytes.capacity() > self.spare.capacity() && bytes.capacity() <= SPARE_MAX {
-            bytes.clear();
-            self.spare = bytes;
-        }
-    }
-
-    /// An empty buffer to encode a head into.
-    pub(super) fn spare(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.spare)
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.bytes.is_empty() && self.payload.is_none()
-    }
-
-    pub(super) fn room(&self) -> Room {
-        self.room
-    }
-
-    /// Queues encoded bytes behind those that wait already. No payload may wait.
-    pub(super) fn push(&mut self, bytes: impl AsRef<[u8]> + Into<Vec<u8>>) {
-        debug_assert!(self.payload.is_none());
-        if self.bytes.is_empty() {
-            self.bytes = bytes.into();
-        } else {
-            self.bytes.extend_from_slice(bytes.as_ref());
-        }
-    }
-
-    /// Queues one body frame between its framing. A payload that fits behind the
-    /// bytes that wait already is copied there and returned: the copy costs less
-    /// than a vectored write does.
-    pub(super) fn push_frame(&mut self, prefix: &[u8], data: D, tail: Bytes) -> Option<D> {
-        debug_assert_eq!(self.room, Room::Free);
-        self.room = Room::Taken;
-        let payload = data.as_init();
-        let length = prefix.len() + payload.len() + tail.len();
-        if !self.bytes.is_empty() && length <= self.bytes.capacity() - self.bytes.len() {
-            self.bytes.extend_from_slice(prefix);
-            self.bytes.extend_from_slice(payload);
-            self.bytes.extend_from_slice(&tail);
-            return Some(data);
-        }
-        self.bytes.extend_from_slice(prefix);
-        self.payload = Some((data, tail));
-        None
-    }
-
-    /// Drops everything that waits, except for a payload.
-    fn clear(&mut self) -> Option<D> {
-        self.room = Room::Free;
-        self.bytes.clear();
-        self.payload.take().map(|(payload, _)| payload)
-    }
-
-    /// Takes everything that waits.
-    pub(super) fn take_parts(&mut self) -> (Vec<u8>, Option<(D, Bytes)>) {
-        self.room = Room::Free;
-        (std::mem::take(&mut self.bytes), self.payload.take())
+/// Polls the operation in a slot, and empties the slot when it completes. An
+/// empty slot is pending.
+#[inline(always)]
+fn poll_slot<F: Future>(slot: Pin<&mut Option<F>>, cx: &mut Context<'_>) -> Poll<F::Output> {
+    // Most slots are empty at most polls. The call is worth avoiding then.
+    if slot.is_none() {
+        Poll::Pending
+    } else {
+        poll_operation(slot, cx)
     }
 }
 
-/// What the body that we send is doing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Production {
-    /// It produces a frame, or there is none.
-    Working,
-    /// It has more, and waits until a frame can join the outbox.
-    Waiting,
-}
-
-/// What is on its way from the body that we send to the transport.
-pub(super) struct Outgoing<D> {
-    pub(super) outbox: Outbox<D>,
-    /// Payloads that the body has not got back yet.
-    pub(super) lent: usize,
-    /// Those among them that were written.
-    pub(super) returned: Vec<D>,
-    pub(super) production: Production,
-}
-
-impl<D: IoBuf> Outgoing<D> {
-    pub(super) const fn new() -> Self {
-        Self {
-            outbox: Outbox::new(),
-            lent: 0,
-            returned: Vec::new(),
-            production: Production::Working,
-        }
-    }
-
-    /// Stops production, and gives back a payload that was not submitted.
-    pub(super) fn stop(&mut self) {
-        self.production = Production::Working;
-        self.returned.extend(self.outbox.clear());
-    }
-}
-
-/// What the application did with the body that we receive.
-pub(super) enum Fed {
-    /// Nothing changed.
-    Nothing,
-    /// It got something, or was told that the body is over.
-    Something,
-    /// It waits for bytes that have not arrived.
-    Hungry,
-    /// It dropped a body that is not over.
-    Abandoned,
-    Failed(Error),
-}
-
-/// How much is missing of a body that the application wants as a whole. `None` if
-/// it can get what there is: all of it, or any part.
-pub(super) fn missing<C: ReceiveBody>(producer: &IncomingProducer, core: &C, buffered: usize) -> Option<usize> {
-    match (producer.delivery(), core.wants()) {
-        (
-            Delivery::Whole,
-            Want::Body {
-                remaining: Some(remaining),
-            },
-        ) => usize::try_from(remaining)
-            .ok()?
-            .checked_sub(buffered)
-            .filter(|&missing| missing > 0),
-        _ => None,
-    }
-}
-
-/// Gives the application what it asked for of a body. `buffer` is `None` while a
-/// receive has it. Without `cx` the caller looks again before it waits.
-pub(super) fn feed_body<C: ReceiveBody>(
-    body: &mut Option<IncomingProducer>,
-    core: &mut C,
-    buffer: Option<&mut RecvBuffer>,
-    cx: Option<&mut Context<'_>>,
-) -> Fed {
-    let Some(producer) = body else {
-        return Fed::Nothing;
+fn poll_operation<F: Future>(mut slot: Pin<&mut Option<F>>, cx: &mut Context<'_>) -> Poll<F::Output> {
+    let Some(operation) = slot.as_mut().as_pin_mut() else {
+        return Poll::Pending;
     };
-    match producer.poll_consumer(cx) {
-        ConsumerState::Offered => return Fed::Nothing,
-        ConsumerState::Gone => {
-            *body = None;
-            return match core.receives_body() {
-                true => Fed::Abandoned,
-                false => Fed::Nothing,
+    let output = ready!(operation.poll(cx));
+    slot.set(None);
+    Poll::Ready(output)
+}
+
+/// A connection with the operations that it has in flight.
+///
+/// `read` and `write` start one. They are fields because the types of their
+/// futures have no names.
+pub(super) struct Driver<'s, C, FR, FW, SR, SW> {
+    pub(super) connection: C,
+    pub(super) reading: Pin<&'s mut Option<FR>>,
+    pub(super) writing: Pin<&'s mut Option<FW>>,
+    pub(super) read: SR,
+    pub(super) write: SW,
+    /// How often the current poll started over, or took a new exchange.
+    pub(super) turns: usize,
+}
+
+impl<C, FR, FW, SR, SW> Driver<'_, C, FR, FW, SR, SW>
+where
+    C: Role,
+    FR: Future<Output = (C::Reader, Filled)>,
+    FW: Future<Output = (C::Writer, io::Result<usize>, Outbound<C::Data>)>,
+    SR: Fn(C::Reader, Target, CancellationToken) -> FR,
+    SW: Fn(C::Writer, Outbound<C::Data>, CancellationToken) -> FW,
+{
+    /// Runs the connection until `step` is ready.
+    #[inline]
+    pub(super) fn until<T>(
+        &mut self,
+        mut step: impl FnMut(&mut C, &mut Context<'_>) -> Step<T>,
+    ) -> impl Future<Output = Result<T, Stopped>> {
+        // Nothing has happened since the last step, so this one goes first.
+        let mut fresh = true;
+        poll_fn(move |cx| {
+            loop {
+                if !std::mem::take(&mut fresh) {
+                    self.collect(cx)?;
+                }
+                if let Poll::Ready(done) = step(&mut self.connection, cx) {
+                    return Poll::Ready(done);
+                }
+                ready!(self.advance(cx))?;
+            }
+        })
+    }
+
+    /// Produces a body until it ends or is no longer wanted. It has all of its
+    /// payloads back then.
+    pub(super) async fn send_body<B>(&mut self, body: &mut B) -> Result<(), Stopped>
+    where
+        B: Body<Data = C::Data>,
+        B::Error: std::error::Error + 'static,
+    {
+        loop {
+            let wanted = self.until(|connection, _| {
+                if !connection.sends_body() {
+                    return Poll::Ready(Ok(false));
+                }
+                let (link, message) = connection.sending();
+                if link.has_room(body, message) {
+                    Poll::Ready(Ok(true))
+                } else {
+                    Poll::Pending
+                }
+            });
+            if !wanted.await? {
+                break;
+            }
+            // Application futures are pinned where they are made. They can be large,
+            // and are dropped as soon as they are done.
+            let frame = {
+                let mut frame = pin!(self.connection.span().instrument(body.next_frame()));
+                self.until(|connection, cx| {
+                    if connection.sends_body() {
+                        frame.as_mut().poll(cx).map(|frame| Ok(Some(frame)))
+                    } else {
+                        Poll::Ready(Ok(None))
+                    }
+                })
+                .await?
             };
+            match frame {
+                Some(Ok(Some(frame))) => self.connection.offer(frame, body)?,
+                Some(Ok(None)) => {
+                    self.connection.end_body()?;
+                    break;
+                }
+                Some(Err(error)) => {
+                    let error = Error::with_source(ErrorKind::Body, C::BODY_FAILED, error);
+                    return Err(self.connection.fail(error));
+                }
+                None => break,
+            }
         }
-        ConsumerState::Idle | ConsumerState::Waiting if !core.receives_body() => {
-            body.take().expect("matched above").close();
-            return Fed::Something;
+        self.until(|connection, _| {
+            if connection.link().returns_payloads(body) {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    /// Takes what was completed, and passes on what arrived.
+    fn collect(&mut self, cx: &mut Context<'_>) -> Result<(), Stopped> {
+        if self.connection.control().aborted() {
+            return Err(self.connection.abort(ErrorKind::Canceled));
         }
-        ConsumerState::Idle => return Fed::Nothing,
-        ConsumerState::Waiting => {}
+        self.collect_read(cx)?;
+        self.collect_write(cx)?;
+        self.connection.collected(cx)
     }
-    let Some(buffer) = buffer else {
-        return Fed::Hungry;
-    };
-    if missing(producer, core, buffer.len()).is_some() {
-        return Fed::Hungry;
-    }
-    let before = buffer.len();
-    let event = match core.poll_event(buffer) {
-        Ok(event) => event,
-        Err(error) => return Fed::Failed(error),
-    };
-    let payload = match &event {
-        Some(Event::Data(data)) => data.len(),
-        _ => 0,
-    };
-    if let Err(limit) = producer.charge_drain(before - buffer.len(), payload) {
-        return Fed::Failed(
-            Error::new(ErrorKind::Limit, "body drain payload or wire limit exceeded")
-                .with_detail(ErrorDetail::IncomingLimit(limit)),
-        );
-    }
-    match event {
-        None => return Fed::Hungry,
-        Some(Event::Data(data)) => producer.deliver(Frame::data(data)),
-        Some(Event::Trailers(trailers)) => producer.deliver(Frame::trailers(trailers)),
-        Some(Event::End) => body.take().expect("matched above").close(),
-    }
-    Fed::Something
-}
 
-/// Both ends of a received body. A body without content needs no rendezvous.
-pub(super) fn incoming(mode: BodyMode) -> (Option<IncomingProducer>, Incoming) {
-    let (size, trailers) = match mode {
-        BodyMode::None | BodyMode::Fixed(0) => return (None, Incoming::empty()),
-        BodyMode::Fixed(length) => (SizeHint::with_exact(length), TrailerHint::None),
-        BodyMode::Chunked => (SizeHint::new(), TrailerHint::MayHave),
-        BodyMode::UntilEof => (SizeHint::new(), TrailerHint::None),
-    };
-    let (producer, body) = Incoming::channel(size, trailers);
-    (Some(producer), body)
-}
-
-/// Like [`incoming`], for a body that may have arrived with its head. One that
-/// is all here needs no rendezvous either.
-#[cfg(feature = "client")]
-pub(super) fn arrived<C: ReceiveBody>(
-    mode: BodyMode,
-    core: &mut C,
-    buffer: &mut RecvBuffer,
-) -> Result<(Option<IncomingProducer>, Incoming), Error> {
-    match mode {
-        BodyMode::Fixed(length) if length > 0 && buffer.len() as u64 >= length => {
-            let Some(Event::Data(content)) = core.poll_event(buffer)? else {
-                unreachable!("buffered content of a known length is taken at once");
+    /// Does what the current step does not wait for by itself. It is pending when
+    /// nothing is left to do, and ready when the step should look again.
+    fn advance(&mut self, cx: &mut Context<'_>) -> Step<()> {
+        let mut again = self.connection.attend(cx)?;
+        let (link, message) = self.connection.sending();
+        if let Some(transmission) = link.transmission(message.sent_all()) {
+            // The outbox is empty now, so a waiting body can go on.
+            again |= link.holds_body_back();
+            self.start_write(transmission);
+            again |= self.collect_write(cx)?;
+        }
+        if let Some(reception) = self.connection.reception(again)? {
+            again |= self.connection.awaits_reception();
+            self.start_read(reception);
+            again |= self.collect_read(cx)?;
+        }
+        // Deadlines are looked at once, right before waiting.
+        if !again {
+            let Poll::Ready(expired) = self.wait(cx) else {
+                self.turns = 0;
+                return Poll::Pending;
             };
-            debug_assert!(content.len() as u64 == length && !core.receives_body());
-            Ok((None, Incoming::whole(content)))
+            expired?;
         }
-        _ => Ok(incoming(mode)),
+        self.turns += 1;
+        if self.turns >= TURNS {
+            self.turns = 0;
+            // Input that never pauses must not hide that time has run out.
+            if let Poll::Ready(expired) = self.wait(cx) {
+                expired?;
+            }
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn start_read(&mut self, (reader, target, scope): Reception<C::Reader>) {
+        self.reading.set(Some((self.read)(reader, target, scope)));
+    }
+
+    fn start_write(&mut self, (writer, output, scope): Transmission<C::Writer, C::Data>) {
+        self.writing.set(Some((self.write)(writer, output, scope)));
+    }
+
+    /// Takes a finished receive. Returns whether there was one.
+    #[inline]
+    fn collect_read(&mut self, cx: &mut Context<'_>) -> Result<bool, Stopped> {
+        match poll_slot(self.reading.as_mut(), cx) {
+            Poll::Ready((reader, filled)) => self.connection.received(reader, filled).map(|()| true),
+            Poll::Pending => Ok(false),
+        }
+    }
+
+    /// Takes a finished write. Returns whether there was one.
+    #[inline]
+    fn collect_write(&mut self, cx: &mut Context<'_>) -> Result<bool, Stopped> {
+        match poll_slot(self.writing.as_mut(), cx) {
+            Poll::Ready((writer, result, output)) => self.connection.wrote(writer, result, output).map(|()| true),
+            Poll::Pending => Ok(false),
+        }
+    }
+
+    // Time.
+
+    /// Applies the earliest deadline once it has passed. Pending means that
+    /// nothing is left to do but to wait.
+    fn wait(&mut self, cx: &mut Context<'_>) -> Step<()> {
+        self.connection.rest(cx);
+        let deadline = self.connection.deadline();
+        Poll::Ready(match (ready!(self.poll_time(cx, deadline)), deadline) {
+            (Err(kind), _) => Err(self.connection.abort(kind)),
+            (Ok(Elapsed::Deadline), Some(deadline)) => self.connection.expired(deadline),
+            (Ok(Elapsed::Deadline | Elapsed::Operation), _) => Ok(()),
+        })
+    }
+
+    /// Looks at the shutdown, at the time that operations may take, and at
+    /// `deadline`. An error tells why the connection has to be aborted.
+    fn poll_time(&mut self, cx: &mut Context<'_>, deadline: Option<Instant>) -> Poll<Result<Elapsed, ErrorKind>> {
+        let shutdown = match self.connection.control().poll_shutdown(cx) {
+            Shutdown::Running => None,
+            Shutdown::Graceful { deadline } => deadline,
+            Shutdown::Aborted => return Poll::Ready(Err(ErrorKind::Canceled)),
+        };
+        let link = self.connection.link();
+        if link.cancel_overdue(cx) {
+            return Poll::Ready(Ok(Elapsed::Operation));
+        }
+        let Some(first) = [deadline, shutdown].into_iter().flatten().min() else {
+            return Poll::Pending;
+        };
+        ready!(link.poll_elapsed(cx, first));
+        if shutdown != Some(first) {
+            return Poll::Ready(Ok(Elapsed::Deadline));
+        }
+        self.connection.control().expire();
+        Poll::Ready(Err(ErrorKind::Timeout))
+    }
+
+    // Ending.
+
+    /// Ends the connection after its sequence, and waits until nothing is in
+    /// flight.
+    pub(super) async fn end(&mut self, stop: Stopped) -> Result<End, Error> {
+        let (result, cause) = match *stop {
+            Stop::Finish(farewell) => self.finish(farewell).await,
+            Stop::Settle { result, cause } => (result, cause),
+            Stop::HandOff(kind) => (Ok(End::HandedOff(kind)), Cause::Ended),
+        };
+        self.connection.close();
+        self.settle(result, cause).await
+    }
+
+    /// Sends what is left, shuts the writer down, and lets the peer finish.
+    async fn finish(&mut self, farewell: Farewell) -> (Result<End, Error>, Cause) {
+        let Farewell {
+            result,
+            mut linger,
+            peer_closed,
+        } = farewell;
+        let mut shutting_down = pin!(None);
+        // Set once the writer is shut down.
+        let mut lingering = None;
+        let ended = poll_fn(|cx| {
+            let mut turns = 0;
+            loop {
+                if let Poll::Ready((reader, filled)) = poll_slot(self.reading.as_mut(), cx)
+                    && !matches!(
+                        self.connection.link().received(reader, filled),
+                        Ok(Arrival::Data | Arrival::Nothing)
+                    )
+                {
+                    // Nothing more arrives, so there is nothing to discard.
+                    linger = false;
+                    if lingering.is_some() {
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+                if let Poll::Ready((writer, result, output)) = poll_slot(self.writing.as_mut(), cx) {
+                    self.connection
+                        .wrote_last(writer, result, output)
+                        .map_err(Interruption::Failed)?;
+                }
+                if let Poll::Ready((writer, result)) = poll_slot(shutting_down.as_mut(), cx) {
+                    let result = self.connection.link().shut_down(writer, result);
+                    if !peer_closed {
+                        result.map_err(Interruption::Failed)?;
+                    }
+                    if !linger {
+                        return Poll::Ready(Ok(()));
+                    }
+                    lingering = Some(after(Some(LINGER)));
+                }
+
+                let link = self.connection.link();
+                let started = if lingering.is_some() {
+                    link.discard().map(|reception| self.start_read(reception)).is_some()
+                } else if let Some(transmission) = link.last_transmission() {
+                    self.start_write(transmission);
+                    true
+                } else if let Some((writer, scope)) = link.start_shutdown() {
+                    shutting_down.set(Some(shut_down(writer, scope)));
+                    true
+                } else {
+                    false
+                };
+                turns += 1;
+                // Input that never pauses must not hide that time has run out.
+                if started && turns < TURNS {
+                    continue;
+                }
+                match self.poll_time(cx, lingering.flatten()) {
+                    Poll::Ready(Ok(Elapsed::Operation)) => {}
+                    Poll::Ready(Ok(Elapsed::Deadline)) => return Poll::Ready(Ok(())),
+                    Poll::Ready(Err(kind)) => return Poll::Ready(Err(Interruption::Aborted(kind))),
+                    Poll::Pending => {
+                        if started {
+                            cx.waker().wake_by_ref();
+                        }
+                        return Poll::Pending;
+                    }
+                }
+            }
+        })
+        .await;
+        // Interrupted in the middle of it, the writer still has to come back.
+        let shut = match shutting_down.as_mut().as_pin_mut() {
+            None => Ok(()),
+            Some(shutting_down) => {
+                self.connection.link().cancel_write();
+                let (writer, result) = shutting_down.await;
+                self.connection.link().shut_down(writer, result)
+            }
+        };
+        // The first failure is the one that explains the ending.
+        match (result, ended) {
+            (Err(error), _) | (Ok(()), Err(Interruption::Failed(error))) => (Err(error), Cause::Ended),
+            (Ok(()), Ok(())) => (Ok(End::Closed), Cause::Ended),
+            (Ok(()), Err(Interruption::Aborted(kind))) => {
+                let failed = shut.err().filter(|error| !error.is_canceled());
+                (Err(failed.unwrap_or_else(|| abort_error(kind))), Cause::Aborted)
+            }
+        }
+    }
+
+    /// Cancels what is in flight, and waits until all of it is back.
+    async fn settle(&mut self, mut result: Result<End, Error>, mut cause: Cause) -> Result<End, Error> {
+        self.connection.link().cancel();
+        poll_fn(|cx| {
+            if self.connection.control().poll_shutdown(cx) == Shutdown::Aborted && result.is_ok() {
+                result = Err(abort_error(ErrorKind::Canceled));
+                cause = Cause::Aborted;
+            }
+            let link = self.connection.link();
+            let mut failed = None;
+            if let Poll::Ready((reader, filled)) = poll_slot(self.reading.as_mut(), cx) {
+                failed = link.received(reader, filled).err();
+            }
+            if let Poll::Ready((writer, written, output)) = poll_slot(self.writing.as_mut(), cx) {
+                failed = link.wrote(writer, written, output).err().or(failed);
+            }
+            if cause == Cause::Aborted
+                && let Some(error) = failed.filter(|error| !error.is_canceled())
+            {
+                result = Err(error);
+            }
+            if self.reading.is_none() && self.writing.is_none() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        self.connection.link().give_up_output();
+        result
+    }
+}
+
+/// What the caller of a connection gets, once no operation is left.
+pub(super) fn outcome<R, W, D>(
+    link: Link<R, W, D>,
+    end: End,
+    upgrade: Option<PendingUpgrade>,
+) -> ConnectionOutcome<R, W>
+where
+    R: AsyncRead + 'static,
+    W: AsyncWrite + 'static,
+    D: IoBuf,
+{
+    let (reader, writer, read_ahead) = link.into_parts();
+    match end {
+        End::Closed => ConnectionOutcome::Closed,
+        End::Recovered => ConnectionOutcome::Recovered(ConnectionParts {
+            reader,
+            writer,
+            read_ahead,
+        }),
+        End::HandedOff(kind) => {
+            let upgrade = upgrade.expect("a handoff ends an exchange");
+            match upgrade.fulfill(Upgraded::new(reader, writer, read_ahead, kind)) {
+                Ok(kind) => ConnectionOutcome::UpgradeClaimed(kind),
+                Err(upgraded) => ConnectionOutcome::Upgraded(upgraded),
+            }
+        }
     }
 }

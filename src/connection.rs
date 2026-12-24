@@ -275,10 +275,7 @@ impl ConnectionControl {
 
     fn wake(&self) {
         self.shared.changed.notify_waiters();
-        let driver = self.shared.driver.borrow_mut().take();
-        if let Some(driver) = driver {
-            driver.wake();
-        }
+        crate::waker::wake(&self.shared.driver);
     }
 
     /// Marks the connection as driven until the returned guard is dropped.
@@ -291,19 +288,16 @@ impl ConnectionControl {
     /// the next request.
     #[inline]
     pub(crate) fn poll_shutdown(&self, cx: &mut std::task::Context<'_>) -> Shutdown {
-        let mut driver = self.shared.driver.borrow_mut();
-        if driver.as_ref().is_none_or(|waker| !waker.will_wake(cx.waker())) {
-            *driver = Some(cx.waker().clone());
-        }
+        crate::waker::register(&mut self.shared.driver.borrow_mut(), cx.waker());
         self.shared.shutdown.get()
     }
 
-    /// Turns a graceful shutdown whose deadline has passed into an abort.
     #[inline]
     pub(crate) fn aborted(&self) -> bool {
         self.shared.shutdown.get() == Shutdown::Aborted
     }
 
+    /// Turns a graceful shutdown whose deadline has passed into an abort.
     pub(crate) fn expire(&self) {
         self.shared.trace.lifecycle("canceling retained operations");
         self.shared.shutdown.set(Shutdown::Aborted);

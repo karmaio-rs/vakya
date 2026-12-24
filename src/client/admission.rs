@@ -6,6 +6,7 @@ use crate::{
     body::{Incoming, pipe::Producer},
     error::{BusyReason, Error, ErrorDetail, ErrorKind},
     upgrade::PendingUpgrade,
+    waker,
 };
 use karmaio::sync::local::Notified;
 use std::{
@@ -488,9 +489,7 @@ impl<B> Receiver<B> {
         if state.stopped() || (state.senders == 0 && !state.admission.is_busy()) {
             return Poll::Ready(None);
         }
-        if state.driver.as_ref().is_none_or(|waker| !waker.will_wake(cx.waker())) {
-            state.driver = Some(cx.waker().clone());
-        }
+        waker::register(&mut state.driver, cx.waker());
         Poll::Pending
     }
 

@@ -1,22 +1,20 @@
-#[cfg(test)]
-use super::head::ResponseHead;
 #[cfg(any(feature = "server", test))]
 use super::head::ResponseSemantics;
 #[cfg(any(feature = "client", test))]
 use super::head::{RequestHead, RequestSemantics};
-use super::inline::InlineBuf;
 use super::{
+    BodyMode,
     decode::validate_trailers,
     head::{HeadError, parse_content_length, parse_transfer_encoding},
     header_case::HeaderCaseMap,
 };
-use crate::body::{SizeHint, TrailerHint};
-use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind};
 #[cfg(any(feature = "server", test))]
 use crate::ext::ReasonPhrase;
+use crate::{
+    body::{SizeHint, TrailerHint},
+    error::{Error, ErrorDetail, ErrorKind, LimitKind},
+};
 use bytes::Bytes;
-#[cfg(test)]
-use http::Uri;
 #[cfg(any(feature = "server", test))]
 use http::header::DATE;
 #[cfg(any(feature = "client", test))]
@@ -35,23 +33,6 @@ use std::fmt::Write as _;
 pub(super) struct BodyMetadata {
     pub(super) size: SizeHint,
     pub(super) trailers: TrailerHint,
-}
-
-#[cfg(test)]
-impl BodyMetadata {
-    fn exact(length: u64) -> Self {
-        Self {
-            size: SizeHint::with_exact(length),
-            trailers: TrailerHint::None,
-        }
-    }
-
-    fn unknown() -> Self {
-        Self {
-            size: SizeHint::new(),
-            trailers: TrailerHint::MayHave,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,39 +90,6 @@ impl From<EncodeError> for Error {
             _ => None,
         })
     }
-}
-
-use super::BodyMode;
-
-#[cfg(test)]
-#[derive(Debug)]
-pub(super) struct MessagePlan<H> {
-    /// The encoded head, with spare capacity for a small body to follow it.
-    pub(super) bytes: Vec<u8>,
-    pub(super) head: H,
-}
-
-#[cfg(test)]
-pub(super) fn encode_request_head(
-    method: Method,
-    target: Uri,
-    version: Version,
-    headers: HeaderMap,
-    metadata: BodyMetadata,
-    config: EncodeConfig,
-) -> Result<MessagePlan<super::head::ValidatedRequestHead>, EncodeError> {
-    let mut head = RequestHead {
-        method,
-        target,
-        version,
-        headers,
-        header_case: None,
-    };
-    let (bytes, semantics) = prepare_request_head(&mut head, None, metadata, config)?;
-    Ok(MessagePlan {
-        bytes,
-        head: semantics.attach(head),
-    })
 }
 
 /// Encodes a request head, adding the fields that its framing needs. A head
@@ -205,7 +153,7 @@ fn encode_request(
     config: EncodeConfig,
 ) -> Result<(Vec<u8>, RequestSemantics), EncodeError> {
     let mode = plan_request_framing(&head.method, &mut head.headers, supplied, head.version, metadata)?;
-    let semantics = head.interpret(false).map_err(map_head_error)?;
+    let semantics = head.interpret().map_err(map_head_error)?;
     if semantics.body != mode {
         return Err(EncodeError::InvalidFraming);
     }
@@ -227,37 +175,6 @@ fn encode_request(
     write_headers(&mut writer, &head.headers, original_case, config.title_case_headers)?;
     writer.push(b"\r\n")?;
     Ok((writer.finish(), semantics))
-}
-
-#[cfg(test)]
-pub(super) fn encode_response_head(
-    status: StatusCode,
-    version: Version,
-    headers: HeaderMap,
-    metadata: BodyMetadata,
-    request_method: &Method,
-    config: EncodeConfig,
-) -> Result<MessagePlan<super::head::ValidatedResponseHead>, EncodeError> {
-    let mut parts = http::Response::new(()).into_parts().0;
-    parts.status = status;
-    parts.headers = headers;
-    let (bytes, semantics) =
-        prepare_response_head(&mut parts, version, None, metadata, request_method, config, Vec::new())?;
-    Ok(MessagePlan {
-        bytes,
-        head: super::head::ValidatedResponseHead {
-            upgrade: semantics.upgrade,
-            head: ResponseHead {
-                version,
-                status,
-                reason: None,
-                headers: parts.headers,
-                header_case: None,
-            },
-            body: semantics.body,
-            persistence: semantics.persistence,
-        },
-    })
 }
 
 /// The framing field that a response needs and its caller did not supply.
@@ -345,9 +262,11 @@ pub(super) fn prepare_response_head(
     }
     match added {
         AddedFraming::None => {}
-        AddedFraming::Length(length) => {
-            push_added(CONTENT_LENGTH, b"content-length: ", Decimal::new(length).as_bytes())?
-        }
+        AddedFraming::Length(length) => push_added(
+            CONTENT_LENGTH,
+            b"content-length: ",
+            itoa::Buffer::new().format(length).as_bytes(),
+        )?,
         AddedFraming::Chunked => push_added(TRANSFER_ENCODING, b"transfer-encoding: ", b"chunked")?,
     }
     writer.push(b"\r\n")?;
@@ -637,31 +556,6 @@ fn joined_body_len(metadata: BodyMetadata) -> usize {
         .unwrap_or(0)
 }
 
-/// A number in decimal digits, formatted without allocating.
-struct Decimal {
-    digits: [u8; 20],
-    start: usize,
-}
-
-impl Decimal {
-    fn new(mut value: u64) -> Self {
-        let mut digits = [0; 20];
-        let mut start = digits.len();
-        loop {
-            start -= 1;
-            digits[start] = b'0' + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                return Self { digits, start };
-            }
-        }
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        &self.digits[self.start..]
-    }
-}
-
 /// Encoded size of a field block, including each field's separator and CRLF
 /// and the terminating blank line.
 fn fields_len(headers: &HeaderMap) -> usize {
@@ -690,11 +584,6 @@ impl BoundedWriter {
             kind: LimitKind::HeadBytes,
             failure: None,
         }
-    }
-
-    #[cfg(test)]
-    fn new(limit: usize) -> Self {
-        Self::with_estimate(limit, 0)
     }
 
     #[inline]
@@ -756,9 +645,40 @@ pub(super) struct DataFraming {
 }
 
 /// The size line in front of a chunk, or nothing.
-pub(super) type ChunkPrefix = InlineBuf<CHUNK_PREFIX_CAPACITY>;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ChunkPrefix {
+    bytes: [u8; Self::CAPACITY],
+    length: usize,
+}
 
-const CHUNK_PREFIX_CAPACITY: usize = usize::BITS as usize / 4 + 2;
+impl ChunkPrefix {
+    const CAPACITY: usize = usize::BITS as usize / 4 + 2;
+
+    const NONE: Self = Self {
+        bytes: [0; Self::CAPACITY],
+        length: 0,
+    };
+
+    fn new(mut size: usize) -> Self {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+
+        let digits = (usize::BITS - size.leading_zeros()).div_ceil(4) as usize;
+        let mut bytes = [0; Self::CAPACITY];
+        for digit in bytes[..digits].iter_mut().rev() {
+            *digit = HEX[size & 0x0f];
+            size >>= 4;
+        }
+        bytes[digits..digits + 2].copy_from_slice(b"\r\n");
+        Self {
+            bytes,
+            length: digits + 2,
+        }
+    }
+
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BodyState {
@@ -828,19 +748,19 @@ impl BodyEncoder {
         match self.state {
             BodyState::None => self.fail(EncodeError::BodyForbidden),
             BodyState::Fixed => Ok(DataFraming {
-                prefix: InlineBuf::empty(),
+                prefix: ChunkPrefix::NONE,
                 suffix: Bytes::new(),
             }),
             BodyState::Chunked if length == 0 => Ok(DataFraming {
-                prefix: InlineBuf::empty(),
+                prefix: ChunkPrefix::NONE,
                 suffix: Bytes::new(),
             }),
             BodyState::Chunked => Ok(DataFraming {
-                prefix: chunk_prefix(length),
+                prefix: ChunkPrefix::new(length),
                 suffix: Bytes::from_static(b"\r\n"),
             }),
             BodyState::CloseDelimited => Ok(DataFraming {
-                prefix: InlineBuf::empty(),
+                prefix: ChunkPrefix::NONE,
                 suffix: Bytes::new(),
             }),
             BodyState::Done => self.fail(EncodeError::FrameAfterEnd),
@@ -911,22 +831,6 @@ impl BodyEncoder {
     }
 }
 
-fn chunk_prefix(mut length: usize) -> InlineBuf<CHUNK_PREFIX_CAPACITY> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-
-    let digits = (usize::BITS - length.leading_zeros()).div_ceil(4) as usize;
-    let mut bytes = [0; CHUNK_PREFIX_CAPACITY];
-    let mut cursor = digits;
-    while cursor > 0 {
-        cursor -= 1;
-        bytes[cursor] = HEX[length & 0x0f];
-        length >>= 4;
-    }
-    bytes[digits] = b'\r';
-    bytes[digits + 1] = b'\n';
-    InlineBuf::from_parts(bytes, digits + 2)
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::UpgradeKind;
@@ -936,12 +840,80 @@ mod tests {
         head::{HeadLimits, HeadParser, RequestRole, ResponseRole},
     };
     use http::{
-        HeaderValue,
+        HeaderValue, Uri,
         header::{CONNECTION, HOST, UPGRADE},
     };
-    use karmaio::buf::IoBuf;
 
     const LIMITS: EncodeConfig = EncodeConfig::new(4096, 4096);
+
+    impl BodyMetadata {
+        fn exact(length: u64) -> Self {
+            Self {
+                size: SizeHint::with_exact(length),
+                trailers: TrailerHint::None,
+            }
+        }
+
+        fn unknown() -> Self {
+            Self {
+                size: SizeHint::new(),
+                trailers: TrailerHint::MayHave,
+            }
+        }
+    }
+
+    /// An encoded head, and what it means.
+    #[derive(Debug)]
+    struct Encoded {
+        bytes: Vec<u8>,
+        headers: HeaderMap,
+        body: BodyMode,
+        upgrade: Option<UpgradeKind>,
+    }
+
+    fn encode_request_head(
+        method: Method,
+        target: Uri,
+        version: Version,
+        headers: HeaderMap,
+        metadata: BodyMetadata,
+        config: EncodeConfig,
+    ) -> Result<Encoded, EncodeError> {
+        let mut head = RequestHead {
+            method,
+            target,
+            version,
+            headers,
+        };
+        let (bytes, semantics) = prepare_request_head(&mut head, None, metadata, config)?;
+        Ok(Encoded {
+            bytes,
+            headers: head.headers,
+            body: semantics.body,
+            upgrade: semantics.upgrade,
+        })
+    }
+
+    fn encode_response_head(
+        status: StatusCode,
+        version: Version,
+        headers: HeaderMap,
+        metadata: BodyMetadata,
+        request_method: &Method,
+        config: EncodeConfig,
+    ) -> Result<Encoded, EncodeError> {
+        let mut parts = http::Response::new(()).into_parts().0;
+        parts.status = status;
+        parts.headers = headers;
+        let (bytes, semantics) =
+            prepare_response_head(&mut parts, version, None, metadata, request_method, config, Vec::new())?;
+        Ok(Encoded {
+            bytes,
+            headers: parts.headers,
+            body: semantics.body,
+            upgrade: semantics.upgrade,
+        })
+    }
 
     #[test]
     fn public_encoding_details_keep_direction_and_allocation_failure() {
@@ -983,16 +955,19 @@ mod tests {
             LIMITS,
         )
         .unwrap();
-        assert_eq!(request.head.body, BodyMode::Fixed(4));
+        assert_eq!(request.body, BodyMode::Fixed(4));
         let mut parser = HeadParser::<RequestRole>::request(HeadLimits::new(4096, 16));
         let consumed = parser
             .head_len(&request.bytes)
             .unwrap()
             .expect("complete encoded request");
-        let head = parser
-            .parse_shared(Bytes::copy_from_slice(&request.bytes[..consumed]))
+        let semantics = parser
+            .parse_request(
+                Bytes::copy_from_slice(&request.bytes[..consumed]),
+                &mut http::Request::new(()),
+            )
             .unwrap();
-        assert_eq!(head.validate().unwrap().body, BodyMode::Fixed(4));
+        assert_eq!(semantics.body, BodyMode::Fixed(4));
 
         let response = encode_response_head(
             StatusCode::OK,
@@ -1003,14 +978,14 @@ mod tests {
             LIMITS,
         )
         .unwrap();
-        assert_eq!(response.head.body, BodyMode::Chunked);
+        assert_eq!(response.body, BodyMode::Chunked);
         let mut parser = HeadParser::<ResponseRole>::response(HeadLimits::new(4096, 16));
         let consumed = parser
             .head_len(&response.bytes)
             .unwrap()
             .expect("complete encoded response");
         let head = parser
-            .parse_shared(Bytes::copy_from_slice(&response.bytes[..consumed]))
+            .parse(Bytes::copy_from_slice(&response.bytes[..consumed]))
             .unwrap();
         assert_eq!(head.validate(&Method::GET).unwrap().body, BodyMode::Chunked);
     }
@@ -1035,17 +1010,17 @@ mod tests {
         };
         for method in ["GET", "HEAD", "DELETE", "OPTIONS", "TRACE", "CONNECT"] {
             let plan = encode(method, None, 0).unwrap();
-            assert_eq!(plan.head.body, BodyMode::None, "{method}");
-            assert!(!plan.head.head.headers.contains_key(CONTENT_LENGTH), "{method}");
+            assert_eq!(plan.body, BodyMode::None, "{method}");
+            assert!(!plan.headers.contains_key(CONTENT_LENGTH), "{method}");
         }
         for method in ["POST", "PUT", "PATCH", "QUERY"] {
             let plan = encode(method, None, 0).unwrap();
-            assert_eq!(plan.head.body, BodyMode::Fixed(0), "{method}");
-            assert_eq!(plan.head.head.headers[CONTENT_LENGTH], "0", "{method}");
+            assert_eq!(plan.body, BodyMode::Fixed(0), "{method}");
+            assert_eq!(plan.headers[CONTENT_LENGTH], "0", "{method}");
         }
         // Content and lengths the caller declares are framed for every method.
-        assert_eq!(encode("DELETE", None, 3).unwrap().head.body, BodyMode::Fixed(3));
-        assert_eq!(encode("GET", Some("0"), 0).unwrap().head.body, BodyMode::Fixed(0));
+        assert_eq!(encode("DELETE", None, 3).unwrap().body, BodyMode::Fixed(3));
+        assert_eq!(encode("GET", Some("0"), 0).unwrap().body, BodyMode::Fixed(0));
         assert_eq!(encode("GET", Some("3"), 0).unwrap_err(), EncodeError::LengthMismatch);
     }
 
@@ -1110,7 +1085,6 @@ mod tests {
                 LIMITS
             )
             .unwrap()
-            .head
             .body,
             BodyMode::None
         );
@@ -1123,7 +1097,7 @@ mod tests {
             LIMITS,
         )
         .unwrap();
-        assert_eq!(reset.head.body, BodyMode::None);
+        assert_eq!(reset.body, BodyMode::None);
         assert!(reset.bytes.windows(19).any(|bytes| bytes == b"content-length: 0\r\n"));
         let mut upgrade = HeaderMap::new();
         upgrade.insert(CONNECTION, HeaderValue::from_static("upgrade"));
@@ -1138,7 +1112,6 @@ mod tests {
                 LIMITS
             )
             .unwrap()
-            .head
             .upgrade,
             Some(UpgradeKind::Protocol)
         );
@@ -1220,11 +1193,11 @@ mod tests {
 
     #[test]
     fn title_case_capitalizes_each_field_name_word_without_growing_it() {
-        let mut writer = BoundedWriter::new(11);
+        let mut writer = BoundedWriter::with_estimate(11, 0);
         writer.push_title_case(b"x-http-etag").unwrap();
         assert_eq!(writer.finish(), b"X-Http-Etag");
 
-        let mut limited = BoundedWriter::new(10);
+        let mut limited = BoundedWriter::with_estimate(10, 0);
         assert_eq!(
             limited.push_title_case(b"x-http-etag").unwrap_err(),
             EncodeError::Limit(LimitKind::HeadBytes)
@@ -1244,7 +1217,7 @@ mod tests {
         assert_eq!(
             fixed.data(4).unwrap(),
             DataFraming {
-                prefix: InlineBuf::empty(),
+                prefix: ChunkPrefix::NONE,
                 suffix: Bytes::new()
             }
         );
@@ -1252,7 +1225,7 @@ mod tests {
 
         let mut chunked = BodyEncoder::new(BodyMode::Chunked, BodyMetadata::unknown(), LIMITS).unwrap();
         let frame = chunked.data(10).unwrap();
-        assert_eq!(frame.prefix.as_init(), b"a\r\n");
+        assert_eq!(frame.prefix.as_bytes(), b"a\r\n");
         assert_eq!(frame.suffix, b"\r\n"[..]);
         let mut trailers = HeaderMap::new();
         trailers.insert("x-checksum", HeaderValue::from_static("good"));
@@ -1269,10 +1242,10 @@ mod tests {
 
     #[test]
     fn chunk_prefix_encodes_platform_length_boundaries() {
-        assert_eq!(chunk_prefix(1).as_init(), b"1\r\n");
-        assert_eq!(chunk_prefix(0x1234_abcd).as_init(), b"1234abcd\r\n");
+        assert_eq!(ChunkPrefix::new(1).as_bytes(), b"1\r\n");
+        assert_eq!(ChunkPrefix::new(0x1234_abcd).as_bytes(), b"1234abcd\r\n");
         assert_eq!(
-            chunk_prefix(usize::MAX).as_init(),
+            ChunkPrefix::new(usize::MAX).as_bytes(),
             format!("{:x}\r\n", usize::MAX).as_bytes()
         );
     }
@@ -1317,7 +1290,7 @@ mod tests {
             LIMITS,
         )
         .unwrap();
-        for (bytes, mode) in [(request.bytes, request.head.body), (response.bytes, response.head.body)] {
+        for (bytes, mode) in [(request.bytes, request.body), (response.bytes, response.body)] {
             assert_eq!(mode, BodyMode::Chunked);
             assert!(bytes.windows(28).any(|b| b == b"transfer-encoding: chunked\r\n"));
             let mut encoder = BodyEncoder::new(mode, metadata, LIMITS).unwrap();
@@ -1395,9 +1368,9 @@ mod tests {
             LIMITS,
         )
         .unwrap();
-        assert_eq!(head.head.body, BodyMode::None);
+        assert_eq!(head.body, BodyMode::None);
         assert!(head.bytes.windows(21).any(|b| b == b"content-length: 123\r\n"));
-        let mut encoder = BodyEncoder::new(head.head.body, metadata, LIMITS).unwrap();
+        let mut encoder = BodyEncoder::new(head.body, metadata, LIMITS).unwrap();
         assert!(encoder.finish().unwrap().is_empty());
 
         let metadata = BodyMetadata::exact(0);
@@ -1410,9 +1383,9 @@ mod tests {
             LIMITS,
         )
         .unwrap();
-        assert_eq!(not_modified.head.body, BodyMode::None);
+        assert_eq!(not_modified.body, BodyMode::None);
         assert!(!not_modified.bytes.windows(14).any(|b| b == b"content-length"));
-        let mut encoder = BodyEncoder::new(not_modified.head.body, metadata, LIMITS).unwrap();
+        let mut encoder = BodyEncoder::new(not_modified.body, metadata, LIMITS).unwrap();
         assert!(encoder.finish().unwrap().is_empty());
 
         let metadata = BodyMetadata::exact(123);
@@ -1427,7 +1400,7 @@ mod tests {
             LIMITS,
         )
         .unwrap();
-        assert_eq!(supplied.head.body, BodyMode::None);
+        assert_eq!(supplied.body, BodyMode::None);
         assert!(supplied.bytes.windows(21).any(|b| b == b"content-length: 123\r\n"));
 
         let mut headers = HeaderMap::new();
@@ -1466,7 +1439,7 @@ mod tests {
                     headers.insert(HOST, HeaderValue::from_static("example.test"));
                     encode_request_head(Method::POST, "/".parse().unwrap(), version, headers, metadata, LIMITS)
                 };
-                assert_eq!(request.map(|plan| plan.head.body), expected);
+                assert_eq!(request.map(|plan| plan.body), expected);
                 for method in [Method::GET, Method::HEAD] {
                     let plan =
                         encode_response_head(StatusCode::OK, version, headers.clone(), metadata, &method, LIMITS);
@@ -1475,7 +1448,7 @@ mod tests {
                     } else {
                         expected
                     };
-                    assert_eq!(plan.map(|plan| plan.head.body), expected);
+                    assert_eq!(plan.map(|plan| plan.body), expected);
                 }
             }
         }
@@ -1506,8 +1479,8 @@ mod tests {
         };
         let headers = |version, fields: &[(HeaderName, &'static str)]| {
             let plan = encode(version, fields, 0).unwrap();
-            assert_eq!(plan.head.body, BodyMode::None);
-            plan.head.head.headers
+            assert_eq!(plan.body, BodyMode::None);
+            plan.headers
         };
         let length = (CONTENT_LENGTH, "1234");
         let chunked = (TRANSFER_ENCODING, "chunked");
@@ -1583,7 +1556,6 @@ mod tests {
                 target: target.parse().unwrap(),
                 version,
                 headers,
-                header_case: None,
             };
             let original = head.clone();
             let config = EncodeConfig::new(100, 100);

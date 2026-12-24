@@ -47,13 +47,15 @@ pub mod body;
 pub mod error;
 pub mod service;
 
+mod waker;
+
 #[cfg(all(any(feature = "client", feature = "server"), not(feature = "http1")))]
 compile_error!("the `client` and `server` features require a protocol feature: enable `http1`");
 
 // A protocol feature without a role compiles no protocol code; keep its
-// dependency referenced so that configuration builds without warnings.
+// dependencies referenced so that configuration builds without warnings.
 #[cfg(all(feature = "http1", not(any(feature = "client", feature = "server"))))]
-use httparse as _;
+use {httparse as _, itoa as _};
 
 pub use error::Error;
 #[doc(no_inline)]

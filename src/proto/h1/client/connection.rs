@@ -1,12 +1,9 @@
 //! What a client connection knows, and what it does next.
-//!
-//! Nothing here waits. The driver asks, carries out what it is told, and brings
-//! back what came of it.
-use super::{Ended, Step, Stop, Stopped};
+use super::Ended;
 use crate::{
     Response,
     body::{
-        Body, Frame,
+        Body,
         incoming::IncomingProducer,
         pipe::{ConsumerState, Producer},
     },
@@ -17,22 +14,23 @@ use crate::{
         conn::http1::config::Config,
         response::{ActiveUpload, Control, ResponseEvent, Wish},
     },
-    connection::{ConnectionControl, ConnectionOutcome, ConnectionParts, Shutdown},
+    connection::ConnectionControl,
     error::{Error, ErrorDetail, ErrorKind, TimeoutPhase},
     io::deadline::after,
     proto::h1::{
         self,
         core::{
-            ReceiveBody, Want,
+            Output, ReceiveBody, Want,
             client::{Answer, Core, Permission, Prepared},
         },
-        driver::{Cause, End, Fed, Production, Space, TURNS, abort_error, arrived, feed_body, incoming, missing},
+        driver::{Cause, End, Farewell, Role, Step, Stop, Stopped, outcome},
         exchange::Outcome,
-        link::{Arrival, Link, Progress},
-        transfer::{Filled, Outbound, Target},
+        feed::{Fed, arrived, feed_body, incoming, missing},
+        link::{Arrival, Link, Progress, Reception, Space},
+        transfer::{Filled, Outbound},
     },
     trace,
-    upgrade::{PendingUpgrade, Upgraded},
+    upgrade::PendingUpgrade,
 };
 use http::Extensions;
 use karmaio::{
@@ -57,9 +55,9 @@ pub(super) type Receipt = (CompletionGuard, ExchangeOutcome);
 /// The state of a connection. It lives in one place and is changed there.
 pub(super) struct Connection<'a, R, W, B: Body> {
     config: &'a Config,
-    pub(super) control: &'a ConnectionControl,
+    control: &'a ConnectionControl,
     core: Core,
-    pub(super) link: Link<'a, R, W, B::Data>,
+    link: Link<R, W, B::Data>,
     /// Dropping this closes admission.
     requests: Option<Receiver<B>>,
     exchange: Option<Exchange<B>>,
@@ -67,8 +65,6 @@ pub(super) struct Connection<'a, R, W, B: Body> {
     /// Whether the exchange waits for bytes that have not arrived.
     hungry: bool,
     idle: Idle,
-    /// How often the current poll started over.
-    pub(super) turns: usize,
     exchanges: trace::Exchanges,
     span: trace::Scope,
 }
@@ -161,30 +157,24 @@ where
         requests: Receiver<B>,
         config: &'a Config,
         control: &'a ConnectionControl,
-    ) -> Result<Self, Error> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             config,
             control,
             core: Core::new(&config.h1),
-            link: Link::new(reader, writer, &config.h1, config.h1.max_read)?,
+            link: Link::new(reader, writer, &config.h1, config.h1.max_read),
             requests: Some(requests),
             exchange: None,
             receipt: None,
             hungry: false,
             idle: Idle::Settled,
-            turns: 0,
             exchanges: trace::Exchanges::default(),
             span: trace::Scope::default(),
-        })
-    }
-
-    /// The span of the current exchange.
-    pub(super) fn span(&self) -> &trace::Scope {
-        &self.span
+        }
     }
 
     /// Whether no exchange is running.
-    pub(super) fn is_idle(&self) -> bool {
+    fn is_idle(&self) -> bool {
         self.exchange.is_none()
     }
 
@@ -229,10 +219,8 @@ where
             if self.config.continue_wait.is_none() {
                 self.core.permit();
             }
-            self.link.outgoing.outbox.push(bytes);
-            self.link.outgoing.production = Production::Working;
+            self.link.queue(bytes);
             self.idle = Idle::Settled;
-            self.turns += 1;
             self.span = self.exchanges.next();
             self.receipt = Some((completion, ExchangeOutcome::Closed(CloseReason::MessagePolicy)));
             let control = Rc::clone(upload.control());
@@ -280,7 +268,7 @@ where
     }
 
     /// Whether the request body may still produce.
-    pub(super) fn uploads(&self) -> bool {
+    fn uploads(&self) -> bool {
         matches!(&self.exchange, Some(exchange) if matches!(exchange.upload, Upload::Sending))
     }
 
@@ -297,41 +285,6 @@ where
         }
     }
 
-    /// Is ready when another frame can be produced, or with `false` when no more
-    /// are wanted.
-    pub(super) fn wants_frame(&mut self, body: &mut B) -> Step<bool> {
-        if !self.uploads() {
-            return Poll::Ready(Ok(false));
-        }
-        match self.link.has_room(body, &self.core.output) {
-            true => Poll::Ready(Ok(true)),
-            false => Poll::Pending,
-        }
-    }
-
-    /// Queues one frame. It is submitted when the sequence has to wait.
-    pub(super) fn offer(&mut self, frame: Frame<B::Data>, body: &mut B) -> Result<(), Stopped> {
-        self.link
-            .offer(frame, body, &mut self.core.output)
-            .map_err(|error| self.fail(error))
-    }
-
-    /// Follows a body that has ended, if its last frame did not say so.
-    pub(super) fn end_body(&mut self) -> Result<(), Stopped> {
-        self.link
-            .end_body(&mut self.core.output)
-            .map_err(|error| self.fail(error))
-    }
-
-    /// Is ready when a body has all of its payloads back.
-    pub(super) fn returns_payloads(&mut self, body: &mut B) -> Step<()> {
-        self.link.reclaim(body);
-        match self.link.outgoing.lent {
-            0 => Poll::Ready(Ok(())),
-            _ => Poll::Pending,
-        }
-    }
-
     /// Stops the upload for the application. The response can still arrive, if the
     /// peer knows of the request.
     fn stop_upload(&mut self) -> Result<(), Stopped> {
@@ -339,7 +292,7 @@ where
         let exchange = self.exchange.as_mut().expect("an upload belongs to an exchange");
         if writes {
             exchange.upload = Upload::Stopping;
-            self.link.writing.cancel();
+            self.link.cancel_write();
         } else if exchange.announced {
             exchange.end_upload(Upload::Over(CloseReason::UploadAbort));
         } else {
@@ -348,20 +301,15 @@ where
                 "upload aborted before the request head was sent",
             )));
         }
-        self.link.outgoing.stop();
+        self.link.stop_body();
         Ok(())
     }
 
     // Responses.
 
-    /// Whether the application could not reach the driver yet.
-    pub(super) fn is_unattended(&self) -> bool {
-        matches!(&self.exchange, Some(exchange) if exchange.attention == Attention::Due)
-    }
-
     /// Looks after the response, and after what the application wants to become of
     /// its request. Returns whether the application got something.
-    pub(super) fn respond(&mut self, cx: &mut Context<'_>) -> Result<bool, Stopped> {
+    fn respond(&mut self, cx: &mut Context<'_>) -> Result<bool, Stopped> {
         self.hungry = false;
         let Some(exchange) = &mut self.exchange else {
             return Ok(false);
@@ -460,78 +408,6 @@ where
 
     // Receiving.
 
-    /// Takes a receive back.
-    pub(super) fn received(&mut self, reader: R, filled: Filled) -> Result<(), Stopped> {
-        // What arrived has to be looked at before more is asked for: the next
-        // receive takes the buffer along.
-        self.hungry = false;
-        let error = match self.link.received(reader, filled) {
-            Ok(Arrival::Data) if self.is_idle() => return Err(self.fail(unsolicited())),
-            Ok(Arrival::Data | Arrival::Nothing) => return Ok(()),
-            Ok(Arrival::End) => None,
-            Err(error) => Some(error),
-        };
-        self.core.end_of_input();
-        match (error, self.is_idle()) {
-            (Some(error), false) => match &mut self.exchange {
-                Some(Exchange {
-                    incoming: Some(incoming),
-                    failure,
-                    ..
-                }) if incoming.is_offering() => {
-                    *failure = Some(error);
-                    Ok(())
-                }
-                _ => Err(self.fail_receiving(error)),
-            },
-            (Some(error), true) => Err(self.fail(error)),
-            (None, true) => Err(self.finish(false, false)),
-            // The next look at the input tells what this means.
-            (None, false) => Ok(()),
-        }
-    }
-
-    /// The next receive, if input is wanted.
-    pub(super) fn reception(&mut self) -> Result<Option<(R, Target)>, Stopped> {
-        if self.link.receives() {
-            self.attend_receive();
-            return Ok(None);
-        }
-        if self.idle == Idle::Yielded {
-            self.idle = Idle::Settled;
-        }
-        let head = self.link.size.head();
-        let mut timeout = None;
-        let (space, length) = match self.core.wants() {
-            // One receive spans the idle wait and the start of the next response, so
-            // no input is lost and reuse cancels nothing.
-            Want::Head if self.is_idle() && self.watches() => {
-                self.link.release_unsuitable(head);
-                (Space::Pool, head)
-            }
-            Want::Head if self.hungry && self.can_be_answered() => match self.link.unread() {
-                0 => (Space::Pool, head),
-                _ => (Space::Own, head),
-            },
-            Want::Body { remaining } if self.hungry || self.reads_ahead() => {
-                // Nobody waits for a piece that is received ahead.
-                timeout = self.config.h1.body_progress_timeout.filter(|_| self.hungry);
-                let body = self.exchange.as_ref().and_then(|exchange| exchange.incoming.as_ref());
-                match body.and_then(|body| missing(body, &self.core, self.link.unread())) {
-                    Some(missing) => (Space::Whole, missing),
-                    None => (Space::Piece, self.link.size.body(remaining)),
-                }
-            }
-            _ => return Ok(None),
-        };
-        let reception = self
-            .link
-            .reception(space, length, timeout)
-            .map_err(|error| self.fail_receiving(error))?;
-        self.attend_receive();
-        Ok(reception)
-    }
-
     /// Whether to receive the next piece of a body while the application works on
     /// the last one. It is never more than one: what waits in the buffer has to be
     /// taken first.
@@ -560,60 +436,14 @@ where
     /// kernel an attempt and a wait. A payload that goes with the head can take
     /// long, and the peer can object to it before it has all of it.
     fn can_be_answered(&self) -> bool {
-        self.link.writer.is_some()
-            || matches!(&self.exchange, Some(exchange) if exchange.announced)
-            || self.link.outgoing.lent > 0
-    }
-
-    // Sending.
-
-    /// The next write, if there is something to send or to flush.
-    pub(super) fn transmission(&mut self) -> Option<(W, Outbound<B::Data>)> {
-        self.link.transmission(self.core.output.sent_all())
-    }
-
-    /// Takes a write back.
-    pub(super) fn wrote(
-        &mut self,
-        writer: W,
-        result: io::Result<usize>,
-        output: Outbound<B::Data>,
-    ) -> Result<(), Stopped> {
-        let result = self.link.wrote(writer, result, output);
-        let Some(exchange) = &mut self.exchange else {
-            return Ok(());
-        };
-        exchange.announced |= matches!(result, Ok(Progress::All));
-        match (result, &mut exchange.upload) {
-            (Ok(Progress::Partly), _) => {}
-            (Ok(Progress::All), Upload::Held(until @ None)) => *until = after(self.config.continue_wait),
-            (Ok(Progress::All), Upload::Stopping) => {
-                exchange.end_upload(Upload::Over(CloseReason::UploadAbort));
-            }
-            (Ok(Progress::All), _) => {}
-            // A peer that rejects a request often responds and closes without
-            // reading the rest of it. Prefer that response to this failure.
-            (Err(error), _) if is_peer_closure(&error) => {
-                let until = match self.core.awaits_answer() {
-                    true => after(Some(REJECTION_GRACE)),
-                    false => None,
-                };
-                exchange.end_upload(Upload::Refused { error, until });
-                self.link.outgoing.stop();
-            }
-            (Err(error), Upload::Stopping) if error.is_canceled() => {
-                exchange.end_upload(Upload::Over(CloseReason::UploadAbort));
-            }
-            (Err(error), _) => return Err(self.fail(error)),
-        }
-        Ok(())
+        self.link.can_write() || matches!(&self.exchange, Some(exchange) if exchange.announced) || self.link.has_lent()
     }
 
     // Moving on.
 
     /// Looks at both messages once the request body produces nothing more.
     pub(super) fn conclude(&mut self) -> Step<()> {
-        if self.link.writer.is_none() {
+        if !self.link.can_write() {
             return Poll::Pending;
         }
         let exchange = self.exchange.as_mut().expect("an exchange is concluded once");
@@ -683,63 +513,22 @@ where
         }
     }
 
-    /// Whether this poll started over often enough.
-    pub(super) fn exhausted(&mut self) -> bool {
-        self.turns += 1;
-        let exhausted = self.turns >= TURNS;
-        if exhausted {
-            self.turns = 0;
+    /// Until when a body waits for the permission to be sent.
+    fn permission_deadline(&self) -> Option<Instant> {
+        match self.exchange.as_ref()?.upload {
+            Upload::Held(until) => until,
+            _ => None,
         }
-        exhausted
     }
 
-    /// Applies the earliest deadline once it has passed. Pending means that
-    /// nothing is left to do but to wait.
-    pub(super) fn wait(&mut self, cx: &mut Context<'_>) -> Result<Poll<()>, Stopped> {
-        let shutdown = match self.control.poll_shutdown(cx) {
-            Shutdown::Graceful { deadline } => deadline,
-            Shutdown::Running => None,
-            Shutdown::Aborted => return Err(self.abort(ErrorKind::Canceled)),
+    /// Until when the final response head may take.
+    fn answer_deadline(&self) -> Option<Instant> {
+        let exchange = self.exchange.as_ref().filter(|_| self.core.awaits_answer())?;
+        let grace = match exchange.upload {
+            Upload::Refused { until, .. } => until,
+            _ => None,
         };
-        if self.idle == Idle::Fresh {
-            self.idle = Idle::Yielded;
-            cx.waker().wake_by_ref();
-        }
-        if self.link.cancel_overdue(cx) {
-            return Ok(Poll::Ready(()));
-        }
-        let mut held = None;
-        let mut answer = None;
-        if let Some(exchange) = &self.exchange {
-            if let Upload::Held(until) = exchange.upload {
-                held = until;
-            }
-            if self.core.awaits_answer() {
-                answer = exchange.head_deadline;
-                if let Upload::Refused { until: Some(until), .. } = exchange.upload {
-                    answer = Some(answer.map_or(until, |answer| answer.min(until)));
-                }
-            }
-        }
-        let Some(deadline) = [held, answer, shutdown].into_iter().flatten().min() else {
-            return Ok(Poll::Pending);
-        };
-        if self.link.timer.poll_elapsed(cx, deadline).is_pending() {
-            return Ok(Poll::Pending);
-        }
-        if shutdown == Some(deadline) {
-            self.control.expire();
-            Err(self.abort(ErrorKind::Timeout))
-        } else if held == Some(deadline) {
-            // The peer had its time to object.
-            self.core.permit();
-            Ok(Poll::Ready(()))
-        } else {
-            Err(self.fail_receiving(
-                Error::new(ErrorKind::Timeout, "HTTP head deadline exceeded")
-                    .with_detail(ErrorDetail::Timeout(TimeoutPhase::Head)),
-            ))
-        }
+        earliest([exchange.head_deadline, grace])
     }
 
     // Ending.
@@ -749,22 +538,25 @@ where
     fn finish(&mut self, at_boundary: bool, peer_closed: bool) -> Stopped {
         // Settle admission first, so that nobody waits for a connection that ends.
         self.requests = None;
-        Box::new(match at_boundary && self.control.recovering() {
-            true => Stop::Settle {
+        Box::new(if at_boundary && self.control.recovering() {
+            Stop::Settle {
                 result: Ok(End::Recovered),
                 cause: Cause::Ended,
-            },
-            false => Stop::Finish { peer_closed },
+            }
+        } else {
+            Stop::Finish(Farewell {
+                result: Ok(()),
+                linger: false,
+                peer_closed,
+            })
         })
     }
 
     /// Ends the connection because the application dropped the response body.
     fn abandon_body(&mut self) -> Stopped {
         self.core.abandon_body();
-        self.link.outgoing.stop();
-        if self.link.writes() {
-            self.link.writing.cancel();
-        }
+        self.link.give_up_output();
+        self.link.cancel_write();
         let peer_closed = matches!(&self.exchange, Some(exchange) if matches!(exchange.upload, Upload::Refused { .. }));
         self.span.outcome("close");
         self.report(ExchangeOutcome::Closed(CloseReason::BodyAbandonment));
@@ -793,38 +585,6 @@ where
         }
     }
 
-    /// Ends the connection at once. Whoever waits for the response learns of it
-    /// when nothing is in flight any more.
-    #[cold]
-    pub(super) fn fail(&mut self, error: Error) -> Stopped {
-        if self.exchange.is_some() {
-            self.span.failure(error.kind());
-        }
-        Box::new(Stop::Settle {
-            result: Err(error),
-            cause: Cause::Ended,
-        })
-    }
-
-    #[cold]
-    pub(super) fn abort(&mut self, kind: ErrorKind) -> Stopped {
-        if self.exchange.is_some() {
-            self.span.failure(kind);
-        }
-        Box::new(Stop::Settle {
-            result: Err(abort_error(kind)),
-            cause: Cause::Aborted,
-        })
-    }
-
-    /// Closes admission and the response body, before what is in flight is awaited.
-    pub(super) fn close(&mut self) {
-        self.requests = None;
-        if let Some(incoming) = self.exchange.as_mut().and_then(|exchange| exchange.incoming.take()) {
-            incoming.fail(Error::from(operation_canceled()));
-        }
-    }
-
     /// What the caller gets, once no operation is left. An exchange that failed is
     /// reported to its sender here.
     pub(super) fn into_outcome(self, result: Result<End, Error>) -> (Ended<R, W>, Option<Receipt>) {
@@ -843,26 +603,207 @@ where
                 return (Err(error), self.receipt);
             }
         };
-        let (reader, writer, read_ahead) = self.link.into_parts();
-        let outcome = match end {
-            End::Closed => ConnectionOutcome::Closed,
-            End::Recovered => ConnectionOutcome::Recovered(ConnectionParts {
-                reader,
-                writer,
-                read_ahead,
-            }),
-            End::HandedOff(kind) => {
-                let exchange = self.exchange.expect("a handoff ends an exchange");
-                match exchange
-                    .upgrade
-                    .fulfill(Upgraded::new(reader, writer, read_ahead, kind))
-                {
-                    Ok(kind) => ConnectionOutcome::UpgradeClaimed(kind),
-                    Err(upgraded) => ConnectionOutcome::Upgraded(upgraded),
+        let outcome = outcome(self.link, end, self.exchange.map(|exchange| exchange.upgrade));
+        (Ok(outcome), self.receipt)
+    }
+}
+
+impl<R, W, B> Role for Connection<'_, R, W, B>
+where
+    R: AsyncRead + 'static,
+    W: AsyncWrite + 'static,
+    B: Body,
+    B::Error: std::error::Error + 'static,
+{
+    type Reader = R;
+    type Writer = W;
+    type Data = B::Data;
+
+    const BODY_FAILED: &'static str = "request body failed";
+
+    #[inline]
+    fn control(&self) -> &ConnectionControl {
+        self.control
+    }
+
+    #[inline]
+    fn sending(&mut self) -> (&mut Link<R, W, B::Data>, &mut Output) {
+        (&mut self.link, &mut self.core.output)
+    }
+
+    #[inline]
+    fn span(&self) -> &trace::Scope {
+        &self.span
+    }
+
+    #[inline]
+    fn in_exchange(&self) -> bool {
+        self.exchange.is_some()
+    }
+
+    fn received(&mut self, reader: R, filled: Filled) -> Result<(), Stopped> {
+        // What arrived has to be looked at before more is asked for: the next
+        // receive takes the buffer along.
+        self.hungry = false;
+        let error = match self.link.received(reader, filled) {
+            Ok(Arrival::Data) if self.is_idle() => return Err(self.fail(unsolicited())),
+            Ok(Arrival::Data | Arrival::Nothing) => return Ok(()),
+            Ok(Arrival::End) => None,
+            Err(error) => Some(error),
+        };
+        self.core.end_of_input();
+        match (error, self.is_idle()) {
+            (Some(error), false) => match &mut self.exchange {
+                Some(Exchange {
+                    incoming: Some(incoming),
+                    failure,
+                    ..
+                }) if incoming.is_offering() => {
+                    *failure = Some(error);
+                    Ok(())
+                }
+                _ => Err(self.fail_receiving(error)),
+            },
+            (Some(error), true) => Err(self.fail(error)),
+            (None, true) => Err(self.finish(false, false)),
+            // The next look at the input tells what this means.
+            (None, false) => Ok(()),
+        }
+    }
+
+    fn wrote(&mut self, writer: W, result: io::Result<usize>, output: Outbound<B::Data>) -> Result<(), Stopped> {
+        let result = self.link.wrote(writer, result, output);
+        let Some(exchange) = &mut self.exchange else {
+            return Ok(());
+        };
+        exchange.announced |= matches!(result, Ok(Progress::All));
+        match (result, &mut exchange.upload) {
+            (Ok(Progress::Partly), _) => {}
+            (Ok(Progress::All), Upload::Held(until @ None)) => *until = after(self.config.continue_wait),
+            (Ok(Progress::All), Upload::Stopping) => {
+                exchange.end_upload(Upload::Over(CloseReason::UploadAbort));
+            }
+            (Ok(Progress::All), _) => {}
+            // A peer that rejects a request often responds and closes without
+            // reading the rest of it. Prefer that response to this failure.
+            (Err(error), _) if is_peer_closure(&error) => {
+                let until = after(self.core.awaits_answer().then_some(REJECTION_GRACE));
+                exchange.end_upload(Upload::Refused { error, until });
+                self.link.stop_body();
+            }
+            (Err(error), Upload::Stopping) if error.is_canceled() => {
+                exchange.end_upload(Upload::Over(CloseReason::UploadAbort));
+            }
+            (Err(error), _) => return Err(self.fail(error)),
+        }
+        Ok(())
+    }
+
+    fn wrote_last(&mut self, writer: W, result: io::Result<usize>, output: Outbound<B::Data>) -> Result<(), Error> {
+        let result = self.link.wrote(writer, result, output);
+        // Only an upload that nobody wants any more can have a rest.
+        self.link.give_up_output();
+        match result {
+            // It was cancelled, or the peer took no more of it.
+            Err(error) if !error.is_canceled() && !is_peer_closure(&error) => Err(error),
+            Ok(_) | Err(_) => Ok(()),
+        }
+    }
+
+    fn collected(&mut self, cx: &mut Context<'_>) -> Result<(), Stopped> {
+        self.respond(cx).map(drop)
+    }
+
+    fn attend(&mut self, cx: &mut Context<'_>) -> Result<bool, Stopped> {
+        // The step can have started an exchange that nothing has looked at yet.
+        // The application could not reach the driver before.
+        match &self.exchange {
+            Some(exchange) if exchange.attention == Attention::Due => self.respond(cx),
+            _ => Ok(false),
+        }
+    }
+
+    fn reception(&mut self, _: bool) -> Result<Option<Reception<R>>, Stopped> {
+        if self.link.receives() {
+            self.attend_receive();
+            return Ok(None);
+        }
+        if self.idle == Idle::Yielded {
+            self.idle = Idle::Settled;
+        }
+        let head = self.link.size().head();
+        let mut timeout = None;
+        let (space, length) = match self.core.wants() {
+            // One receive spans the idle wait and the start of the next response, so
+            // no input is lost and reuse cancels nothing.
+            Want::Head if self.is_idle() && self.watches() => {
+                self.link.release_unsuitable(head);
+                (Space::Pool, head)
+            }
+            Want::Head if self.hungry && self.can_be_answered() => match self.link.unread() {
+                0 => (Space::Pool, head),
+                _ => (Space::Own, head),
+            },
+            Want::Body { remaining } if self.hungry || self.reads_ahead() => {
+                // Nobody waits for a piece that is received ahead.
+                timeout = self.config.h1.body_progress_timeout.filter(|_| self.hungry);
+                let body = self.exchange.as_ref().and_then(|exchange| exchange.incoming.as_ref());
+                match body.and_then(|body| missing(body, &self.core, self.link.unread())) {
+                    Some(missing) => (Space::Whole, missing),
+                    None => (Space::Piece, self.link.size().body(remaining)),
                 }
             }
+            _ => return Ok(None),
         };
-        (Ok(outcome), self.receipt)
+        let reception = self
+            .link
+            .reception(space, length, timeout)
+            .map_err(|error| self.fail_receiving(error))?;
+        self.attend_receive();
+        Ok(reception)
+    }
+
+    /// A connection that has closed never starts a request, so an idle one has to
+    /// watch its peer first.
+    #[inline]
+    fn awaits_reception(&self) -> bool {
+        self.is_idle()
+    }
+
+    #[inline]
+    fn sends_body(&self) -> bool {
+        self.uploads()
+    }
+
+    #[inline]
+    fn rest(&mut self, cx: &mut Context<'_>) {
+        if self.idle == Idle::Fresh {
+            self.idle = Idle::Yielded;
+            cx.waker().wake_by_ref();
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        earliest([self.permission_deadline(), self.answer_deadline()])
+    }
+
+    fn expired(&mut self, deadline: Instant) -> Result<(), Stopped> {
+        if self.permission_deadline() == Some(deadline) {
+            // The peer had its time to object.
+            self.core.permit();
+            return Ok(());
+        }
+        Err(self.fail_receiving(
+            Error::new(ErrorKind::Timeout, "HTTP head deadline exceeded")
+                .with_detail(ErrorDetail::Timeout(TimeoutPhase::Head)),
+        ))
+    }
+
+    fn close(&mut self) {
+        self.requests = None;
+        if let Some(incoming) = self.exchange.as_mut().and_then(|exchange| exchange.incoming.take()) {
+            incoming.fail(Error::from(operation_canceled()));
+        }
     }
 }
 
@@ -874,6 +815,10 @@ impl<B> Exchange<B> {
             self.head_deadline = after(self.head_timeout);
         }
     }
+}
+
+fn earliest(deadlines: [Option<Instant>; 2]) -> Option<Instant> {
+    deadlines.into_iter().flatten().min()
 }
 
 fn abandoned() -> Error {
@@ -895,7 +840,7 @@ fn unsolicited() -> Error {
 
 /// Whether a send failed because the peer no longer receives, which does not
 /// rule out a response that it sent before.
-pub(super) fn is_peer_closure(error: &Error) -> bool {
+fn is_peer_closure(error: &Error) -> bool {
     use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
     error.kind() == ErrorKind::Io
         && std::error::Error::source(error)

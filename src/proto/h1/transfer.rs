@@ -97,7 +97,7 @@ pub(super) async fn write<W: AsyncWrite, D: IoBuf>(
                 let rest = bytes.slice(output.written..end);
                 let BufResult(result, rest) = writer.write(rest).with_cancellation(scope).await;
                 output.bytes = rest.into_inner();
-                result
+                observed("write", result)
             }
             Some((data, tail)) => {
                 let rest = IoVectoredBuf::slice((bytes, (data, (tail,))), output.written);
@@ -105,17 +105,27 @@ pub(super) async fn write<W: AsyncWrite, D: IoBuf>(
                 let (bytes, (data, (tail,))) = rest.into_inner();
                 output.bytes = bytes;
                 output.payload = Some((data, tail));
-                result
+                observed("write_vectored", result)
             }
         };
     }
-    if output.flush
-        && matches!(result, Ok(count) if count == left)
-        && let Err(error) = writer.flush().with_cancellation(scope).await
-    {
-        result = Err(error);
+    while output.flush && matches!(result, Ok(count) if count == left) {
+        match writer.flush().with_cancellation(scope).await {
+            Ok(()) => break,
+            // The caller repeats what was interrupted, and it may not repeat the
+            // write, which is complete.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => result = Err(error),
+        }
     }
     (writer, result, output)
+}
+
+fn observed(operation: &'static str, result: io::Result<usize>) -> io::Result<usize> {
+    if let Ok(count) = result {
+        crate::trace::progress(operation, count);
+    }
+    result
 }
 
 /// Ends the output of the transport.

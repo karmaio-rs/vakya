@@ -11,6 +11,7 @@ use crate::{
     },
     error::{Error, ErrorDetail, ErrorKind},
     upgrade::{self, OnUpgrade, PendingUpgrade, UpgradeClaim, UpgradeState, UpgradeStorage},
+    waker,
 };
 use karmaio::sync::local::Notify;
 use std::{
@@ -82,19 +83,13 @@ impl Control {
     /// Reports what the application wants, and registers the driver for the next
     /// change.
     pub(crate) fn poll_wish(&self, cx: &mut Context<'_>) -> Wish {
-        let mut driver = self.driver.borrow_mut();
-        if driver.as_ref().is_none_or(|waker| !waker.will_wake(cx.waker())) {
-            *driver = Some(cx.waker().clone());
-        }
+        waker::register(&mut self.driver.borrow_mut(), cx.waker());
         self.wish.get()
     }
 
     fn wish(&self, wish: Wish) {
         self.wish.set(wish);
-        let driver = self.driver.borrow_mut().take();
-        if let Some(driver) = driver {
-            driver.wake();
-        }
+        waker::wake(&self.driver);
     }
 
     /// Wait until the upload is over.
@@ -125,7 +120,8 @@ impl UploadControl {
 
     /// Wait until the upload is over: the whole request was written and
     /// flushed, or it failed, was aborted, was withheld after the peer refused
-    /// it, or never started. Which of these happened is reported by the response and the completion receipt.
+    /// it, or never started. Which of these happened is reported by the response
+    /// and the completion receipt.
     ///
     /// The transport may still hold written data that the peer has not
     /// received. An aborted upload is over once its submitted buffers are

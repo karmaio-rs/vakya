@@ -1,3 +1,4 @@
+use crate::waker;
 use std::{
     cell::RefCell,
     future::Future,
@@ -111,7 +112,7 @@ impl<T, E, P> Producer<T, E, P> {
         };
         inner.demand = Demand::Wakes;
         match context {
-            Some(context) => replace_waker(&mut inner.producer_waker, context.waker()),
+            Some(context) => waker::register(&mut inner.producer_waker, context.waker()),
             None => inner.producer_waker = None,
         }
         state
@@ -273,12 +274,12 @@ impl<T, E, P> Future for Take<'_, T, E, P> {
                 // a consumer that waits would keep a task that drives both busy.
                 State::Demanded => {
                     inner.state = State::Demanded;
-                    replace_waker(&mut inner.consumer_waker, context.waker());
+                    waker::register(&mut inner.consumer_waker, context.waker());
                     (Poll::Pending, None)
                 }
                 State::Idle => {
                     inner.state = State::Demanded;
-                    replace_waker(&mut inner.consumer_waker, context.waker());
+                    waker::register(&mut inner.consumer_waker, context.waker());
                     (Poll::Pending, inner.demanded())
                 }
                 State::Offered(item) => (Poll::Ready(Ok(Some(item))), inner.demanded()),
@@ -308,12 +309,6 @@ impl<T, E, P> Future for Take<'_, T, E, P> {
 impl<T, E, P> Drop for Take<'_, T, E, P> {
     fn drop(&mut self) {
         self.consumer.shared.inner.borrow_mut().consumer_waker.take();
-    }
-}
-
-fn replace_waker(slot: &mut Option<Waker>, waker: &Waker) {
-    if slot.as_ref().is_none_or(|registered| !registered.will_wake(waker)) {
-        *slot = Some(waker.clone());
     }
 }
 

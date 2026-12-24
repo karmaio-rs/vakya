@@ -181,6 +181,49 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "server")]
+    #[test]
+    fn a_connection_reports_what_it_reads_and_writes() {
+        use crate::{
+            Request, Response,
+            body::{Full, Incoming},
+            test_transport::{ReadStep, Reader, Writer},
+        };
+        use bytes::Bytes;
+
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: test\r\n\r\n";
+        // One is copied behind its head, and the other is written from where it is.
+        for (length, operation) in [(5, "\"write\""), (5000, "\"write_vectored\"")] {
+            let log = Arc::new(Mutex::new(Log::default()));
+            tracing::subscriber::with_default(Capture(log.clone()), || {
+                karmaio::Runtime::new().unwrap().block_on(async {
+                    let service = crate::service::service_fn(async |_: Request<Incoming>| {
+                        Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(vec![b'x'; length]))))
+                    });
+                    let reader = Reader::new([ReadStep::Data(Bytes::from_static(REQUEST))]);
+                    crate::server::conn::http1::Builder::new()
+                        .auto_date(false)
+                        .serve_connection((reader, Writer::new([])), service)
+                        .run()
+                        .await
+                        .unwrap();
+                });
+            });
+            let log = log.lock().unwrap();
+            let progress = |operation: &str| -> Vec<usize> {
+                let field = |fields: &Fields, name| fields.0.iter().find(|(field, _)| field == name).cloned();
+                let events = log.events.iter().map(|(_, fields)| fields);
+                events
+                    .filter(|fields| field(fields, "operation").is_some_and(|(_, value)| value == operation))
+                    .map(|fields| field(fields, "bytes").unwrap().1.parse().unwrap())
+                    .collect()
+            };
+            assert_eq!(progress("\"read\""), [REQUEST.len()]);
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n");
+            assert_eq!(progress(operation), [head.len() + length]);
+        }
+    }
+
     #[test]
     fn concurrent_futures_keep_connection_and_exchange_context_separate() {
         let log = Arc::new(Mutex::new(Log::default()));

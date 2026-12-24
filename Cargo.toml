@@ -19,7 +19,7 @@ edition = "2024"
 
 [features]
 default = []
-http1 = ["dep:httparse"]
+http1 = ["dep:httparse", "dep:itoa"]
 client = []
 server = ["dep:httpdate"]
 fs = ["karmaio/fs"]
@@ -34,6 +34,7 @@ http = "1.6.0"
 karmaio = { version = "0.3", default-features = false, features = ["bytes", "net", "sync"] }
 httparse = { version = "1", optional = true }
 httpdate = { version = "1", optional = true }
+itoa = { version = "1", optional = true }
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
 
 [package.metadata.docs.rs]

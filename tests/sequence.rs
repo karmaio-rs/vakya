@@ -4,7 +4,7 @@ mod support;
 
 use bytes::Bytes;
 use karmaio::{
-    buf::{BufResult, IoBuf},
+    buf::{BufResult, IoBuf, IoBufMut, IoVectoredBuf},
     io::{AsyncRead, AsyncWrite},
     net::tcp::{TcpListener, TcpStream},
 };
@@ -14,6 +14,7 @@ use std::{
     io,
     net::SocketAddr,
     pin::pin,
+    task::Poll,
     time::Duration,
 };
 use support::{
@@ -22,7 +23,7 @@ use support::{
 };
 use vakya::{
     Request, Response,
-    body::{Body, BodyExt, Frame, Full, Incoming},
+    body::{Body, BodyExt, Empty, Frame, Full, Incoming},
     error::{Error, ErrorDetail, ErrorKind, TimeoutPhase},
     server::conn::http1::Builder,
     service::service_fn,
@@ -60,6 +61,62 @@ fn an_interrupted_or_partial_write_continues_where_it_stopped() {
                 WriteStep::Limit(90),
                 interrupted(),
             ]);
+            Builder::new()
+                .auto_date(false)
+                .serve_connection((requests(1), writer), service)
+                .run()
+                .await
+                .unwrap();
+            let mut expected = format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n").into_bytes();
+            expected.extend_from_slice(&content);
+            assert_eq!(*output.borrow(), expected, "{length}");
+        }
+    });
+}
+
+/// A buffering transport whose first flushes are interrupted.
+struct Buffering {
+    writer: ObservedWriter,
+    interruptions: usize,
+}
+
+impl AsyncWrite for Buffering {
+    async fn write<B: IoBuf>(&mut self, buffer: B) -> BufResult<usize, B> {
+        self.writer.write(buffer).await
+    }
+
+    async fn write_vectored<V: IoVectoredBuf>(&mut self, buffers: V) -> BufResult<usize, V> {
+        self.writer.write_vectored(buffers).await
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        match self.interruptions.checked_sub(1) {
+            Some(left) => {
+                self.interruptions = left;
+                Err(io::ErrorKind::Interrupted.into())
+            }
+            None => Ok(()),
+        }
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn an_interrupted_flush_does_not_send_the_response_again() {
+    karmaio::Runtime::new().unwrap().block_on(async {
+        // One is copied behind its head, and the other is written from where it is.
+        for length in [100, 5000] {
+            let content = Bytes::from(vec![b'x'; length]);
+            let service =
+                service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Full::new(content.clone()))));
+            let (writer, output) = ObservedWriter::limited(usize::MAX);
+            let writer = Buffering {
+                writer,
+                interruptions: 2,
+            };
             Builder::new()
                 .auto_date(false)
                 .serve_connection((requests(1), writer), service)
@@ -189,6 +246,49 @@ fn requests_that_never_pause_leave_time_for_other_tasks() {
         assert!((1..50).contains(&calls.get()), "{} in one poll", calls.get());
         run.await.unwrap();
         assert_eq!(calls.get(), 200);
+    });
+}
+
+/// Input that is malformed, always there, and never ends.
+struct Flood<'a>(&'a Cell<usize>);
+
+impl AsyncRead for Flood<'_> {
+    async fn read<B: IoBufMut>(&mut self, mut buffer: B) -> BufResult<usize, B> {
+        self.0.set(self.0.get() + 1);
+        assert!(self.0.get() < 100, "one poll of the connection never ends");
+        let space = buffer.as_uninit();
+        let length = space.len();
+        for (slot, byte) in space.iter_mut().zip(b"BAD\r\n\r\n".iter().cycle()) {
+            slot.write(*byte);
+        }
+        // SAFETY: all of the space has just been initialized.
+        unsafe { buffer.set_len(length) };
+        BufResult(Ok(length), buffer)
+    }
+}
+
+#[test]
+fn a_flood_after_the_last_response_ends_in_time_and_leaves_time_for_others() {
+    // The transport has to live as long as the runtime.
+    let reads: &'static Cell<usize> = Box::leak(Box::default());
+    karmaio::Runtime::new().unwrap().block_on(async {
+        let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Empty::new())));
+        let (writer, output) = ObservedWriter::limited(usize::MAX);
+        let run = Builder::new().serve_connection((Flood(reads), writer), service).run();
+        let mut run = pin!(run);
+        let result = karmaio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                reads.set(0);
+                match poll(run.as_mut()) {
+                    Poll::Ready(result) => return result,
+                    Poll::Pending => karmaio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("the connection outlived its last response by too much");
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidMessage);
+        assert!(output.borrow().starts_with(b"HTTP/1.1 400 "));
     });
 }
 

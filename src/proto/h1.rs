@@ -9,11 +9,14 @@ pub(super) mod decode;
 mod driver;
 pub(super) mod encode;
 pub(super) mod exchange;
+#[cfg(any(feature = "client", feature = "server"))]
+mod feed;
 pub(super) mod head;
 mod header_case;
-mod inline;
 #[cfg(any(feature = "client", feature = "server"))]
 mod link;
+#[cfg(any(feature = "client", feature = "server"))]
+mod outbox;
 #[cfg(feature = "server")]
 pub(crate) mod server;
 #[cfg(any(feature = "client", feature = "server"))]

@@ -24,20 +24,16 @@ pub(crate) struct RecvBuffer {
 }
 
 impl RecvBuffer {
-    pub(crate) fn new(kept_when_empty: usize, max_retained: usize) -> Result<Self, Error> {
-        if kept_when_empty == 0 || kept_when_empty > max_retained {
-            return Err(Error::new(
-                ErrorKind::Limit,
-                "receive limits must be nonzero and ordered",
-            ));
-        }
-
-        Ok(Self {
+    /// An empty buffer keeps an allocation of up to `kept_when_empty` bytes, which
+    /// is at most `max_retained`.
+    pub(crate) fn new(kept_when_empty: usize, max_retained: usize) -> Self {
+        debug_assert!(kept_when_empty > 0 && kept_when_empty <= max_retained);
+        Self {
             bytes: BytesMut::new(),
             allocated: 0,
             kept_when_empty,
             max_retained,
-        })
+        }
     }
 
     /// Returns the initialized bytes available to a synchronous parser.
@@ -183,14 +179,6 @@ impl RecvBuffer {
         }
     }
 
-    /// Lets go of the storage while a managed receive waits, so that an idle
-    /// connection holds none. Only an empty buffer can wait this way.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn start_managed(&mut self) {
-        debug_assert!(self.is_empty());
-        self.bytes = BytesMut::new();
-    }
-
     /// Takes the buffer of a managed receive for up to `target` bytes.
     ///
     /// A large receive keeps the pool's allocation, which leaves the pool. A small
@@ -234,9 +222,8 @@ impl RecvBuffer {
     }
 
     /// Lets go of the storage of an empty buffer. Enlarging it instead would keep
-    /// the part that was handed out, and add `length` to that.
-    #[cfg(feature = "client")]
-    fn release(&mut self) {
+    /// the part that was handed out, and add to that.
+    pub(crate) fn release(&mut self) {
         debug_assert!(self.is_empty());
         self.bytes = BytesMut::new();
         self.allocated = 0;
@@ -249,9 +236,8 @@ impl RecvBuffer {
 
     /// Lets go of a large allocation that was read out completely.
     pub(crate) fn release_if_empty(&mut self) {
-        let threshold = self.kept_when_empty.saturating_mul(4).min(self.max_retained);
-        if self.bytes.is_empty() && self.bytes.capacity() > threshold {
-            self.bytes = BytesMut::new();
+        if self.is_empty() && self.bytes.capacity() > self.kept_when_empty {
+            self.release();
         }
     }
 }
@@ -295,7 +281,7 @@ mod tests {
                 ReadStep::Data(Bytes::from_static(b"ab")),
                 ReadStep::Data(Bytes::from_static(b"cdefgh")),
             ]);
-            let buffer = RecvBuffer::new(3, 7).unwrap();
+            let buffer = RecvBuffer::new(3, 7);
             let (result, buffer) = read(buffer, &mut reader).await;
             assert_eq!(result.unwrap(), ReadStatus::Data(2));
             let (result, buffer) = read(buffer, &mut reader).await;
@@ -323,7 +309,7 @@ mod tests {
                 ReadStep::Data(Bytes::from_static(b"HEAD4\r\nbody\r\nNEXT")),
                 ReadStep::Data(Bytes::from_static(b"later")),
             ]);
-            let buffer = RecvBuffer::new(32, 32).unwrap();
+            let buffer = RecvBuffer::new(32, 32);
             let (result, mut buffer) = read(buffer, &mut reader).await;
             result.unwrap();
             buffer.consume(4).unwrap();
@@ -346,7 +332,7 @@ mod tests {
     #[test]
     fn the_next_piece_uses_what_the_last_one_left_of_the_storage() {
         use karmaio::buf::{IoBufMut, SetLen};
-        let mut buffer = RecvBuffer::new(8, 1024).unwrap();
+        let mut buffer = RecvBuffer::new(8, 1024);
         let receive = |buffer: &mut RecvBuffer, length, count| {
             let mut space = buffer.start_piece(length).unwrap();
             let room = space.end().unwrap() - space.start();
@@ -377,7 +363,7 @@ mod tests {
     #[test]
     fn only_storage_that_suits_the_next_read_is_kept_after_all_of_it_was_handed_out() {
         for (needed, kept) in [(511, false), (512, true), (1024, true), (1025, false)] {
-            let mut buffer = RecvBuffer::new(1024, 4096).unwrap();
+            let mut buffer = RecvBuffer::new(4096, 4096);
             let space = buffer.start_piece(1024).unwrap();
             buffer.finish_read(Ok(0), space).unwrap();
             buffer.bytes.resize(1024, b'x');
@@ -392,7 +378,7 @@ mod tests {
 
     #[test]
     fn shared_prefix_reuses_portable_storage_and_preserves_read_ahead() {
-        let mut buffer = RecvBuffer::new(32, 32).unwrap();
+        let mut buffer = RecvBuffer::new(32, 32);
         buffer.portable_mut().extend_from_slice(b"HEADread-ahead");
         let pointer = buffer.bytes().as_ptr();
         let prefix = buffer.take_shared_prefix(4).unwrap();
@@ -404,7 +390,7 @@ mod tests {
 
     #[test]
     fn invalid_decoder_ranges_do_not_mutate_retained_input() {
-        let mut buffer = RecvBuffer::new(8, 16).unwrap();
+        let mut buffer = RecvBuffer::new(8, 16);
         buffer.portable_mut().extend_from_slice(b"bytes");
         assert_eq!(buffer.take_payload(1..5, 4).unwrap_err().kind(), ErrorKind::Internal);
         assert_eq!(buffer.consume(6).unwrap_err().kind(), ErrorKind::Internal);
@@ -431,7 +417,7 @@ mod tests {
                         ReadStep::Error(operation_canceled())
                     },
                 ]);
-                let buffer = RecvBuffer::new(8, 16).unwrap();
+                let buffer = RecvBuffer::new(8, 16);
                 let (_, buffer) = read(buffer, &mut reader).await;
                 let mut future = pin!(read(buffer, &mut reader));
                 let mut cx = Context::from_waker(Waker::noop());
@@ -460,7 +446,7 @@ mod tests {
     fn an_io_error_preserves_existing_input() {
         karmaio::Runtime::new().unwrap().block_on(async {
             let mut reader = Reader::new([ReadStep::Error(std::io::Error::other("failed"))]);
-            let mut buffer = RecvBuffer::new(8, 16).unwrap();
+            let mut buffer = RecvBuffer::new(8, 16);
             buffer.portable_mut().extend_from_slice(b"prefix");
             let (result, buffer) = read(buffer, &mut reader).await;
             assert_eq!(result.unwrap_err().kind(), ErrorKind::Io);
@@ -479,7 +465,7 @@ mod tests {
     async fn managed_read(buffer: &mut RecvBuffer, reader: &mut OwnedReadHalf<TcpStream>) -> Result<ReadStatus, Error> {
         use karmaio::io::AsyncReadManaged;
         let target = buffer.kept_when_empty;
-        buffer.start_managed();
+        buffer.release();
         let received = reader.read_managed(target).await;
         buffer.accept_managed(received, target)
     }
@@ -507,7 +493,7 @@ mod tests {
             .block_on(async {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let (mut reader, writer) = connected(&listener, b"HEADbodyNEXT").await;
-                let mut buffer = RecvBuffer::new(16, 16).unwrap();
+                let mut buffer = RecvBuffer::new(16, 16);
                 assert_eq!(
                     managed_read(&mut buffer, &mut reader).await.unwrap(),
                     ReadStatus::Data(12)
@@ -527,7 +513,7 @@ mod tests {
                 drop((reader, writer));
 
                 let (mut reader, writer) = connected(&listener, b"ab").await;
-                let mut buffer = RecvBuffer::new(16, 16).unwrap();
+                let mut buffer = RecvBuffer::new(16, 16);
                 assert_eq!(
                     managed_read(&mut buffer, &mut reader).await.unwrap(),
                     ReadStatus::Data(2)
@@ -550,7 +536,7 @@ mod tests {
             .block_on(async {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let (mut reader, writer) = connected(&listener, b"abcdefghijklmnopqrstuvwx").await;
-                let mut buffer = RecvBuffer::new(8, 8).unwrap();
+                let mut buffer = RecvBuffer::new(8, 8);
                 let mut retained: Vec<Bytes> = Vec::new();
                 while retained.iter().map(Bytes::len).sum::<usize>() < 24 {
                     let ReadStatus::Data(count) = managed_read(&mut buffer, &mut reader).await.unwrap() else {
@@ -575,7 +561,7 @@ mod tests {
             .block_on(async {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let (mut reader, _writer) = connected(&listener, b"payload").await;
-                let mut buffer = RecvBuffer::new(16, 16).unwrap();
+                let mut buffer = RecvBuffer::new(16, 16);
                 assert_eq!(
                     managed_read(&mut buffer, &mut reader).await.unwrap(),
                     ReadStatus::Data(7)

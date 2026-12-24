@@ -3,6 +3,7 @@ use crate::{
     Response,
     error::{BusyReason, Error, ErrorDetail, ErrorKind},
     upgrade::{self, OnUpgrade, PendingUpgrade, UpgradeClaim, UpgradeState, UpgradeStorage},
+    waker,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -155,7 +156,7 @@ impl RequestControl {
             *state = CommandState::Queued(response);
         }
         let _guard = SendGuard(&self.shared);
-        wake(&self.shared.writer);
+        waker::wake(&self.shared.writer);
         poll_fn(|cx| {
             let mut state = self.shared.command.borrow_mut();
             if matches!(*state, CommandState::Complete(_)) {
@@ -167,7 +168,7 @@ impl RequestControl {
             if self.shared.admission.get() == Admission::Closed {
                 return Poll::Ready(Err(closed()));
             }
-            self.shared.application.borrow_mut().replace(cx.waker().clone());
+            waker::register(&mut self.shared.application.borrow_mut(), cx.waker());
             Poll::Pending
         })
         .await
@@ -268,7 +269,7 @@ impl InformationalReceiver {
                 *state = CommandState::Complete(Err(late()));
             }
         }
-        wake(&self.shared.application);
+        waker::wake(&self.shared.application);
     }
 
     /// Takes a head that the application wants to send, and registers `cx` for
@@ -282,10 +283,7 @@ impl InformationalReceiver {
             };
             return Some(response);
         }
-        let mut writer = self.shared.writer.borrow_mut();
-        if writer.as_ref().is_none_or(|waker| !waker.will_wake(cx.waker())) {
-            *writer = Some(cx.waker().clone());
-        }
+        waker::register(&mut self.shared.writer.borrow_mut(), cx.waker());
         None
     }
 
@@ -298,22 +296,17 @@ impl InformationalReceiver {
                 _ => unreachable!("only the active writer acknowledges a head"),
             };
         }
-        wake(&self.shared.application);
+        waker::wake(&self.shared.application);
     }
 }
 
 impl Drop for InformationalReceiver {
     fn drop(&mut self) {
         self.shared.admission.set(Admission::Closed);
-        wake(&self.shared.application);
+        waker::wake(&self.shared.application);
     }
 }
-fn wake(slot: &RefCell<Option<Waker>>) {
-    let waker = slot.borrow_mut().take();
-    if let Some(waker) = waker {
-        waker.wake();
-    }
-}
+
 fn closed() -> Error {
     Error::new(ErrorKind::Closed, "informational writer closed")
 }

@@ -1,16 +1,14 @@
 //! Incremental head scanning, syntax parsing, and owned materialization.
 //! All lifetime-erased httparse workspace slots remain in this module.
 use super::super::header_case::HeaderCaseMap;
-#[cfg(test)]
-use super::RequestHead;
-#[cfg(feature = "server")]
+#[cfg(any(feature = "server", test))]
 use super::RequestSemantics;
 use super::{HeadError, HeadLimit, HeadLimits, ResponseHead};
 use crate::ext::ReasonPhrase;
 use bytes::Bytes;
-#[cfg(feature = "server")]
-use http::header::HOST;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version};
+#[cfg(any(feature = "server", test))]
+use http::{Request, header::HOST};
 use std::{marker::PhantomData, mem::MaybeUninit, slice};
 
 #[derive(Debug)]
@@ -22,7 +20,7 @@ pub(in crate::proto::h1) enum ResponseRole {}
 /// Incremental parser over a retained input prefix. After an incomplete scan,
 /// the next call must retain the same bytes and append new input. Once
 /// `head_len` returns a prefix length, the caller transfers exactly that prefix
-/// to `parse_shared`, leaving body or upgraded-protocol bytes untouched.
+/// to the `parse` of its role, leaving body or upgraded-protocol bytes untouched.
 #[derive(Debug)]
 pub(in crate::proto::h1) struct HeadParser<R> {
     limits: HeadLimits,
@@ -140,7 +138,7 @@ impl<R> HeadParser<R> {
 
     /// Find a complete retained head before transferring its backing storage.
     /// Repeated calls return the same length until the caller passes that exact
-    /// prefix to the role's `parse_shared`.
+    /// prefix to the role's `parse`.
     pub(in crate::proto::h1) fn head_len(&mut self, input: &[u8]) -> Result<Option<usize>, HeadError> {
         let parse_len = self.parse_input_len(input);
         let complete = self.scan.complete(&input[..parse_len]);
@@ -153,6 +151,22 @@ impl<R> HeadParser<R> {
             Ok(None)
         }
     }
+
+    /// Lends the workspace to `parse` for one complete head. The parser is ready
+    /// for the next head afterwards, whatever came of this one.
+    fn parse_with<T>(
+        &mut self,
+        input: &Bytes,
+        parse: impl for<'a> FnOnce(&'a mut [MaybeUninit<httparse::Header<'a>>], &'a Bytes) -> Result<T, HeadError>,
+    ) -> Result<T, HeadError> {
+        self.scan = HeadScan::default();
+        if input.len() > self.limits.max_bytes {
+            return Err(HeadError::Limit(HeadLimit::Bytes));
+        }
+        let parsed = parse(self.workspace.for_input(), input);
+        self.workspace.clear();
+        parsed
+    }
 }
 
 impl HeadParser<RequestRole> {
@@ -160,44 +174,17 @@ impl HeadParser<RequestRole> {
         Self::with_limits(limits)
     }
 
-    #[cfg(test)]
-    pub(in crate::proto::h1) fn parse_shared(&mut self, input: Bytes) -> Result<RequestHead, HeadError> {
-        self.parse_with(input, |parsed, input, preserve_header_case| {
-            let method = method(&parsed)?;
-            let target = target(&parsed, input)?;
-            let version = version(parsed.version.ok_or(HeadError::InvalidStartLine)?)?;
-            let (headers, header_case) = shared_headers(HeaderMap::new(), parsed.headers, input, preserve_header_case)?;
-            Ok(RequestHead {
-                method,
-                target,
-                version,
-                headers,
-                header_case,
-            })
-        })
-    }
-
     /// Parses and validates a complete head into all of `request` but its body.
     ///
     /// The parts are written once, where the request already is: a head is large,
     /// and handing it from function to function costs more than parsing it.
-    #[cfg(feature = "server")]
+    #[cfg(any(feature = "server", test))]
     pub(in crate::proto::h1) fn parse_request<B>(
         &mut self,
         input: Bytes,
-        request: &mut http::Request<B>,
+        request: &mut Request<B>,
     ) -> Result<RequestSemantics, HeadError> {
-        let header_case = self.parse_with(input, |parsed, input, preserve_header_case| {
-            *request.method_mut() = method(&parsed)?;
-            *request.uri_mut() = target(&parsed, input)?;
-            *request.version_mut() = version(parsed.version.ok_or(HeadError::InvalidStartLine)?)?;
-            let (headers, header_case) = shared_headers(HeaderMap::new(), parsed.headers, input, preserve_header_case)?;
-            *request.headers_mut() = headers;
-            Ok(header_case)
-        })?;
-        if let Some(header_case) = header_case {
-            request.extensions_mut().insert(header_case);
-        }
+        self.parse(input, request)?;
         let semantics = RequestSemantics::of(
             request.method(),
             request.uri(),
@@ -211,32 +198,28 @@ impl HeadParser<RequestRole> {
         Ok(semantics)
     }
 
-    fn parse_with<T>(
-        &mut self,
-        input: Bytes,
-        own: impl FnOnce(httparse::Request<'_, '_>, &Bytes, bool) -> Result<T, HeadError>,
-    ) -> Result<T, HeadError> {
-        if input.len() > self.limits.max_bytes {
-            self.scan = HeadScan::default();
-            return Err(HeadError::Limit(HeadLimit::Bytes));
-        }
-        let parsed = {
-            let mut request = httparse::Request::new(&mut []);
-            let workspace = self.workspace.for_input();
-            match httparse::ParserConfig::default()
-                .parse_request_with_uninit_headers(&mut request, &input, workspace)
-                .map_err(map_request_error)
-            {
-                Ok(httparse::Status::Complete(consumed)) if consumed == input.len() => {
-                    own(request, &input, self.preserve_header_case)
-                }
-                Ok(httparse::Status::Complete(_)) | Ok(httparse::Status::Partial) => Err(HeadError::InvalidStartLine),
-                Err(error) => Err(error),
+    /// Parses a complete head without looking at what it means.
+    #[cfg(any(feature = "server", test))]
+    pub(super) fn parse<B>(&mut self, input: Bytes, request: &mut Request<B>) -> Result<(), HeadError> {
+        let preserve_header_case = self.preserve_header_case;
+        self.parse_with(&input, |workspace, input| {
+            let mut parsed = httparse::Request::new(&mut []);
+            let consumed = httparse::ParserConfig::default()
+                .parse_request_with_uninit_headers(&mut parsed, input, workspace)
+                .map_err(map_parse_error)?;
+            if consumed != httparse::Status::Complete(input.len()) {
+                return Err(HeadError::InvalidStartLine);
             }
-        };
-        self.workspace.clear();
-        self.scan = HeadScan::default();
-        parsed
+            *request.method_mut() = method(&parsed)?;
+            *request.uri_mut() = target(&parsed, input)?;
+            *request.version_mut() = version(parsed.version.ok_or(HeadError::InvalidStartLine)?)?;
+            let (headers, header_case) = shared_headers(HeaderMap::new(), parsed.headers, input, preserve_header_case)?;
+            *request.headers_mut() = headers;
+            if let Some(header_case) = header_case {
+                request.extensions_mut().insert(header_case);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -253,29 +236,20 @@ impl HeadParser<ResponseRole> {
         self.spare = headers;
     }
 
-    pub(in crate::proto::h1) fn parse_shared(&mut self, input: Bytes) -> Result<ResponseHead, HeadError> {
-        if input.len() > self.limits.max_bytes {
-            self.scan = HeadScan::default();
-            return Err(HeadError::Limit(HeadLimit::Bytes));
-        }
-        let parsed = {
-            let mut response = httparse::Response::new(&mut []);
-            let workspace = self.workspace.for_input();
-            match httparse::ParserConfig::default()
-                .parse_response_with_uninit_headers(&mut response, &input, workspace)
-                .map_err(map_response_error)
-            {
-                Ok(httparse::Status::Complete(consumed)) if consumed == input.len() => {
-                    let headers = std::mem::take(&mut self.spare);
-                    build_shared_response_head(response, &input, self.preserve_header_case, headers)
-                }
-                Ok(httparse::Status::Complete(_)) | Ok(httparse::Status::Partial) => Err(HeadError::InvalidStartLine),
-                Err(error) => Err(error),
+    /// Parses a complete head without looking at what it means.
+    pub(in crate::proto::h1) fn parse(&mut self, input: Bytes) -> Result<ResponseHead, HeadError> {
+        let preserve_header_case = self.preserve_header_case;
+        let headers = std::mem::take(&mut self.spare);
+        self.parse_with(&input, |workspace, input| {
+            let mut parsed = httparse::Response::new(&mut []);
+            let consumed = httparse::ParserConfig::default()
+                .parse_response_with_uninit_headers(&mut parsed, input, workspace)
+                .map_err(map_parse_error)?;
+            if consumed != httparse::Status::Complete(input.len()) {
+                return Err(HeadError::InvalidStartLine);
             }
-        };
-        self.workspace.clear();
-        self.scan = HeadScan::default();
-        parsed
+            build_shared_response_head(parsed, input, preserve_header_case, headers)
+        })
     }
 }
 
@@ -401,21 +375,12 @@ fn version(minor: u8) -> Result<Version, HeadError> {
     }
 }
 
-fn map_request_error(error: httparse::Error) -> HeadError {
+fn map_parse_error(error: httparse::Error) -> HeadError {
     match error {
         httparse::Error::TooManyHeaders => HeadError::Limit(HeadLimit::Headers),
         httparse::Error::HeaderName | httparse::Error::HeaderValue => HeadError::InvalidHeader,
         httparse::Error::Version => HeadError::UnsupportedVersion,
         httparse::Error::NewLine | httparse::Error::Token | httparse::Error::Status => HeadError::InvalidStartLine,
-    }
-}
-
-fn map_response_error(error: httparse::Error) -> HeadError {
-    match error {
-        httparse::Error::TooManyHeaders => HeadError::Limit(HeadLimit::Headers),
-        httparse::Error::HeaderName | httparse::Error::HeaderValue => HeadError::InvalidHeader,
-        httparse::Error::Version => HeadError::UnsupportedVersion,
-        httparse::Error::NewLine | httparse::Error::Status | httparse::Error::Token => HeadError::InvalidStartLine,
     }
 }
 
@@ -455,7 +420,7 @@ mod tests {
         parser.reuse_headers(request);
         for expected in [capacity, 0] {
             let head = Bytes::from_static(b"HTTP/1.1 200 OK\r\nserver: test\r\n\r\n");
-            let headers = parser.parse_shared(head).unwrap().headers;
+            let headers = parser.parse(head).unwrap().headers;
             assert_eq!(headers.len(), 1);
             assert_eq!(headers[http::header::SERVER], "test");
             assert!(headers.capacity() >= expected);

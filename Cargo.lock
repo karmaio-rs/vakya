@@ -399,6 +399,7 @@ dependencies = [
  "http",
  "httparse",
  "httpdate",
+ "itoa",
  "karmaio",
  "rustls-graviola",
  "serde",

@@ -1,6 +1,8 @@
+#[cfg(feature = "server")]
+use super::head::ResponseSemantics;
 use super::{
     Persistence, UpgradeKind,
-    head::{RequestSemantics, ResponseHead, ResponseSemantics, ValidatedResponseHead},
+    head::{RequestSemantics, ResponseHead, ValidatedResponseHead},
     upgrade_protocols_match,
 };
 use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind};
@@ -38,8 +40,8 @@ pub(super) struct ExchangePolicy {
     method: Method,
     upgrade: Option<UpgradeKind>,
     offered_protocols: Vec<HeaderValue>,
-    informational: usize,
-    max_informational: usize,
+    /// How many more informational responses this exchange may have.
+    pub(super) informational_left: usize,
 }
 
 impl ExchangePolicy {
@@ -59,8 +61,7 @@ impl ExchangePolicy {
             } else {
                 Vec::new()
             },
-            informational: 0,
-            max_informational,
+            informational_left: max_informational,
         }
     }
 
@@ -81,64 +82,53 @@ impl ExchangePolicy {
         }
         let head = head.validate(&self.method)?;
         if let Some(upgrade) = head.upgrade {
-            if self.upgrade != Some(upgrade)
-                || (upgrade == UpgradeKind::Protocol
-                    && !upgrade_protocols_match(&self.offered_protocols, &head.head.headers))
-            {
-                return Err(Error::new(
-                    ErrorKind::Upgrade,
-                    "response did not match the requested upgrade",
-                ));
-            }
-            self.phase = ResponsePhase::Upgrade(upgrade);
+            self.accept_upgrade(upgrade, &head.head.headers)?;
             return Ok((head, HeadAction::Upgrade(upgrade)));
         }
         if head.head.status.is_informational() {
-            if self.informational == self.max_informational {
+            if self.informational_left == 0 {
                 return Err(Error::new(ErrorKind::Limit, "too many informational responses")
                     .with_detail(ErrorDetail::IncomingLimit(LimitKind::InformationalResponses)));
             }
-            self.informational += 1;
+            self.informational_left -= 1;
             return Ok((head, HeadAction::Informational));
         }
-        self.phase = ResponsePhase::Final;
-        if head.persistence == Persistence::Close {
-            self.persistence = Persistence::Close;
-        }
+        self.accept_final(head.persistence);
         Ok((head, HeadAction::Final))
     }
 
-    /// Record a validated final head committed by the server writer. Upload
-    /// completion remains independent and is supplied to `finish`.
-    pub(super) fn sent_final(&mut self, persistence: Persistence) -> Result<(), Error> {
+    /// Validate the server's chosen transition before committing any bytes. The
+    /// request body can still be on its way.
+    #[cfg(feature = "server")]
+    pub(super) fn sent_response(&mut self, semantics: &ResponseSemantics, headers: &HeaderMap) -> Result<(), Error> {
         if self.phase != ResponsePhase::AwaitingHead {
             return Err(Error::new(ErrorKind::Internal, "invalid final response transition"));
         }
-        self.phase = ResponsePhase::Final;
-        if persistence == Persistence::Close {
-            self.persistence = Persistence::Close;
+        match semantics.upgrade {
+            Some(upgrade) => self.accept_upgrade(upgrade, headers)?,
+            None => self.accept_final(semantics.persistence),
         }
         Ok(())
     }
 
-    /// Validate the server's chosen transition before committing any bytes.
-    pub(super) fn sent_response(&mut self, semantics: &ResponseSemantics, headers: &HeaderMap) -> Result<(), Error> {
-        if let Some(upgrade) = semantics.upgrade {
-            if self.phase != ResponsePhase::AwaitingHead
-                || self.upgrade != Some(upgrade)
-                || (upgrade == UpgradeKind::Protocol && !upgrade_protocols_match(&self.offered_protocols, headers))
-            {
-                return Err(Error::new(
-                    ErrorKind::Upgrade,
-                    "response did not match the requested upgrade",
-                ));
-            }
+    /// A response may only select what its request offered.
+    fn accept_upgrade(&mut self, upgrade: UpgradeKind, headers: &HeaderMap) -> Result<(), Error> {
+        let offered = self.upgrade == Some(upgrade)
+            && (upgrade != UpgradeKind::Protocol || upgrade_protocols_match(&self.offered_protocols, headers));
+        if !offered {
+            return Err(Error::new(
+                ErrorKind::Upgrade,
+                "response did not match the requested upgrade",
+            ));
+        }
+        self.phase = ResponsePhase::Upgrade(upgrade);
+        Ok(())
+    }
 
-            self.phase = ResponsePhase::Upgrade(upgrade);
-
-            Ok(())
-        } else {
-            self.sent_final(semantics.persistence)
+    fn accept_final(&mut self, persistence: Persistence) {
+        self.phase = ResponsePhase::Final;
+        if persistence == Persistence::Close {
+            self.persistence = Persistence::Close;
         }
     }
 
@@ -178,20 +168,28 @@ mod tests {
         head::{HeadParser, RequestRole, ResponseRole},
     };
     use bytes::Bytes;
+    use http::Request;
 
     fn exchange(wire: &[u8]) -> ExchangePolicy {
         let config = Config::default();
         let mut parser = HeadParser::<RequestRole>::request(config.head);
         let consumed = parser.head_len(wire).unwrap().expect("complete request fixture");
-        let mut head = parser.parse_shared(Bytes::copy_from_slice(&wire[..consumed])).unwrap();
-        let semantics = head.interpret(false).unwrap();
-        ExchangePolicy::new(&head.method, &head.headers, &semantics, config.max_informational)
+        let mut request = Request::new(());
+        let semantics = parser
+            .parse_request(Bytes::copy_from_slice(&wire[..consumed]), &mut request)
+            .unwrap();
+        ExchangePolicy::new(
+            request.method(),
+            request.headers(),
+            &semantics,
+            config.max_informational,
+        )
     }
 
     fn response(wire: &[u8]) -> ResponseHead {
         let mut parser = HeadParser::<ResponseRole>::response(Config::default().head);
         let consumed = parser.head_len(wire).unwrap().expect("complete response fixture");
-        parser.parse_shared(Bytes::copy_from_slice(&wire[..consumed])).unwrap()
+        parser.parse(Bytes::copy_from_slice(&wire[..consumed])).unwrap()
     }
 
     #[test]

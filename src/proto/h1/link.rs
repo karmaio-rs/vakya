@@ -6,7 +6,7 @@
 use super::{
     config::Config,
     core::Output,
-    driver::{Outgoing, Production, Room, Space},
+    outbox::{Outgoing, Production, Room},
     transfer::{Filled, Limit, Outbound, Target},
 };
 use crate::{
@@ -21,12 +21,12 @@ use crate::{
 use karmaio::{
     buf::IoBuf,
     io::{AsyncRead, AsyncWrite},
-    runtime::CancellationSource,
+    runtime::{CancellationSource, CancellationToken},
 };
 use std::{
     io,
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The most that is taken from a buffer of the runtime's pool. Up to a quarter of
@@ -34,17 +34,24 @@ use std::{
 #[cfg(target_os = "linux")]
 const POOL_READ: usize = 16 * 1024;
 
-/// An allocation of up to four times this size is kept when it was read out.
-const RETAINED_WHEN_EMPTY: usize = 4 * 1024;
+/// The largest allocation that is kept when it was read out.
+const KEPT_WHEN_EMPTY: usize = 16 * 1024;
 
-pub(super) struct Link<'a, R, W, D> {
-    config: &'a Config,
+/// What a receive needs: the half that it uses, where the bytes go, and the scope
+/// that can cancel it.
+pub(super) type Reception<R> = (R, Target, CancellationToken);
+
+/// What a write needs, in the same way.
+pub(super) type Transmission<W, D> = (W, Outbound<D>, CancellationToken);
+
+pub(super) struct Link<R, W, D> {
     /// Received bytes. A receive that is in flight has the storage.
     buffer: RecvBuffer,
-    pub(super) size: ReadSize,
+    size: ReadSize,
+    /// Where the memory for the next receive that waits comes from.
     #[cfg(target_os = "linux")]
     supply: Supply,
-    pub(super) outgoing: Outgoing<D>,
+    outgoing: Outgoing<D>,
     /// What a partial write left over.
     rest: Option<Outbound<D>>,
     /// Whether the transport may hold bytes that it was not asked to flush.
@@ -52,23 +59,44 @@ pub(super) struct Link<'a, R, W, D> {
     /// `None` while a receive has it.
     reader: Option<R>,
     /// `None` while a write has it.
-    pub(super) writer: Option<W>,
+    writer: Option<W>,
     /// The scopes of all receives and of all writes.
-    pub(super) reading: CancellationSource,
-    pub(super) writing: CancellationSource,
+    reading: CancellationSource,
+    writing: CancellationSource,
+    write_timeout: Option<Duration>,
     read_limit: Limit,
-    pub(super) write_limit: Limit,
-    pub(super) timer: DeadlineTimer,
+    write_limit: Limit,
+    timer: DeadlineTimer,
 }
 
-/// Where a connection that enabled managed receives gets the memory for the next
-/// one that waits.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Supply {
+    /// The connection's own buffer, always.
+    Own,
+    /// The runtime's pool, because managed receives are enabled.
     Pool,
     /// Its own buffer, once, because the pool had nothing left.
+    OwnOnce,
+}
+
+/// Where the bytes of a receive go.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Space {
+    /// A buffer of the runtime's pool, chosen when data arrives, if the
+    /// application enabled that. A connection that waits this way holds no memory
+    /// for it. Transports that cannot do this, and an empty pool, use a buffer of
+    /// the connection instead.
+    Pool,
+    /// The connection's own buffer, behind what it holds already.
     Own,
+    /// The same for the next piece of a body, which prefers what the last piece
+    /// left of the storage.
+    #[cfg(feature = "client")]
+    Piece,
+    /// The same, with room for all that is missing of a body which the application
+    /// wants as a whole.
+    Whole,
 }
 
 /// What a receive has come to.
@@ -90,21 +118,24 @@ pub(super) enum Progress {
     All,
 }
 
-impl<'a, R, W, D> Link<'a, R, W, D>
+impl<R, W, D> Link<R, W, D>
 where
     R: AsyncRead + 'static,
     W: AsyncWrite + 'static,
     D: IoBuf,
 {
     /// `max_head` bounds the receives that wait for a head.
-    pub(super) fn new(reader: R, writer: W, config: &'a Config, max_head: usize) -> Result<Self, Error> {
+    pub(super) fn new(reader: R, writer: W, config: &Config, max_head: usize) -> Self {
         let retained = config.retained_input();
-        Ok(Self {
-            config,
-            buffer: RecvBuffer::new(RETAINED_WHEN_EMPTY.min(retained), retained)?,
+        Self {
+            buffer: RecvBuffer::new(KEPT_WHEN_EMPTY.min(retained), retained),
             size: ReadSize::new(config.max_read, max_head.min(config.max_read)),
             #[cfg(target_os = "linux")]
-            supply: Supply::Pool,
+            supply: if config.managed_receive {
+                Supply::Pool
+            } else {
+                Supply::Own
+            },
             outgoing: Outgoing::new(),
             rest: None,
             unflushed: false,
@@ -112,10 +143,11 @@ where
             writer: Some(writer),
             reading: CancellationSource::new(),
             writing: CancellationSource::new(),
+            write_timeout: config.write_progress_timeout,
             read_limit: Limit::None,
             write_limit: Limit::None,
             timer: DeadlineTimer::default(),
-        })
+        }
     }
 
     // Receiving.
@@ -138,6 +170,12 @@ where
         self.buffer.len()
     }
 
+    /// How large reads should be, from what the last ones brought.
+    #[inline]
+    pub(super) fn size(&self) -> &ReadSize {
+        &self.size
+    }
+
     /// The next receive of up to `length` bytes, which may take `timeout`. `None`
     /// while one is in flight. It fails if the buffer may not grow that much.
     pub(super) fn reception(
@@ -145,7 +183,7 @@ where
         space: Space,
         length: usize,
         timeout: Option<Duration>,
-    ) -> Result<Option<(R, Target)>, Error> {
+    ) -> Result<Option<Reception<R>>, Error> {
         if self.receives() {
             return Ok(None);
         }
@@ -162,19 +200,35 @@ where
             Space::Piece => self.buffer.start_piece(length)?,
         };
         self.read_limit = Limit::starting(after(timeout));
-        Ok(self.reader.take().map(|reader| (reader, Target::Own(vacancy))))
+        Ok(self.start_read(Target::Own(vacancy)))
     }
 
     /// A receive into the runtime's pool, if the application enabled that and the
     /// transport can do it. A connection that waits this way holds no memory.
     #[cfg(target_os = "linux")]
-    fn pooled_reception(&mut self) -> Option<(R, Target)> {
-        if !self.config.managed_receive || std::mem::replace(&mut self.supply, Supply::Pool) == Supply::Own {
-            return None;
+    fn pooled_reception(&mut self) -> Option<Reception<R>> {
+        match self.supply {
+            Supply::Pool => {}
+            Supply::Own => return None,
+            Supply::OwnOnce => {
+                self.supply = Supply::Pool;
+                return None;
+            }
         }
         self.reader.as_mut()?.managed_reader()?;
-        self.buffer.start_managed();
-        self.reader.take().map(|reader| (reader, Target::Pool(POOL_READ)))
+        self.buffer.release();
+        self.start_read(Target::Pool(POOL_READ))
+    }
+
+    fn start_read(&mut self, target: Target) -> Option<Reception<R>> {
+        let scope = self.reading.token();
+        self.reader.take().map(|reader| (reader, target, scope))
+    }
+
+    /// A receive of input that nobody looks at. `None` while one is in flight.
+    pub(super) fn discard(&mut self) -> Option<Reception<R>> {
+        let _ = self.buffered()?.take_all();
+        self.reception(Space::Own, self.size.body(None), None).ok()?
     }
 
     /// Lets go of storage that does not suit a receive of `length` bytes, before one
@@ -196,7 +250,7 @@ where
             // can receive at once than it has buffers.
             #[cfg(target_os = "linux")]
             Filled::Pool(Err(error), _) if karmaio::buf::is_buffer_pool_empty(&error) => {
-                self.supply = Supply::Own;
+                self.supply = Supply::OwnOnce;
                 return Ok(Arrival::Nothing);
             }
             #[cfg(target_os = "linux")]
@@ -218,6 +272,12 @@ where
 
     // Sending.
 
+    /// Whether no write is in flight.
+    #[inline]
+    pub(super) fn can_write(&self) -> bool {
+        self.writer.is_some()
+    }
+
     /// Whether the writer is idle and nothing waits for it.
     #[inline]
     pub(super) fn written(&self) -> bool {
@@ -238,7 +298,7 @@ where
 
     /// The next write, if there is something to send or to flush. `complete` tells
     /// whether the message ends with what is in the outbox.
-    pub(super) fn transmission(&mut self, complete: bool) -> Option<(W, Outbound<D>)> {
+    pub(super) fn transmission(&mut self, complete: bool) -> Option<Transmission<W, D>> {
         self.writer.as_ref()?;
         if self.rest.is_some() {
             return self.last_transmission();
@@ -254,35 +314,53 @@ where
 
     /// Like [`Self::transmission`] for a connection that ends. Its output is
     /// flushed by the shutdown of the writer at the latest.
-    pub(super) fn last_transmission(&mut self) -> Option<(W, Outbound<D>)> {
+    pub(super) fn last_transmission(&mut self) -> Option<Transmission<W, D>> {
         self.writer.as_ref()?;
         if let Some(rest) = self.rest.take() {
-            self.limit_write();
-            return self.writer.take().map(|writer| (writer, rest));
+            return self.start_write(rest);
         }
-        match self.outgoing.outbox.is_empty() {
-            true => None,
-            false => self.transmit(true),
+        if self.outgoing.outbox.is_empty() {
+            return None;
         }
+        self.transmit(true)
     }
 
-    fn transmit(&mut self, flush: bool) -> Option<(W, Outbound<D>)> {
+    fn transmit(&mut self, flush: bool) -> Option<Transmission<W, D>> {
         let (bytes, payload) = self.outgoing.outbox.take_parts();
-        self.limit_write();
-        self.writer.take().map(|writer| {
-            let output = Outbound {
-                bytes,
-                payload,
-                written: 0,
-                flush,
-            };
-            (writer, output)
+        self.start_write(Outbound {
+            bytes,
+            payload,
+            written: 0,
+            flush,
         })
     }
 
-    /// Starts the time that the next use of the writer may take.
-    pub(super) fn limit_write(&mut self) {
-        self.write_limit = Limit::starting(after(self.config.write_progress_timeout));
+    fn start_write(&mut self, output: Outbound<D>) -> Option<Transmission<W, D>> {
+        let (writer, scope) = self.use_writer()?;
+        Some((writer, output, scope))
+    }
+
+    /// Takes the writer, and starts the time that its next use may take.
+    fn use_writer(&mut self) -> Option<(W, CancellationToken)> {
+        let writer = self.writer.take()?;
+        self.write_limit = Limit::starting(after(self.write_timeout));
+        Some((writer, self.writing.token()))
+    }
+
+    /// Takes the writer to shut it down. `None` while an operation has it.
+    pub(super) fn start_shutdown(&mut self) -> Option<(W, CancellationToken)> {
+        if self.can_write() {
+            // An upload that was stopped has cancelled the scope of its writes for
+            // good. That must not reach the shutdown, and no write is left.
+            self.writing = CancellationSource::new();
+        }
+        self.use_writer()
+    }
+
+    /// Takes the writer back from its shutdown.
+    pub(super) fn shut_down(&mut self, writer: W, result: io::Result<()>) -> Result<(), Error> {
+        self.writer = Some(writer);
+        timed(result, self.write_limit.end(), TimeoutPhase::Shutdown).map_err(Error::from)
     }
 
     /// Takes a write back. What it left over is written next.
@@ -325,20 +403,33 @@ where
         }
     }
 
+    /// An empty buffer to encode a head into.
+    pub(super) fn spare(&mut self) -> Vec<u8> {
+        self.outgoing.outbox.spare()
+    }
+
+    /// Queues an encoded head, or a whole message without a body.
+    pub(super) fn queue(&mut self, head: Vec<u8>) {
+        debug_assert!(!self.holds_body_back());
+        self.outgoing.outbox.push(head);
+    }
+
     // Producing a body.
 
-    /// Is ready when another frame can be produced. Recovered payloads go back to
     /// Whether another frame can be produced. Recovered payloads go back to their
     /// body meanwhile.
     pub(super) fn has_room<B: Body<Data = D>>(&mut self, body: &mut B, message: &Output) -> bool {
         self.reclaim(body);
         // After the last frame the body is only asked to confirm its end.
         let room = self.outgoing.outbox.room() == Room::Free || message.sent_all();
-        self.outgoing.production = match room {
-            true => Production::Working,
-            false => Production::Waiting,
-        };
+        self.outgoing.production = if room { Production::Working } else { Production::Waiting };
         room
+    }
+
+    /// Whether a body has more, and waits for room.
+    #[inline]
+    pub(super) fn holds_body_back(&self) -> bool {
+        self.outgoing.production == Production::Waiting
     }
 
     /// Queues one frame. It is submitted when the sequence has to wait.
@@ -358,7 +449,7 @@ where
         };
         match message.data(data.as_init().len(), body.is_end_stream()) {
             Ok((prefix, tail)) => {
-                match self.outgoing.outbox.push_frame(prefix.as_init(), data, tail) {
+                match self.outgoing.outbox.push_frame(prefix.as_bytes(), data, tail) {
                     Some(copied) => body.recycle(copied),
                     None => self.outgoing.lent += 1,
                 }
@@ -377,6 +468,26 @@ where
             self.outgoing.outbox.push(message.finish()?);
         }
         Ok(())
+    }
+
+    /// Stops the body that is being sent, and drops its output that was not
+    /// submitted.
+    #[cfg(feature = "client")]
+    pub(super) fn stop_body(&mut self) {
+        self.outgoing.stop();
+    }
+
+    /// Whether payloads are on their way.
+    #[cfg(feature = "client")]
+    pub(super) fn has_lent(&self) -> bool {
+        self.outgoing.lent > 0
+    }
+
+    /// Whether `body` has all of its payloads back. Those that were written are
+    /// returned.
+    pub(super) fn returns_payloads<B: Body<Data = D>>(&mut self, body: &mut B) -> bool {
+        self.reclaim(body);
+        self.outgoing.lent == 0
     }
 
     /// Returns written payloads to their body.
@@ -415,7 +526,23 @@ where
         false
     }
 
+    /// Completes once `deadline` has passed.
+    pub(super) fn poll_elapsed(&mut self, cx: &mut Context<'_>, deadline: Instant) -> Poll<()> {
+        self.timer.poll_elapsed(cx, deadline)
+    }
+
     // Ending.
+
+    /// Cancels the write that is in flight, and all later ones.
+    pub(super) fn cancel_write(&self) {
+        self.writing.cancel();
+    }
+
+    /// Cancels everything that is in flight.
+    pub(super) fn cancel(&self) {
+        self.reading.cancel();
+        self.writing.cancel();
+    }
 
     /// The halves and what was read ahead, once no operation is left.
     pub(super) fn into_parts(mut self) -> (R, W, bytes::Bytes) {
@@ -441,20 +568,20 @@ mod tests {
     use bytes::Bytes;
     use std::{collections::VecDeque, future::poll_fn, pin::pin, task::Waker};
 
-    fn link<R: AsyncRead + 'static>(reader: R, config: &Config) -> Link<'_, R, Writer, Vec<u8>> {
-        Link::new(reader, Writer::new([]), config, 16).unwrap()
+    fn link<R: AsyncRead + 'static>(reader: R, config: &Config) -> Link<R, Writer, Vec<u8>> {
+        Link::new(reader, Writer::new([]), config, 16)
     }
 
     /// Receives once, as a driver does.
     async fn receive<R: AsyncRead + 'static>(
-        link: &mut Link<'_, R, Writer, Vec<u8>>,
+        link: &mut Link<R, Writer, Vec<u8>>,
         space: Space,
         timeout: Option<Duration>,
     ) -> Result<Arrival, Error> {
-        let (reader, target) = link.reception(space, 16, timeout)?.expect("no receive is in flight");
+        let (reader, target, scope) = link.reception(space, 16, timeout)?.expect("no receive is in flight");
         assert!(link.receives());
         assert!(link.buffered().is_none());
-        let mut reading = pin!(read(reader, target, link.reading.token()));
+        let mut reading = pin!(read(reader, target, scope));
         let (reader, filled) = poll_fn(|cx| {
             loop {
                 match reading.as_mut().poll(cx) {
@@ -564,8 +691,8 @@ mod tests {
     }
 
     /// Submits what waits, and completes it at once.
-    fn submit(link: &mut Link<'_, Reader, Writer, Vec<u8>>, message: &Output) -> Option<(String, bool)> {
-        let (writer, output) = link.transmission(message.sent_all())?;
+    fn submit(link: &mut Link<Reader, Writer, Vec<u8>>, message: &Output) -> Option<(String, bool)> {
+        let (writer, output, _) = link.transmission(message.sent_all())?;
         let mut text = output.bytes.clone();
         if let Some((data, tail)) = &output.payload {
             text.extend_from_slice(data);
@@ -632,7 +759,7 @@ mod tests {
             // One was not submitted, and the other only partly written.
             for partly in [false, true] {
                 let mut link = link(Reader::new([]), &config);
-                link.outgoing.outbox.push(b"HEAD ".to_vec());
+                link.queue(b"HEAD ".to_vec());
                 assert!(
                     link.outgoing
                         .outbox
@@ -640,7 +767,7 @@ mod tests {
                         .is_none()
                 );
                 if partly {
-                    let (writer, output) = link.transmission(true).unwrap();
+                    let (writer, output, _) = link.transmission(true).unwrap();
                     assert_eq!(link.wrote(writer, Ok(7), output).unwrap(), Progress::Partly);
                     assert!(link.writes());
                     assert!(link.outgoing.returned.is_empty());
@@ -667,9 +794,9 @@ mod tests {
                 let mut link = link(Reader::new([]), &config);
                 let payload = vec![0; 100];
                 let address = payload.as_ptr();
-                link.outgoing.outbox.push(b"HEAD ".to_vec());
+                link.queue(b"HEAD ".to_vec());
                 assert!(link.outgoing.outbox.push_frame(b"", payload, Bytes::new()).is_none());
-                let (writer, output) = link.transmission(true).unwrap();
+                let (writer, output, _) = link.transmission(true).unwrap();
                 let error = link.wrote(writer, result, output).unwrap_err();
                 let source = std::error::Error::source(&error).unwrap();
                 assert_eq!(source.downcast_ref::<io::Error>().unwrap().kind(), kind);
@@ -694,8 +821,8 @@ mod tests {
             let mut link = link(reader, &config);
             assert_eq!(receive(&mut link, Space::Pool, None).await.unwrap(), Arrival::Data);
 
-            let (reader, target) = link.reception(Space::Own, 16, None).unwrap().unwrap();
-            let mut reading = pin!(read(reader, target, link.reading.token()));
+            let (reader, target, scope) = link.reception(Space::Own, 16, None).unwrap().unwrap();
+            let mut reading = pin!(read(reader, target, scope));
             assert!(poll_fn(|cx| Poll::Ready(reading.as_mut().poll(cx).is_pending())).await);
             link.reading.cancel();
             let (reader, filled) = reading.await;

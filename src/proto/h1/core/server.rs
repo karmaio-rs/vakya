@@ -1,10 +1,10 @@
 //! What a server connection is doing, and what may happen next.
 //!
 //! What the pair of both message directions means is decided only in
-//! [`Core::next`].
+//! [`Core::outcome`].
 use super::{
     super::{
-        BodyMode, Expectation, UpgradeKind,
+        BodyMode, Expectation,
         config::Config,
         decode::{BodyDecoder, DecodeLimits, DecodeOutcome},
         encode::{BodyEncoder, BodyMetadata, EncodeConfig, prepare_response_head},
@@ -32,8 +32,6 @@ pub(in crate::proto::h1) struct Core {
     policy: Option<ExchangePolicy>,
     /// The version of the current request, which its responses use as well.
     version: Version,
-    /// Informational responses sent for the current request.
-    informational: usize,
 }
 
 /// The settings that the core needs, copied from the connection's.
@@ -80,19 +78,6 @@ pub(in crate::proto::h1) enum Head {
     Received(BodyMode),
     /// The client closed the connection where a request could have started.
     Closed,
-}
-
-/// What follows when both directions are looked at together.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::proto::h1) enum Next {
-    /// One side is still busy.
-    Wait,
-    /// Both messages are complete and the connection survives.
-    Reuse,
-    /// Both messages are complete and the transport changes hands.
-    Handoff(UpgradeKind),
-    /// Nothing more can happen on this connection.
-    Close,
 }
 
 /// Input that ends the connection, with the status that answers it.
@@ -224,7 +209,6 @@ impl Core {
             expect: Expect::Settled,
             policy: None,
             version: Version::HTTP_11,
-            informational: 0,
         }
     }
 
@@ -375,7 +359,8 @@ impl Core {
                 "informational responses require HTTP/1.1",
             ));
         }
-        if self.informational == self.limits.informational {
+        let policy = self.policy.as_mut().expect("a response follows its request");
+        if policy.informational_left == 0 {
             return Err(Error::new(ErrorKind::Limit, "too many informational responses")
                 .with_detail(ErrorDetail::OutgoingLimit(LimitKind::InformationalResponses)));
         }
@@ -389,7 +374,7 @@ impl Core {
             self.limits.encode,
             Vec::new(),
         )?;
-        self.informational += 1;
+        policy.informational_left -= 1;
         Ok(bytes)
     }
 
@@ -403,10 +388,10 @@ impl Core {
         Ok(bytes)
     }
 
-    /// Encodes the final head into an empty buffer. It fails before any byte is returned, so a
-    /// response that cannot be framed never reaches the wire.
+    /// Encodes the final head into an empty buffer. It fails before any byte is
+    /// returned, so a response that cannot be framed never reaches the wire.
     ///
-    /// Afterwards [`Self::sends_body`] tells whether a body follows.
+    /// Afterwards [`Output::sends_body`] tells whether a body follows.
     pub(in crate::proto::h1) fn respond(
         &mut self,
         response: &mut response::Parts,
@@ -509,46 +494,42 @@ impl Core {
         }
     }
 
-    /// The only place that judges both directions together. What the application
+    /// What the two messages lead to. `None` while one side is still busy. This is
+    /// the only place that judges both directions together. What the application
     /// and the transport still have to do is not known here.
     #[inline]
-    pub(in crate::proto::h1) fn next(&self) -> Next {
-        let (Some(policy), Output::Done) = (&self.policy, &self.output) else {
-            return Next::Wait;
-        };
+    pub(in crate::proto::h1) fn outcome(&self) -> Option<Outcome> {
+        let policy = self.policy.as_ref().filter(|_| self.output.sent_all())?;
         match &self.input {
-            Input::Head | Input::Body(_) | Input::Discard { .. } => Next::Wait,
-            Input::GivenUp => Next::Close,
-            Input::Done => match policy.outcome() {
-                Some(Outcome::Reusable) => Next::Reuse,
-                Some(Outcome::Handoff(kind)) => Next::Handoff(kind),
-                Some(Outcome::Close) | None => Next::Close,
-            },
+            Input::Head | Input::Body(_) | Input::Discard { .. } => None,
+            Input::GivenUp => Some(Outcome::Close),
+            Input::Done => policy.outcome(),
         }
     }
 
-    /// Starts over for the next request. Allowed only after [`Next::Reuse`].
+    /// Starts over for the next request. Allowed only after a reusable exchange.
     pub(in crate::proto::h1) fn start_next(&mut self) {
-        debug_assert_eq!(self.next(), Next::Reuse);
+        debug_assert_eq!(self.outcome(), Some(Outcome::Reusable));
         self.input = Input::Head;
         self.output = Output::Waiting;
         self.expect = Expect::Settled;
         self.policy = None;
-        self.informational = 0;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{super::super::encode::EncodeError, *};
-    use crate::body::{SizeHint, TrailerHint};
-    use karmaio::buf::IoBuf;
+    use crate::{
+        body::{SizeHint, TrailerHint},
+        upgrade::UpgradeKind,
+    };
 
     const LIMIT: u64 = 100;
     const GET: &str = "GET / HTTP/1.1\r\nHost: test\r\n\r\n";
 
     fn buffer() -> RecvBuffer {
-        RecvBuffer::new(1024, 64 * 1024).unwrap()
+        RecvBuffer::new(4096, 64 * 1024)
     }
 
     fn core() -> Core {
@@ -609,9 +590,9 @@ mod tests {
             let (mut core, buffer) = received(&post(fields, ""));
             assert!(core.received_all() && !core.receives_body());
             assert_eq!(core.wants(), Want::Next);
-            assert_eq!(core.next(), Next::Wait);
+            assert_eq!(core.outcome(), None);
             assert!(!answer(&mut core));
-            assert_eq!(core.next(), Next::Reuse);
+            assert_eq!(core.outcome(), Some(Outcome::Reusable));
             core.start_next();
             assert_eq!(core.wants(), Want::Head);
             assert!(buffer.is_empty() && !core.in_exchange());
@@ -626,17 +607,17 @@ mod tests {
             assert!(core.poll_event(&mut buffer).unwrap().is_none());
             if response_first {
                 assert!(!answer(&mut core));
-                assert_eq!(core.next(), Next::Wait);
+                assert_eq!(core.outcome(), None);
             }
             push(&mut buffer, "bodyGET");
             assert!(matches!(core.poll_event(&mut buffer).unwrap(), Some(Event::Data(data)) if data == "body"));
             assert!(core.received_all());
             assert!(core.poll_event(&mut buffer).unwrap().is_none());
             if !response_first {
-                assert_eq!(core.next(), Next::Wait);
+                assert_eq!(core.outcome(), None);
                 assert!(!answer(&mut core));
             }
-            assert_eq!(core.next(), Next::Reuse);
+            assert_eq!(core.outcome(), Some(Outcome::Reusable));
             assert_eq!(buffer.bytes(), b"GET");
         }
     }
@@ -659,7 +640,7 @@ mod tests {
             ("GET / HTTP/1.1\r\n\r\n", 400),
             (oversized.as_str(), 431),
         ] {
-            let (mut core, mut buffer) = (core(), RecvBuffer::new(1024, 256 * 1024).unwrap());
+            let (mut core, mut buffer) = (core(), RecvBuffer::new(4096, 256 * 1024));
             push(&mut buffer, wire);
             let failure = head_of(&mut core, &mut buffer).unwrap_err();
             assert_eq!(failure.status.unwrap(), status);
@@ -687,7 +668,7 @@ mod tests {
             let failure = core.poll_event(&mut buffer).unwrap_err();
             assert_eq!(failure.kind(), ErrorKind::InvalidMessage);
             answer(&mut core);
-            assert_eq!(core.next(), Next::Close);
+            assert_eq!(core.outcome(), Some(Outcome::Close));
         }
     }
 
@@ -697,33 +678,33 @@ mod tests {
         // What arrived with the head, whether the response announces closure, and
         // what the connection does once the response is sent.
         for (fields, arrived, closes, want, next) in [
-            ("Content-Length: 4", "body", false, Want::Next, Next::Reuse),
-            ("Content-Length: 4", "bo", false, Want::Discard, Next::Wait),
-            ("Content-Length: 100", "", false, Want::Discard, Next::Wait),
-            ("Content-Length: 101", "", true, Want::Nothing, Next::Close),
+            ("Content-Length: 4", "body", false, Want::Next, Some(Outcome::Reusable)),
+            ("Content-Length: 4", "bo", false, Want::Discard, None),
+            ("Content-Length: 100", "", false, Want::Discard, None),
+            ("Content-Length: 101", "", true, Want::Nothing, Some(Outcome::Close)),
             // Only the rest counts.
-            ("Content-Length: 101", "x", false, Want::Discard, Next::Wait),
-            ("Content-Length: 101", long.as_str(), false, Want::Next, Next::Reuse),
+            ("Content-Length: 101", "x", false, Want::Discard, None),
             (
-                "Transfer-Encoding: chunked",
-                "4\r\nbo",
+                "Content-Length: 101",
+                long.as_str(),
                 false,
-                Want::Discard,
-                Next::Wait,
+                Want::Next,
+                Some(Outcome::Reusable),
             ),
+            ("Transfer-Encoding: chunked", "4\r\nbo", false, Want::Discard, None),
             (
                 "Transfer-Encoding: chunked",
                 "4\r\nbodyXX",
                 true,
                 Want::Nothing,
-                Next::Close,
+                Some(Outcome::Close),
             ),
             (
                 "Transfer-Encoding: chunked",
                 "2\r\nbo\r\n2;x=y\r\ndy\r\n0\r\nX-End: 1\r\n\r\n",
                 false,
                 Want::Next,
-                Next::Reuse,
+                Some(Outcome::Reusable),
             ),
             // Without the permission it waits for, the client may never send it.
             (
@@ -731,28 +712,28 @@ mod tests {
                 "",
                 true,
                 Want::Nothing,
-                Next::Close,
+                Some(Outcome::Close),
             ),
             (
                 "Expect: 100-continue\r\nContent-Length: 4",
                 "bo",
                 false,
                 Want::Discard,
-                Next::Wait,
+                None,
             ),
             (
                 "Expect: 100-continue\r\nContent-Length: 4",
                 "body",
                 false,
                 Want::Next,
-                Next::Reuse,
+                Some(Outcome::Reusable),
             ),
         ] {
             let (mut core, mut buffer) = received(&post(fields, arrived));
             core.abandon_body(Some(&mut buffer));
             assert_eq!(core.wants(), want, "{fields:?} {arrived:?}");
             assert_eq!(answer(&mut core), closes, "{fields:?} {arrived:?}");
-            assert_eq!(core.next(), next, "{fields:?} {arrived:?}");
+            assert_eq!(core.outcome(), next, "{fields:?} {arrived:?}");
         }
     }
 
@@ -762,16 +743,19 @@ mod tests {
             let (mut core, mut buffer) = received(&post(fields, ""));
             core.abandon_body(Some(&mut buffer));
             answer(&mut core);
-            assert_eq!(core.next(), Next::Wait);
+            assert_eq!(core.outcome(), None);
             (core, buffer)
         };
         let (mut core, mut buffer) = discarding("Content-Length: 4");
         push(&mut buffer, "bo");
         assert!(core.poll_event(&mut buffer).unwrap().is_none());
-        assert_eq!(core.next(), Next::Wait);
+        assert_eq!(core.outcome(), None);
         push(&mut buffer, "dyGET");
         assert!(core.poll_event(&mut buffer).unwrap().is_none());
-        assert_eq!((core.next(), buffer.bytes()), (Next::Reuse, b"GET".as_slice()));
+        assert_eq!(
+            (core.outcome(), buffer.bytes()),
+            (Some(Outcome::Reusable), b"GET".as_slice())
+        );
 
         // More than the limit, malformed framing, closure, and lost patience.
         for case in 0..4 {
@@ -786,7 +770,7 @@ mod tests {
             if case < 2 {
                 assert!(core.poll_event(&mut buffer).unwrap().is_none());
             }
-            assert_eq!(core.next(), Next::Close, "case {case}");
+            assert_eq!(core.outcome(), Some(Outcome::Close), "case {case}");
         }
 
         // A read has the buffer, so nothing more is known to have arrived.
@@ -826,7 +810,7 @@ mod tests {
         assert!(!answer(&mut core));
         assert!(!core.owes_permission());
         core.abandon_body(Some(&mut buffer));
-        assert_eq!(core.next(), Next::Close);
+        assert_eq!(core.outcome(), Some(Outcome::Close));
 
         let (core, _) = received(&expecting.replace("HTTP/1.1", "HTTP/1.0"));
         assert!(!core.owes_permission());
@@ -835,7 +819,7 @@ mod tests {
     #[test]
     fn informational_responses_are_counted_and_need_http_11() {
         let early_hints = || Response::builder().status(103).body(()).unwrap();
-        let (mut core, _) = received(GET);
+        let (mut core, mut buffer) = received(GET);
         for _ in 0..16 {
             assert!(core.informational(early_hints()).unwrap().starts_with(b"HTTP/1.1 103 "));
         }
@@ -846,7 +830,9 @@ mod tests {
         );
         answer(&mut core);
         core.start_next();
-        assert_eq!(core.informational, 0);
+        push(&mut buffer, GET);
+        head_of(&mut core, &mut buffer).unwrap();
+        assert!(core.informational(early_hints()).is_ok());
 
         let (mut core, _) = received("GET / HTTP/1.0\r\n\r\n");
         assert_eq!(
@@ -864,7 +850,7 @@ mod tests {
         respond(&mut core, 204, 5).unwrap_err();
         assert!(!core.output.sends_body() && !core.output.sent_all());
         assert!(!answer(&mut core));
-        assert_eq!(core.next(), Next::Reuse);
+        assert_eq!(core.outcome(), Some(Outcome::Reusable));
     }
 
     #[test]
@@ -876,7 +862,7 @@ mod tests {
         let (mut core, _) = received(GET);
         respond(&mut core, 200, 2).unwrap();
         core.output.finish().unwrap_err();
-        assert_eq!(core.next(), Next::Wait);
+        assert_eq!(core.outcome(), None);
 
         let (mut core, _) = received(GET);
         answer(&mut core);
@@ -899,7 +885,7 @@ mod tests {
                 .unwrap();
             for (last, (before, behind)) in [false, true].into_iter().zip(frames) {
                 let (prefix, tail) = core.output.data(3, last).unwrap();
-                assert_eq!((prefix.as_init(), &tail[..]), (before.as_bytes(), behind.as_bytes()));
+                assert_eq!((prefix.as_bytes(), &tail[..]), (before.as_bytes(), behind.as_bytes()));
                 assert_eq!(core.output.sent_all(), last);
             }
         }
@@ -920,7 +906,7 @@ mod tests {
             let (mut core, _) = received(request);
             respond(&mut core, status, length).unwrap();
             assert!(core.output.sent_all());
-            assert_eq!(core.next(), Next::Reuse);
+            assert_eq!(core.outcome(), Some(Outcome::Reusable));
         }
     }
 
@@ -946,10 +932,17 @@ mod tests {
                 String::from_utf8(head).unwrap().contains("connection: close"),
                 announced
             );
-            assert_eq!(core.next(), if announced { Next::Close } else { Next::Reuse });
+            assert_eq!(
+                core.outcome(),
+                if announced {
+                    Some(Outcome::Close)
+                } else {
+                    Some(Outcome::Reusable)
+                }
+            );
             // The service can still decide it after the head.
             core.close_after_exchange();
-            assert_eq!(core.next(), Next::Close);
+            assert_eq!(core.outcome(), Some(Outcome::Close));
         }
     }
 
@@ -966,7 +959,7 @@ mod tests {
             .respond(&mut head(200), exact(0), stopping, None, Vec::new())
             .unwrap();
         assert!(!String::from_utf8(reply).unwrap().contains("close"));
-        assert_eq!(core.next(), Next::Handoff(UpgradeKind::Tunnel));
+        assert_eq!(core.outcome(), Some(Outcome::Handoff(UpgradeKind::Tunnel)));
         assert_eq!(core.wants(), Want::Nothing);
         assert_eq!(buffer.take_all(), "tunneled");
 
@@ -974,7 +967,7 @@ mod tests {
         let (mut core, _) = received("CONNECT test:80 HTTP/1.1\r\nHost: test:80\r\n\r\n");
         respond(&mut core, 405, 0).unwrap();
         core.output.finish().unwrap();
-        assert_eq!(core.next(), Next::Reuse);
+        assert_eq!(core.outcome(), Some(Outcome::Reusable));
 
         let upgrade = post("Connection: upgrade\r\nUpgrade: test\r\nContent-Length: 4", "");
         let switching = || {
@@ -995,10 +988,10 @@ mod tests {
                 continue;
             }
             result.unwrap();
-            assert_eq!(core.next(), Next::Wait);
+            assert_eq!(core.outcome(), None);
             push(&mut buffer, "bodynext protocol");
             core.poll_event(&mut buffer).unwrap();
-            assert_eq!(core.next(), Next::Handoff(UpgradeKind::Protocol));
+            assert_eq!(core.outcome(), Some(Outcome::Handoff(UpgradeKind::Protocol)));
             assert_eq!(buffer.take_all(), "next protocol");
         }
     }
@@ -1043,7 +1036,7 @@ mod tests {
         if core.expect == Expect::Waiting {
             assert!(matches!(core.input, Input::Body(_) | Input::GivenUp));
         }
-        if core.next() == Next::Reuse {
+        if core.outcome() == Some(Outcome::Reusable) {
             assert!(core.received_all() && core.output.sent_all());
         }
         if matches!(core.input, Input::Head) {
@@ -1089,14 +1082,14 @@ mod tests {
                         core.output.data(2, false).unwrap();
                         core.output.finish().unwrap();
                     }
-                    7 => match core.next() {
-                        Next::Reuse => {
+                    7 => match core.outcome() {
+                        Some(Outcome::Reusable) => {
                             reused += 1;
                             core.start_next();
                         }
-                        Next::Close => break,
-                        Next::Handoff(_) => panic!("seed {seed}: nothing was offered"),
-                        Next::Wait => {}
+                        Some(Outcome::Close) => break,
+                        Some(Outcome::Handoff(_)) => panic!("seed {seed}: nothing was offered"),
+                        None => {}
                     },
                     _ => {}
                 }
@@ -1124,7 +1117,7 @@ mod tests {
                         Some(Event::Data(data)) => log += std::str::from_utf8(&data).unwrap(),
                         Some(Event::Trailers(fields)) => log += &format!("{{{}}}", fields.len()),
                         Some(Event::End) => {}
-                        None if core.next() == Next::Reuse => core.start_next(),
+                        None if core.outcome() == Some(Outcome::Reusable) => core.start_next(),
                         None if core.received_all() && core.in_exchange() => {
                             answer(&mut core);
                         }

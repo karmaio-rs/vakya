@@ -2,8 +2,6 @@
 //! Locally generated and received requests keep separate validation entry points.
 use super::super::syntax::{is_tchar, quoted_string_len, trim_ows};
 use super::super::{BodyMode, Expectation, Persistence, TargetForm, UpgradeKind};
-#[cfg(test)]
-use super::ValidatedRequestHead;
 use super::{HeadError, RequestHead, ResponseHead, ValidatedResponseHead};
 use http::{
     HeaderMap, HeaderValue, Method, StatusCode, Uri, Version,
@@ -12,27 +10,11 @@ use http::{
 };
 
 impl RequestHead {
-    #[cfg(test)]
-    pub(in crate::proto::h1) fn validate(self) -> Result<ValidatedRequestHead, HeadError> {
-        self.validate_for(false)
-    }
-
-    /// Apply recipient semantics without weakening locally generated requests.
-    #[cfg(test)]
-    pub(in crate::proto::h1) fn validate_received(self) -> Result<ValidatedRequestHead, HeadError> {
-        self.validate_for(true)
-    }
-
-    #[cfg(test)]
-    fn validate_for(mut self, received: bool) -> Result<ValidatedRequestHead, HeadError> {
-        let semantics = self.interpret(received)?;
-        Ok(semantics.attach(self))
-    }
-
-    /// Validates this head in place, so a caller can keep a head that fails.
+    /// Validates a head that this side sends. It stays in place, so a caller can keep
+    /// one that fails.
     /// The only field it changes is the Host of an absolute-form target.
-    pub(in crate::proto::h1) fn interpret(&mut self, received: bool) -> Result<RequestSemantics, HeadError> {
-        let semantics = RequestSemantics::of(&self.method, &self.target, self.version, &self.headers, received)?;
+    pub(in crate::proto::h1) fn interpret(&mut self) -> Result<RequestSemantics, HeadError> {
+        let semantics = RequestSemantics::of(&self.method, &self.target, self.version, &self.headers, false)?;
         if let Some(host) = semantics.replaced_host(&self.target)? {
             self.headers.insert(HOST, host);
         }
@@ -87,6 +69,34 @@ impl<'a> Present<'a> {
         }
         present
     }
+
+    fn connection_options(self, headers: &HeaderMap) -> Result<ConnectionOptions, HeadError> {
+        if self.connection {
+            connection_options(headers)
+        } else {
+            Ok(ConnectionOptions::default())
+        }
+    }
+
+    /// How the body is framed, if a field tells. Two fields that disagree about it
+    /// are how requests are smuggled, so there may be only one.
+    fn framing(self, headers: &HeaderMap, version: Version) -> Result<Option<BodyMode>, HeadError> {
+        let length = if self.content_length {
+            parse_content_length(headers)?
+        } else {
+            None
+        };
+        if !self.transfer_encoding || parse_transfer_encoding(headers)?.is_none() {
+            return Ok(length.map(BodyMode::Fixed));
+        }
+        if length.is_some() {
+            return Err(HeadError::AmbiguousMessageLength);
+        }
+        if version != Version::HTTP_11 {
+            return Err(HeadError::InvalidTransferEncoding);
+        }
+        Ok(Some(BodyMode::Chunked))
+    }
 }
 
 /// What a validated request head means, apart from the head itself.
@@ -94,7 +104,7 @@ impl<'a> Present<'a> {
 pub(in crate::proto::h1) struct RequestSemantics {
     pub(in crate::proto::h1) body: BodyMode,
     pub(in crate::proto::h1) persistence: Persistence,
-    target_form: TargetForm,
+    pub(super) target_form: TargetForm,
     pub(in crate::proto::h1) expectation: Expectation,
     pub(in crate::proto::h1) upgrade: Option<UpgradeKind>,
 }
@@ -116,29 +126,13 @@ impl RequestSemantics {
             absolute_host(target)?;
         }
 
-        let content_length = match present.content_length {
-            true => parse_content_length(headers)?,
-            false => None,
-        };
-        let transfer_encoding = match present.transfer_encoding {
-            true => parse_transfer_encoding(headers)?,
-            false => None,
-        };
-        if content_length.is_some() && transfer_encoding.is_some() {
-            return Err(HeadError::AmbiguousMessageLength);
-        }
-        if transfer_encoding.is_some() && version != Version::HTTP_11 {
-            return Err(HeadError::InvalidTransferEncoding);
-        }
-
-        let connection = match present.connection {
-            true => connection_options(headers)?,
-            false => ConnectionOptions::default(),
-        };
+        let body = present.framing(headers, version)?.unwrap_or(BodyMode::None);
+        let connection = present.connection_options(headers)?;
         let persistence = persistence(version, connection);
-        let expectation = match present.expect {
-            true => expectation(headers, version, received)?,
-            false => Expectation::None,
+        let expectation = if present.expect {
+            expectation(headers, version, received)?
+        } else {
+            Expectation::None
         };
         // CONNECT tunneling is independent of protocol upgrade.
         let upgrade = if target_form == TargetForm::Authority {
@@ -153,13 +147,6 @@ impl RequestSemantics {
         if upgrade == Some(UpgradeKind::Protocol) && version != Version::HTTP_11 {
             return Err(HeadError::InvalidUpgrade);
         }
-        let body = match (transfer_encoding, content_length) {
-            (Some(TransferFraming::Chunked), None) => BodyMode::Chunked,
-            (None, Some(length)) => BodyMode::Fixed(length),
-            (None, None) => BodyMode::None,
-            (Some(TransferFraming::Chunked), Some(_)) => unreachable!("conflict checked above"),
-        };
-
         Ok(RequestSemantics {
             body,
             persistence,
@@ -175,19 +162,6 @@ impl RequestSemantics {
         match self.target_form {
             TargetForm::Absolute => absolute_host(target).map(Some),
             _ => Ok(None),
-        }
-    }
-
-    /// Joins these semantics with the head they were read from.
-    #[cfg(test)]
-    pub(in crate::proto::h1) fn attach(self, head: RequestHead) -> ValidatedRequestHead {
-        ValidatedRequestHead {
-            head,
-            body: self.body,
-            persistence: self.persistence,
-            target_form: self.target_form,
-            expectation: self.expectation,
-            upgrade: self.upgrade,
         }
     }
 }
@@ -251,10 +225,7 @@ fn response_connection(
 impl ResponseHead {
     pub(in crate::proto::h1) fn validate(self, request_method: &Method) -> Result<ValidatedResponseHead, HeadError> {
         let present = Present::among(&self.headers);
-        let connection = match present.connection {
-            true => connection_options(&self.headers)?,
-            false => ConnectionOptions::default(),
-        };
+        let connection = present.connection_options(&self.headers)?;
         let (mut persistence, upgrade) =
             response_connection(self.status, self.version, &self.headers, connection, request_method)?;
         let body = if upgrade.is_some()
@@ -266,28 +237,9 @@ impl ResponseHead {
         {
             BodyMode::None
         } else {
-            let content_length = match present.content_length {
-                true => parse_content_length(&self.headers)?,
-                false => None,
-            };
-            let transfer_encoding = match present.transfer_encoding {
-                true => parse_transfer_encoding(&self.headers)?,
-                false => None,
-            };
-            if content_length.is_some() && transfer_encoding.is_some() {
-                return Err(HeadError::AmbiguousMessageLength);
-            }
-            if transfer_encoding.is_some() && self.version != Version::HTTP_11 {
-                return Err(HeadError::InvalidTransferEncoding);
-            }
-            match (transfer_encoding, content_length) {
-                (Some(TransferFraming::Chunked), None) => BodyMode::Chunked,
-                (None, Some(length)) => BodyMode::Fixed(length),
-                (None, None) => BodyMode::UntilEof,
-                (Some(TransferFraming::Chunked), Some(_)) => {
-                    unreachable!("conflict checked above")
-                }
-            }
+            present
+                .framing(&self.headers, self.version)?
+                .unwrap_or(BodyMode::UntilEof)
         };
 
         if matches!(body, BodyMode::UntilEof) {

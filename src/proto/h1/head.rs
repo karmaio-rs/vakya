@@ -4,8 +4,6 @@ mod validate;
 
 use super::header_case::HeaderCaseMap;
 use super::{BodyMode, Persistence, UpgradeKind};
-#[cfg(test)]
-use super::{Expectation, TargetForm};
 use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind};
 use crate::ext::ReasonPhrase;
 use http::{HeaderMap, Method, StatusCode, Uri, Version};
@@ -16,7 +14,9 @@ pub(super) use scan::RequestRole;
 #[cfg(any(feature = "client", test))]
 pub(super) use scan::ResponseRole;
 pub(super) use scan::{HeaderWorkspace, own_headers};
-pub(super) use validate::{RequestSemantics, ResponseSemantics};
+pub(super) use validate::RequestSemantics;
+#[cfg(any(feature = "server", test))]
+pub(super) use validate::ResponseSemantics;
 pub(super) use validate::{parse_content_length, parse_transfer_encoding};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -97,7 +97,6 @@ pub(super) struct RequestHead {
     pub(super) target: Uri,
     pub(super) version: Version,
     pub(super) headers: HeaderMap,
-    pub(super) header_case: Option<HeaderCaseMap>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -110,17 +109,6 @@ pub(super) struct ResponseHead {
     pub(super) header_case: Option<HeaderCaseMap>,
 }
 
-#[cfg(test)]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct ValidatedRequestHead {
-    pub(super) head: RequestHead,
-    pub(super) body: BodyMode,
-    pub(super) persistence: Persistence,
-    pub(super) target_form: TargetForm,
-    pub(super) expectation: Expectation,
-    pub(super) upgrade: Option<UpgradeKind>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct ValidatedResponseHead {
     pub(super) upgrade: Option<UpgradeKind>,
@@ -131,11 +119,14 @@ pub(super) struct ValidatedResponseHead {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeadError, HeadLimit, HeadLimits, HeadParser, RequestHead, RequestRole, ResponseHead, ResponseRole};
+    use super::{
+        HeadError, HeadLimit, HeadLimits, HeadParser, RequestHead, RequestRole, RequestSemantics, ResponseHead,
+        ResponseRole,
+    };
     use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind};
     use crate::proto::h1::{BodyMode, Expectation, Persistence, TargetForm, UpgradeKind};
     use bytes::Bytes;
-    use http::{Method, StatusCode, Version, header::HOST};
+    use http::{Method, Request, StatusCode, Version, header::HOST};
 
     const LIMITS: HeadLimits = HeadLimits::new(1024, 8);
 
@@ -150,11 +141,11 @@ mod tests {
 
         let mut parser = HeadParser::<RequestRole>::request(LIMITS);
         let consumed = parser.head_len(input).unwrap().expect("complete request head");
-        let head = parser.parse_shared(Bytes::copy_from_slice(&input[..consumed])).unwrap();
-        assert_eq!(head.method, Method::GET);
-        assert_eq!(head.target, "/items?q=rust");
-        assert_eq!(head.version, Version::HTTP_11);
-        assert_eq!(head.headers[HOST], "example.test");
+        let head = parse(&mut parser, Bytes::copy_from_slice(&input[..consumed])).unwrap();
+        assert_eq!(head.method(), Method::GET);
+        assert_eq!(head.uri(), "/items?q=rust");
+        assert_eq!(head.version(), Version::HTTP_11);
+        assert_eq!(head.headers()[HOST], "example.test");
         assert_eq!(&input[consumed..], b"body");
     }
 
@@ -169,7 +160,7 @@ mod tests {
 
         let mut parser = HeadParser::<ResponseRole>::response(LIMITS);
         let consumed = parser.head_len(input).unwrap().expect("complete response head");
-        let head = parser.parse_shared(Bytes::copy_from_slice(&input[..consumed])).unwrap();
+        let head = parser.parse(Bytes::copy_from_slice(&input[..consumed])).unwrap();
         assert_eq!(head.status, StatusCode::NO_CONTENT);
         assert_eq!(head.version, Version::HTTP_10);
         assert_eq!(&input[consumed..], b"next");
@@ -195,15 +186,15 @@ mod tests {
         let mut parser = HeadParser::<RequestRole>::request(LIMITS);
         assert_eq!(parser.head_len(&request).unwrap(), Some(request_head_len));
         assert_eq!(parser.head_len(&request).unwrap(), Some(request_head_len));
-        let head = parser.parse_shared(request.slice(..request_head_len)).unwrap();
+        let head = parse(&mut parser, request.slice(..request_head_len)).unwrap();
         drop(request);
         let next = Bytes::from_static(b"GET /next HTTP/1.1\r\nHost: next.example\r\n\r\n");
         assert_eq!(parser.head_len(&next).unwrap(), Some(next.len()));
-        parser.parse_shared(next).unwrap();
-        assert_eq!(head.target, "/shared/resource?q=rust");
-        assert_eq!(head.headers[HOST], "shared.example");
-        assert_eq!(head.target.path().as_ptr(), target_pointer);
-        assert_eq!(head.headers[HOST].as_bytes().as_ptr(), host_pointer);
+        parse(&mut parser, next).unwrap();
+        assert_eq!(head.uri(), "/shared/resource?q=rust");
+        assert_eq!(head.headers()[HOST], "shared.example");
+        assert_eq!(head.uri().path().as_ptr(), target_pointer);
+        assert_eq!(head.headers()[HOST].as_bytes().as_ptr(), host_pointer);
 
         let response = Bytes::copy_from_slice(b"HTTP/1.1 200 OK\r\nX-Test: shared-response\r\n\r\nnext");
         let response_head_len = response.windows(4).position(|window| window == b"\r\n\r\n").unwrap() + 4;
@@ -216,7 +207,7 @@ mod tests {
         let mut parser = HeadParser::<ResponseRole>::response(LIMITS);
         assert_eq!(parser.head_len(&response).unwrap(), Some(response_head_len));
         assert_eq!(parser.head_len(&response).unwrap(), Some(response_head_len));
-        let head = parser.parse_shared(response.slice(..response_head_len)).unwrap();
+        let head = parser.parse(response.slice(..response_head_len)).unwrap();
         assert_eq!(head.headers["x-test"].as_bytes().as_ptr(), value_pointer);
     }
 
@@ -226,18 +217,14 @@ mod tests {
         let mut one_header = HeadParser::<RequestRole>::request(HeadLimits::new(1024, 1));
         let consumed = one_header.head_len(input).unwrap().expect("complete request head");
         assert_eq!(
-            one_header
-                .parse_shared(Bytes::copy_from_slice(&input[..consumed]))
-                .unwrap_err(),
+            parse(&mut one_header, Bytes::copy_from_slice(&input[..consumed])).unwrap_err(),
             HeadError::Limit(HeadLimit::Headers)
         );
 
         let exact = b"GET / HTTP/1.1\r\n\r\n";
         let mut exact_parser = HeadParser::<RequestRole>::request(HeadLimits::new(exact.len(), 1));
         let consumed = exact_parser.head_len(exact).unwrap().expect("complete request head");
-        exact_parser
-            .parse_shared(Bytes::copy_from_slice(&exact[..consumed]))
-            .unwrap();
+        parse(&mut exact_parser, Bytes::copy_from_slice(&exact[..consumed])).unwrap();
 
         let mut short_parser = HeadParser::<RequestRole>::request(HeadLimits::new(exact.len() - 1, 1));
         assert_eq!(
@@ -252,17 +239,13 @@ mod tests {
         let input = b"GET / HTTP/2.0\r\n\r\n";
         let consumed = request.head_len(input).unwrap().expect("complete request head");
         assert_eq!(
-            request
-                .parse_shared(Bytes::copy_from_slice(&input[..consumed]))
-                .unwrap_err(),
+            parse(&mut request, Bytes::copy_from_slice(&input[..consumed])).unwrap_err(),
             HeadError::UnsupportedVersion
         );
         let input = b"GET  HTTP/1.1\r\n\r\n";
         let consumed = request.head_len(input).unwrap().expect("complete request head");
         assert_eq!(
-            request
-                .parse_shared(Bytes::copy_from_slice(&input[..consumed]))
-                .unwrap_err(),
+            parse(&mut request, Bytes::copy_from_slice(&input[..consumed])).unwrap_err(),
             HeadError::InvalidStartLine
         );
 
@@ -270,9 +253,7 @@ mod tests {
         let input = b"HTTP/1.1 xyz Bad\r\n\r\n";
         let consumed = response.head_len(input).unwrap().expect("complete response head");
         assert_eq!(
-            response
-                .parse_shared(Bytes::copy_from_slice(&input[..consumed]))
-                .unwrap_err(),
+            response.parse(Bytes::copy_from_slice(&input[..consumed])).unwrap_err(),
             HeadError::InvalidStartLine
         );
     }
@@ -292,17 +273,13 @@ mod tests {
                 .head_len(wire.as_bytes())
                 .unwrap()
                 .expect("complete request head");
-            parser
-                .parse_shared(Bytes::copy_from_slice(&wire.as_bytes()[..consumed]))
-                .unwrap();
+            parse(&mut parser, Bytes::copy_from_slice(&wire.as_bytes()[..consumed])).unwrap();
             // A completed parser can immediately read the next head.
             let consumed = parser
                 .head_len(wire.as_bytes())
                 .unwrap()
                 .expect("complete request head");
-            parser
-                .parse_shared(Bytes::copy_from_slice(&wire.as_bytes()[..consumed]))
-                .unwrap();
+            parse(&mut parser, Bytes::copy_from_slice(&wire.as_bytes()[..consumed])).unwrap();
         }
     }
 
@@ -313,11 +290,11 @@ mod tests {
 
         let input = b"bad start\r\n\r\n";
         let consumed = parser.head_len(input).unwrap().expect("complete malformed head");
-        assert!(parser.parse_shared(Bytes::copy_from_slice(&input[..consumed])).is_err());
+        assert!(parse(&mut parser, Bytes::copy_from_slice(&input[..consumed])).is_err());
 
         let input = b"GET /ok HTTP/1.1\r\nHost: example.test\r\n\r\n";
         let consumed = parser.head_len(input).unwrap().expect("complete request head");
-        parser.parse_shared(Bytes::copy_from_slice(&input[..consumed])).unwrap();
+        parse(&mut parser, Bytes::copy_from_slice(&input[..consumed])).unwrap();
     }
 
     #[test]
@@ -340,50 +317,51 @@ mod tests {
     #[test]
     fn request_targets_and_host_are_validated_together() {
         let origin = request(b"GET /path HTTP/1.1\r\nHost: example.test\r\n\r\n")
-            .validate()
+            .interpret()
             .unwrap();
         assert_eq!(origin.target_form, TargetForm::Origin);
 
         let absolute = request(b"GET http://example.test/path HTTP/1.1\r\nHost: example.test\r\n\r\n")
-            .validate()
+            .interpret()
             .unwrap();
         assert_eq!(absolute.target_form, TargetForm::Absolute);
 
-        let normalized = request(b"GET http://target.test:8080/path HTTP/1.1\r\nHost: conflicting.test\r\n\r\n")
-            .validate()
-            .unwrap();
-        assert_eq!(normalized.head.headers[HOST], "target.test:8080");
+        let wire = b"GET http://target.test:8080/path HTTP/1.1\r\nHost: conflicting.test\r\n\r\n";
+        let mut normalized = request(wire);
+        normalized.interpret().unwrap();
+        assert_eq!(normalized.headers[HOST], "target.test:8080");
+        assert_eq!(received(wire).unwrap().0.headers()[HOST], "target.test:8080");
 
         let options = request(b"OPTIONS * HTTP/1.1\r\nHost: example.test\r\n\r\n")
-            .validate()
+            .interpret()
             .unwrap();
         assert_eq!(options.target_form, TargetForm::Asterisk);
 
         let connect = request(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")
-            .validate()
+            .interpret()
             .unwrap();
         assert_eq!(connect.target_form, TargetForm::Authority);
         assert_eq!(connect.upgrade, Some(UpgradeKind::Tunnel));
 
         assert_eq!(
-            request(b"GET / HTTP/1.1\r\n\r\n").validate().unwrap_err(),
+            request(b"GET / HTTP/1.1\r\n\r\n").interpret().unwrap_err(),
             HeadError::MissingHost
         );
         assert_eq!(
             request(b"GET * HTTP/1.1\r\nHost: example.test\r\n\r\n")
-                .validate()
+                .interpret()
                 .unwrap_err(),
             HeadError::InvalidTargetForm
         );
         assert_eq!(
             request(b"CONNECT /path HTTP/1.1\r\nHost: example.test\r\n\r\n")
-                .validate()
+                .interpret()
                 .unwrap_err(),
             HeadError::InvalidTargetForm
         );
         assert_eq!(
             request(b"OPTIONS example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")
-                .validate()
+                .interpret()
                 .unwrap_err(),
             HeadError::InvalidTargetForm
         );
@@ -393,12 +371,12 @@ mod tests {
     fn content_length_requires_identical_checked_values() {
         let validated =
             request(b"POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5, 5\r\nContent-Length: 5\r\n\r\n")
-                .validate()
+                .interpret()
                 .unwrap();
         assert_eq!(validated.body, BodyMode::Fixed(5));
 
         let zero_padded = request(b"POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0005, 0005\r\n\r\n")
-            .validate()
+            .interpret()
             .unwrap();
         assert_eq!(zero_padded.body, BodyMode::Fixed(5));
 
@@ -415,7 +393,7 @@ mod tests {
         ] {
             let bytes = format!("POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: {value}\r\n\r\n");
             assert!(matches!(
-                request(bytes.as_bytes()).validate(),
+                request(bytes.as_bytes()).interpret(),
                 Err(HeadError::InvalidContentLength | HeadError::AmbiguousMessageLength)
             ));
         }
@@ -424,14 +402,14 @@ mod tests {
     #[test]
     fn transfer_encoding_is_token_aware_and_unambiguous() {
         let chunked = request(b"POST / HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: ChUnKeD\r\n\r\n")
-            .validate()
+            .interpret()
             .unwrap();
         assert_eq!(chunked.body, BodyMode::Chunked);
 
-        let conflict = request(
+        let mut conflict = request(
             b"POST / HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n",
         );
-        assert_eq!(conflict.validate().unwrap_err(), HeadError::AmbiguousMessageLength);
+        assert_eq!(conflict.interpret().unwrap_err(), HeadError::AmbiguousMessageLength);
 
         for value in [
             "chunked, gzip",
@@ -444,7 +422,7 @@ mod tests {
         ] {
             let bytes = format!("POST / HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: {value}\r\n\r\n");
             assert!(matches!(
-                request(bytes.as_bytes()).validate(),
+                request(bytes.as_bytes()).interpret(),
                 Err(HeadError::InvalidTransferEncoding | HeadError::UnsupportedTransferCoding)
             ));
         }
@@ -454,32 +432,32 @@ mod tests {
     fn persistence_uses_version_defaults_and_connection_tokens() {
         assert_eq!(
             request(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
-                .validate()
+                .interpret()
                 .unwrap()
                 .persistence,
             Persistence::Reusable
         );
         assert_eq!(
             request(b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: xclose\r\n\r\n")
-                .validate()
+                .interpret()
                 .unwrap()
                 .persistence,
             Persistence::Reusable
         );
         assert_eq!(
             request(b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: keep-alive, CLOSE\r\n\r\n")
-                .validate()
+                .interpret()
                 .unwrap()
                 .persistence,
             Persistence::Close
         );
         assert_eq!(
-            request(b"GET / HTTP/1.0\r\n\r\n").validate().unwrap().persistence,
+            request(b"GET / HTTP/1.0\r\n\r\n").interpret().unwrap().persistence,
             Persistence::Close
         );
         assert_eq!(
             request(b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
-                .validate()
+                .interpret()
                 .unwrap()
                 .persistence,
             Persistence::Reusable
@@ -549,24 +527,19 @@ mod tests {
             ("Upgrade: malformed value\r\n", HeadError::InvalidUpgrade),
         ] {
             let wire = format!("POST / HTTP/1.0\r\nContent-Length: 1\r\n{field}\r\n");
-            let head = request(wire.as_bytes());
-            assert_eq!(head.clone().validate().unwrap_err(), expected);
-            let headers = head.headers.clone();
-            let received = head.validate_received().unwrap();
-            assert_eq!(received.head.headers, headers);
+            let mut head = request(wire.as_bytes());
+            assert_eq!(head.interpret().unwrap_err(), expected);
+            let (request, received) = received(wire.as_bytes()).unwrap();
+            assert_eq!(*request.headers(), head.headers);
             assert_eq!(received.expectation, Expectation::None);
             assert_eq!(received.upgrade, None);
             assert_eq!(received.body, BodyMode::Fixed(1));
             assert_eq!(received.persistence, Persistence::Close);
         }
-        let tunnel = request(b"CONNECT example.test:443 HTTP/1.0\r\nUpgrade: ignored\r\n\r\n")
-            .validate_received()
-            .unwrap();
+        let (_, tunnel) = received(b"CONNECT example.test:443 HTTP/1.0\r\nUpgrade: ignored\r\n\r\n").unwrap();
         assert_eq!(tunnel.upgrade, Some(UpgradeKind::Tunnel));
         assert_eq!(
-            request(b"POST / HTTP/1.0\r\nExpect: unsupported\r\n\r\n")
-                .validate_received()
-                .unwrap_err(),
+            received(b"POST / HTTP/1.0\r\nExpect: unsupported\r\n\r\n").unwrap_err(),
             HeadError::InvalidExpectation,
         );
     }
@@ -584,9 +557,11 @@ mod tests {
             ("Connection: close, upgrade\r\nUpgrade: h2c\r\n", Persistence::Close),
         ] {
             let wire = format!("GET / HTTP/1.1\r\nHost: example.test\r\n{fields}\r\n");
-            let head = request(wire.as_bytes());
-            assert_eq!(head.clone().validate().unwrap_err(), HeadError::InvalidUpgrade);
-            let received = head.validate_received().unwrap();
+            assert_eq!(
+                request(wire.as_bytes()).interpret().unwrap_err(),
+                HeadError::InvalidUpgrade
+            );
+            let (_, received) = received(wire.as_bytes()).unwrap();
             assert_eq!(received.upgrade, None, "{fields}");
             assert_eq!(received.persistence, persistence, "{fields}");
         }
@@ -602,16 +577,14 @@ mod tests {
             ("x-hop,, close ,", Persistence::Close),
         ] {
             let wire = format!("GET / HTTP/1.1\r\nHost: example.test\r\nConnection: {field}\r\n\r\n");
-            let received = request(wire.as_bytes()).validate_received().unwrap();
+            let (_, received) = received(wire.as_bytes()).unwrap();
             assert_eq!(received.persistence, persistence, "{field:?}");
             let wire = format!("HTTP/1.1 204 No Content\r\nConnection: {field}\r\n\r\n");
             let received = response(wire.as_bytes()).validate(&Method::GET).unwrap();
             assert_eq!(received.persistence, persistence, "{field:?}");
         }
         assert_eq!(
-            request(b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: not a token\r\n\r\n")
-                .validate_received()
-                .unwrap_err(),
+            received(b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: not a token\r\n\r\n").unwrap_err(),
             HeadError::InvalidConnection
         );
     }
@@ -621,7 +594,7 @@ mod tests {
         let upgrade_request = request(
             b"GET /chat HTTP/1.1\r\nHost: example.test\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket/13\r\n\r\n",
         )
-        .validate()
+        .interpret()
         .unwrap();
         assert_eq!(upgrade_request.upgrade, Some(UpgradeKind::Protocol));
 
@@ -634,13 +607,13 @@ mod tests {
 
         let expect =
             request(b"POST / HTTP/1.1\r\nHost: example.test\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n")
-                .validate()
+                .interpret()
                 .unwrap();
         assert_eq!(expect.expectation, Expectation::Continue);
 
         assert_eq!(
             request(b"GET / HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\n\r\n")
-                .validate()
+                .interpret()
                 .unwrap_err(),
             HeadError::InvalidUpgrade
         );
@@ -654,13 +627,13 @@ mod tests {
             request(
                 b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close, upgrade\r\nUpgrade: websocket\r\n\r\n"
             )
-            .validate()
+            .interpret()
             .unwrap_err(),
             HeadError::InvalidUpgrade
         );
         assert_eq!(
             request(b"GET / HTTP/1.0\r\nHost: example.test\r\nConnection: upgrade\r\nUpgrade: test\r\n\r\n")
-                .validate()
+                .interpret()
                 .unwrap_err(),
             HeadError::InvalidUpgrade
         );
@@ -684,7 +657,7 @@ mod tests {
         let mut parser = HeadParser::<ResponseRole>::response(LIMITS);
         let input = Bytes::from_static(b"HTTP/1.1 099 Low\r\n\r\n");
         parser.head_len(&input).unwrap().expect("complete response head");
-        assert_eq!(parser.parse_shared(input).unwrap_err(), HeadError::InvalidStatus);
+        assert_eq!(parser.parse(input).unwrap_err(), HeadError::InvalidStatus);
     }
 
     #[test]
@@ -693,30 +666,48 @@ mod tests {
         let input = b"GET / HTTP/1.1\r\nHost : example.test\r\n\r\n";
         let consumed = parser.head_len(input).unwrap().expect("complete request head");
         assert_eq!(
-            parser
-                .parse_shared(Bytes::copy_from_slice(&input[..consumed]))
-                .unwrap_err(),
+            parse(&mut parser, Bytes::copy_from_slice(&input[..consumed])).unwrap_err(),
             HeadError::InvalidHeader
         );
         let input = b"GET / HTTP/1.1\r\nHost: example.test\r\n folded\r\n\r\n";
         let consumed = parser.head_len(input).unwrap().expect("complete request head");
         assert_eq!(
-            parser
-                .parse_shared(Bytes::copy_from_slice(&input[..consumed]))
-                .unwrap_err(),
+            parse(&mut parser, Bytes::copy_from_slice(&input[..consumed])).unwrap_err(),
             HeadError::InvalidHeader
         );
     }
 
+    fn parse(parser: &mut HeadParser<RequestRole>, input: Bytes) -> Result<Request<()>, HeadError> {
+        let mut request = Request::new(());
+        parser.parse(input, &mut request).map(|()| request)
+    }
+
+    /// A request head to interpret as one that this side sends.
     fn request(input: &[u8]) -> RequestHead {
         let mut parser = HeadParser::<RequestRole>::request(HeadLimits::new(4096, 16));
         let consumed = parser.head_len(input).unwrap().expect("complete request fixture");
-        parser.parse_shared(Bytes::copy_from_slice(&input[..consumed])).unwrap()
+        let head = parse(&mut parser, Bytes::copy_from_slice(&input[..consumed])).unwrap();
+        let (parts, ()) = head.into_parts();
+        RequestHead {
+            method: parts.method,
+            target: parts.uri,
+            version: parts.version,
+            headers: parts.headers,
+        }
+    }
+
+    /// Takes a request as a server does.
+    fn received(input: &[u8]) -> Result<(Request<()>, RequestSemantics), HeadError> {
+        let mut parser = HeadParser::<RequestRole>::request(HeadLimits::new(4096, 16));
+        let consumed = parser.head_len(input).unwrap().expect("complete request fixture");
+        let mut request = Request::new(());
+        let semantics = parser.parse_request(Bytes::copy_from_slice(&input[..consumed]), &mut request)?;
+        Ok((request, semantics))
     }
 
     fn response(input: &[u8]) -> ResponseHead {
         let mut parser = HeadParser::<ResponseRole>::response(HeadLimits::new(4096, 16));
         let consumed = parser.head_len(input).unwrap().expect("complete response fixture");
-        parser.parse_shared(Bytes::copy_from_slice(&input[..consumed])).unwrap()
+        parser.parse(Bytes::copy_from_slice(&input[..consumed])).unwrap()
     }
 }

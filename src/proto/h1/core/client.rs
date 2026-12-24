@@ -147,7 +147,6 @@ impl Core {
             target: parts.uri,
             version: wire_version(parts.version),
             headers: parts.headers,
-            header_case: None,
         };
         let original_case = parts.extensions.get::<HeaderCaseMap>();
         let prepared =
@@ -228,7 +227,7 @@ impl Core {
             };
         };
         let input = buffer.take_shared_prefix(length)?;
-        let (head, action) = policy.receive_head(self.parser.parse_shared(input)?)?;
+        let (head, action) = policy.receive_head(self.parser.parse(input)?)?;
         let status = head.head.status;
         crate::trace::response_head(status.as_u16());
         let response = response(head.head);
@@ -314,7 +313,7 @@ mod tests {
     type Upload = Full<Bytes>;
 
     fn buffer(wire: &str) -> RecvBuffer {
-        let mut buffer = RecvBuffer::new(1024, 64 * 1024).unwrap();
+        let mut buffer = RecvBuffer::new(4096, 64 * 1024);
         push(&mut buffer, wire);
         buffer
     }
@@ -370,7 +369,7 @@ mod tests {
     #[test]
     fn storage_is_kept_between_the_pieces_of_a_body_and_released_after_it() {
         let mut core = sent(request("GET", &[], ""));
-        let mut buffer = RecvBuffer::new(4, 64 * 1024).unwrap();
+        let mut buffer = RecvBuffer::new(16, 64 * 1024);
         push(&mut buffer, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nbody");
         assert!(core.poll_head(&mut buffer).unwrap().is_some());
         buffer.portable_mut().reserve(1024);

@@ -969,7 +969,10 @@ impl AsyncWrite for FlushGate {
         Ok(())
     }
     async fn shutdown(&mut self) -> io::Result<()> {
-        Ok(())
+        // Like the one of TLS, it submits an operation, which can be cancelled.
+        let socket = karmaio::net::udp::UdpSocket::bind("127.0.0.1:0").await?;
+        let BufResult(result, _) = socket.send_to(vec![0; 1], socket.local_addr()?).await;
+        result.map(drop)
     }
 }
 
