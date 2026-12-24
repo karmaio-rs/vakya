@@ -109,12 +109,7 @@ where
     W: AsyncWrite + 'static,
     D: IoBuf,
 {
-    pub(super) fn new(
-        reader: R,
-        writer: W,
-        config: &'a Config,
-        control: &'a ConnectionControl,
-    ) -> Result<Self, Error> {
+    pub(super) fn new(reader: R, writer: W, config: &'a Config, control: &'a ConnectionControl) -> Result<Self, Error> {
         Ok(Self {
             config,
             control,
@@ -158,9 +153,9 @@ where
             if error.is_none() && self.config.half_close {
                 return Ok(());
             }
-            return Err(self.fail(error.unwrap_or_else(|| {
-                Error::new(ErrorKind::Closed, "client closed the connection during a request")
-            })));
+            return Err(self.fail(
+                error.unwrap_or_else(|| Error::new(ErrorKind::Closed, "client closed the connection during a request")),
+            ));
         }
         self.input_error = error;
         Ok(())

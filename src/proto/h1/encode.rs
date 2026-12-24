@@ -1,30 +1,30 @@
+#[cfg(test)]
+use super::head::ResponseHead;
+#[cfg(any(feature = "server", test))]
+use super::head::ResponseSemantics;
+#[cfg(any(feature = "client", test))]
+use super::head::{RequestHead, RequestSemantics};
 use super::inline::InlineBuf;
 use super::{
     decode::validate_trailers,
     head::{HeadError, parse_content_length, parse_transfer_encoding},
     header_case::HeaderCaseMap,
 };
-#[cfg(any(feature = "client", test))]
-use super::head::{RequestHead, RequestSemantics};
-#[cfg(test)]
-use super::head::ResponseHead;
 use crate::body::{SizeHint, TrailerHint};
-#[cfg(any(feature = "server", test))]
-use super::head::ResponseSemantics;
+use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind};
 #[cfg(any(feature = "server", test))]
 use crate::ext::ReasonPhrase;
-use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind};
 use bytes::Bytes;
+#[cfg(test)]
+use http::Uri;
+#[cfg(any(feature = "server", test))]
+use http::header::DATE;
+#[cfg(any(feature = "client", test))]
+use http::header::HOST;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
     header::{CONTENT_LENGTH, TRANSFER_ENCODING},
 };
-#[cfg(any(feature = "server", test))]
-use http::header::DATE;
-#[cfg(test)]
-use http::Uri;
-#[cfg(any(feature = "client", test))]
-use http::header::HOST;
 use std::fmt;
 #[cfg(any(feature = "client", test))]
 use std::fmt::Write as _;
@@ -320,12 +320,7 @@ pub(super) fn prepare_response_head(
         writer.push(reason)?;
         writer.push(b"\r\n")?;
     }
-    write_headers(
-        &mut writer,
-        headers,
-        original_case,
-        config.title_case_headers,
-    )?;
+    write_headers(&mut writer, headers, original_case, config.title_case_headers)?;
     // `line` is the start of the field as it is written unless a spelling is asked for.
     let plain = original_case.is_none() && !config.title_case_headers;
     let mut push_added = |name: HeaderName, line: &[u8], value: &[u8]| {
@@ -350,7 +345,9 @@ pub(super) fn prepare_response_head(
     }
     match added {
         AddedFraming::None => {}
-        AddedFraming::Length(length) => push_added(CONTENT_LENGTH, b"content-length: ", Decimal::new(length).as_bytes())?,
+        AddedFraming::Length(length) => {
+            push_added(CONTENT_LENGTH, b"content-length: ", Decimal::new(length).as_bytes())?
+        }
         AddedFraming::Chunked => push_added(TRANSFER_ENCODING, b"transfer-encoding: ", b"chunked")?,
     }
     writer.push(b"\r\n")?;
@@ -1153,25 +1150,26 @@ mod tests {
         for (name, spelling) in [(DATE, "DATE"), (CONTENT_LENGTH, "Content-length")] {
             original.append(name, Bytes::from_static(spelling.as_bytes()));
         }
-        let encode = |status, version, reason: Option<&'static str>, title_case, original: Option<&HeaderCaseMap>, size| {
-            let mut parts = http::Response::new(()).into_parts().0;
-            parts.status = status;
-            if let Some(reason) = reason {
-                let reason = ReasonPhrase::from_parsed(Bytes::from_static(reason.as_bytes()));
-                parts.extensions.insert(reason);
-            }
-            if let Some(original) = original {
-                parts.extensions.insert(original.clone());
-            }
-            let config = EncodeConfig {
-                title_case_headers: title_case,
-                ..LIMITS
+        let encode =
+            |status, version, reason: Option<&'static str>, title_case, original: Option<&HeaderCaseMap>, size| {
+                let mut parts = http::Response::new(()).into_parts().0;
+                parts.status = status;
+                if let Some(reason) = reason {
+                    let reason = ReasonPhrase::from_parsed(Bytes::from_static(reason.as_bytes()));
+                    parts.extensions.insert(reason);
+                }
+                if let Some(original) = original {
+                    parts.extensions.insert(original.clone());
+                }
+                let config = EncodeConfig {
+                    title_case_headers: title_case,
+                    ..LIMITS
+                };
+                let date = Some(HeaderValue::from_static("now"));
+                let (bytes, _) =
+                    prepare_response_head(&mut parts, version, date, size, &Method::GET, config, Vec::new()).unwrap();
+                String::from_utf8(bytes).unwrap()
             };
-            let date = Some(HeaderValue::from_static("now"));
-            let (bytes, _) =
-                prepare_response_head(&mut parts, version, date, size, &Method::GET, config, Vec::new()).unwrap();
-            String::from_utf8(bytes).unwrap()
-        };
         let plain = "date: now\r\ncontent-length: 12\r\n\r\n";
         for (status, version, reason, line) in [
             (StatusCode::OK, Version::HTTP_11, None, "HTTP/1.1 200 OK"),
@@ -1188,10 +1186,30 @@ mod tests {
         }
         for (title_case, original, size, fields) in [
             (true, None, BodyMetadata::exact(12), "Date: now\r\nContent-Length: 12"),
-            (false, Some(&original), BodyMetadata::exact(12), "DATE: now\r\nContent-length: 12"),
-            (true, Some(&original), BodyMetadata::exact(12), "DATE: now\r\nContent-length: 12"),
-            (false, None, BodyMetadata::unknown(), "date: now\r\ntransfer-encoding: chunked"),
-            (true, None, BodyMetadata::unknown(), "Date: now\r\nTransfer-Encoding: chunked"),
+            (
+                false,
+                Some(&original),
+                BodyMetadata::exact(12),
+                "DATE: now\r\nContent-length: 12",
+            ),
+            (
+                true,
+                Some(&original),
+                BodyMetadata::exact(12),
+                "DATE: now\r\nContent-length: 12",
+            ),
+            (
+                false,
+                None,
+                BodyMetadata::unknown(),
+                "date: now\r\ntransfer-encoding: chunked",
+            ),
+            (
+                true,
+                None,
+                BodyMetadata::unknown(),
+                "Date: now\r\nTransfer-Encoding: chunked",
+            ),
         ] {
             assert_eq!(
                 encode(StatusCode::OK, Version::HTTP_11, None, title_case, original, size),
@@ -1426,7 +1444,6 @@ mod tests {
             .unwrap_err(),
             EncodeError::InvalidFraming
         );
-
     }
 
     #[test]
@@ -1447,14 +1464,7 @@ mod tests {
                 let request = {
                     let mut headers = headers.clone();
                     headers.insert(HOST, HeaderValue::from_static("example.test"));
-                    encode_request_head(
-                        Method::POST,
-                        "/".parse().unwrap(),
-                        version,
-                        headers,
-                        metadata,
-                        LIMITS,
-                    )
+                    encode_request_head(Method::POST, "/".parse().unwrap(), version, headers, metadata, LIMITS)
                 };
                 assert_eq!(request.map(|plan| plan.head.body), expected);
                 for method in [Method::GET, Method::HEAD] {
@@ -1583,7 +1593,8 @@ mod tests {
         }
     }
 
-    const LONG: &str = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789";
+    const LONG: &str =
+        "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789";
 
     #[test]
     fn forbidden_trailers_are_rejected() {

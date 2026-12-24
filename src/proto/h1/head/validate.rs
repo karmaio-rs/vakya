@@ -683,13 +683,24 @@ mod tests {
 
     #[test]
     fn every_target_has_one_form_and_only_its_methods() {
-        let form = |method: &Method, target: &'static str| validate_request_target(method, &Uri::from_static(target)).ok();
+        let form =
+            |method: &Method, target: &'static str| validate_request_target(method, &Uri::from_static(target)).ok();
         for (target, get, options, connect) in [
             ("/", Some(TargetForm::Origin), Some(TargetForm::Origin), None),
             ("/*?a=b", Some(TargetForm::Origin), Some(TargetForm::Origin), None),
             ("*", None, Some(TargetForm::Asterisk), None),
-            ("http://a.test", Some(TargetForm::Absolute), Some(TargetForm::Absolute), None),
-            ("http://a.test/b", Some(TargetForm::Absolute), Some(TargetForm::Absolute), None),
+            (
+                "http://a.test",
+                Some(TargetForm::Absolute),
+                Some(TargetForm::Absolute),
+                None,
+            ),
+            (
+                "http://a.test/b",
+                Some(TargetForm::Absolute),
+                Some(TargetForm::Absolute),
+                None,
+            ),
             ("a.test:80", None, None, Some(TargetForm::Authority)),
             ("a.test", None, None, None),
         ] {

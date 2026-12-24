@@ -8,9 +8,9 @@ use super::RequestSemantics;
 use super::{HeadError, HeadLimit, HeadLimits, ResponseHead};
 use crate::ext::ReasonPhrase;
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version};
 #[cfg(feature = "server")]
 use http::header::HOST;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version};
 use std::{marker::PhantomData, mem::MaybeUninit, slice};
 
 #[derive(Debug)]
@@ -198,8 +198,13 @@ impl HeadParser<RequestRole> {
         if let Some(header_case) = header_case {
             request.extensions_mut().insert(header_case);
         }
-        let semantics =
-            RequestSemantics::of(request.method(), request.uri(), request.version(), request.headers(), true)?;
+        let semantics = RequestSemantics::of(
+            request.method(),
+            request.uri(),
+            request.version(),
+            request.headers(),
+            true,
+        )?;
         if let Some(host) = semantics.replaced_host(request.uri())? {
             request.headers_mut().insert(HOST, host);
         }
@@ -454,7 +459,10 @@ mod tests {
             assert_eq!(headers.len(), 1);
             assert_eq!(headers[http::header::SERVER], "test");
             assert!(headers.capacity() >= expected);
-            assert!(expected != 0 || headers.capacity() < capacity, "the storage was used once");
+            assert!(
+                expected != 0 || headers.capacity() < capacity,
+                "the storage was used once"
+            );
         }
     }
 

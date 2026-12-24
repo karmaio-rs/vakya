@@ -55,31 +55,32 @@ compile_error!("the `client` and `server` features require a protocol feature: e
 #[cfg(all(feature = "http1", not(any(feature = "client", feature = "server"))))]
 use httparse as _;
 
-/// Declares items that exist only when a protocol and at least one role are enabled.
-macro_rules! cfg_proto {
-    ($($item:item)*) => {
-        $(
-            #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
-            $item
-        )*
-    };
-}
-
 pub use error::Error;
 #[doc(no_inline)]
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version};
 
-cfg_proto! {
-    mod trace;
-    mod proto;
-    mod io;
+// The next items need a protocol and at least one role. A macro that repeats the
+// condition would hide the files behind them from `cargo fmt`.
+#[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
+mod io;
+#[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
+mod proto;
+#[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
+mod trace;
 
-    #[cfg_attr(docsrs, doc(cfg(all(feature = "http1", any(feature = "client", feature = "server")))))]
-    pub mod connection;
+#[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "http1", any(feature = "client", feature = "server"))))
+)]
+pub mod connection;
 
-    #[cfg_attr(docsrs, doc(cfg(all(feature = "http1", any(feature = "client", feature = "server")))))]
-    pub mod upgrade;
-}
+#[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "http1", any(feature = "client", feature = "server"))))
+)]
+pub mod upgrade;
 
 #[cfg(test)]
 #[allow(dead_code)] // Unit-test feature sets use different transport helpers.

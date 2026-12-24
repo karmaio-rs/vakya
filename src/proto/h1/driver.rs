@@ -93,7 +93,8 @@ impl<FR, FW, SR, SW> Operations<'_, FR, FW, SR, SW> {
     where
         SR: Fn(R, Target, CancellationToken) -> FR,
     {
-        self.reading.set(Some((self.read)(reader, target, link.reading.token())));
+        self.reading
+            .set(Some((self.read)(reader, target, link.reading.token())));
     }
 
     pub(super) fn start_write<R, W, D>(&mut self, link: &Link<'_, R, W, D>, (writer, output): (W, Outbound<D>))
@@ -271,7 +272,6 @@ impl<D: IoBuf> Outbox<D> {
         self.room = Room::Free;
         (std::mem::take(&mut self.bytes), self.payload.take())
     }
-
 }
 
 /// What the body that we send is doing.
@@ -428,4 +428,3 @@ pub(super) fn arrived<C: ReceiveBody>(
         _ => Ok(incoming(mode)),
     }
 }
-

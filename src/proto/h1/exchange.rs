@@ -126,8 +126,7 @@ impl ExchangePolicy {
         if let Some(upgrade) = semantics.upgrade {
             if self.phase != ResponsePhase::AwaitingHead
                 || self.upgrade != Some(upgrade)
-                || (upgrade == UpgradeKind::Protocol
-                    && !upgrade_protocols_match(&self.offered_protocols, headers))
+                || (upgrade == UpgradeKind::Protocol && !upgrade_protocols_match(&self.offered_protocols, headers))
             {
                 return Err(Error::new(
                     ErrorKind::Upgrade,
@@ -207,10 +206,7 @@ mod tests {
                 ))
                 .unwrap();
             assert_eq!(action, HeadAction::Final);
-            assert_eq!(
-                state.outcome().unwrap(),
-                Outcome::Reusable
-            );
+            assert_eq!(state.outcome().unwrap(), Outcome::Reusable);
         }
     }
 
@@ -267,10 +263,7 @@ mod tests {
                 state.receive_head(response(reply)).unwrap().1,
                 HeadAction::Upgrade(kind)
             );
-            assert_eq!(
-                state.outcome().unwrap(),
-                Outcome::Handoff(kind)
-            );
+            assert_eq!(state.outcome().unwrap(), Outcome::Handoff(kind));
         }
         for request in [
             b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n".as_slice(),
@@ -297,10 +290,7 @@ mod tests {
         ] {
             let mut state = exchange(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n");
             state.receive_head(response(reply)).unwrap();
-            assert_eq!(
-                state.outcome().unwrap(),
-                Outcome::Close
-            );
+            assert_eq!(state.outcome().unwrap(), Outcome::Close);
         }
     }
 }

@@ -765,8 +765,7 @@ where
         if self.link.writes() {
             self.link.writing.cancel();
         }
-        let peer_closed =
-            matches!(&self.exchange, Some(exchange) if matches!(exchange.upload, Upload::Refused { .. }));
+        let peer_closed = matches!(&self.exchange, Some(exchange) if matches!(exchange.upload, Upload::Refused { .. }));
         self.span.outcome("close");
         self.report(ExchangeOutcome::Closed(CloseReason::BodyAbandonment));
         self.finish(false, peer_closed)

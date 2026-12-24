@@ -633,7 +633,12 @@ mod tests {
             for partly in [false, true] {
                 let mut link = link(Reader::new([]), &config);
                 link.outgoing.outbox.push(b"HEAD ".to_vec());
-                assert!(link.outgoing.outbox.push_frame(b"", vec![0; 100], Bytes::new()).is_none());
+                assert!(
+                    link.outgoing
+                        .outbox
+                        .push_frame(b"", vec![0; 100], Bytes::new())
+                        .is_none()
+                );
                 if partly {
                     let (writer, output) = link.transmission(true).unwrap();
                     assert_eq!(link.wrote(writer, Ok(7), output).unwrap(), Progress::Partly);

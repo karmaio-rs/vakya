@@ -345,7 +345,10 @@ pub(crate) struct Driving<'a>(&'a ConnectionControl);
 impl Drop for Driving<'_> {
     fn drop(&mut self) {
         let control = self.0;
-        control.shared.shutdown.set(control.shared.shutdown.get().graceful(None));
+        control
+            .shared
+            .shutdown
+            .set(control.shared.shutdown.get().graceful(None));
         control.wake();
         control.shared.trace.lifecycle("driver released");
     }

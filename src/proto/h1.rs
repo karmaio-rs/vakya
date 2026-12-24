@@ -4,9 +4,9 @@ use syntax::trim_ows;
 pub(crate) mod config;
 #[cfg(any(feature = "client", feature = "server"))]
 mod core;
+pub(super) mod decode;
 #[cfg(any(feature = "client", feature = "server"))]
 mod driver;
-pub(super) mod decode;
 pub(super) mod encode;
 pub(super) mod exchange;
 pub(super) mod head;
@@ -14,10 +14,10 @@ mod header_case;
 mod inline;
 #[cfg(any(feature = "client", feature = "server"))]
 mod link;
-#[cfg(any(feature = "client", feature = "server"))]
-mod transfer;
 #[cfg(feature = "server")]
 pub(crate) mod server;
+#[cfg(any(feature = "client", feature = "server"))]
+mod transfer;
 
 #[cfg(feature = "client")]
 pub(crate) mod client;

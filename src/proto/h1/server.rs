@@ -298,7 +298,10 @@ where
         let ended = poll_fn(|cx| {
             loop {
                 if let Poll::Ready((reader, filled)) = poll_slot(self.operations.reading.as_mut(), cx)
-                    && !matches!(self.connection.link.received(reader, filled), Ok(Arrival::Data | Arrival::Nothing))
+                    && !matches!(
+                        self.connection.link.received(reader, filled),
+                        Ok(Arrival::Data | Arrival::Nothing)
+                    )
                 {
                     self.connection.core.end_of_input();
                     if matches!(farewell, Farewell::Lingering(_)) {
@@ -382,7 +385,6 @@ where
             }
         }
     }
-
 }
 
 /// How far a connection is with ending in good order.

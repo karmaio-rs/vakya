@@ -3,11 +3,11 @@ mod scan;
 mod validate;
 
 use super::header_case::HeaderCaseMap;
-use crate::ext::ReasonPhrase;
+use super::{BodyMode, Persistence, UpgradeKind};
 #[cfg(test)]
 use super::{Expectation, TargetForm};
-use super::{BodyMode, Persistence, UpgradeKind};
 use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind};
+use crate::ext::ReasonPhrase;
 use http::{HeaderMap, Method, StatusCode, Uri, Version};
 #[cfg(any(feature = "client", feature = "server", test))]
 pub(super) use scan::HeadParser;
