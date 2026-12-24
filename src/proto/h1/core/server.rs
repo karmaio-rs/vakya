@@ -781,13 +781,15 @@ mod tests {
 
     #[test]
     fn a_limit_of_zero_reads_nothing_more() {
-        let mut core = Core::new(&Config::default(), 0);
-        let mut buffer = buffer();
-        push(&mut buffer, &post("Content-Length: 4", "bod"));
-        head_of(&mut core, &mut buffer).unwrap();
-        core.abandon_body(Some(&mut buffer));
-        assert_eq!(core.wants(), Want::Nothing);
-        assert!(answer(&mut core));
+        for (fields, arrived) in [("Content-Length: 4", "bod"), ("Transfer-Encoding: chunked", "4\r\nbo")] {
+            let mut core = Core::new(&Config::default(), 0);
+            let mut buffer = buffer();
+            push(&mut buffer, &post(fields, arrived));
+            head_of(&mut core, &mut buffer).unwrap();
+            core.abandon_body(Some(&mut buffer));
+            assert_eq!(core.wants(), Want::Nothing, "{fields}");
+            assert!(answer(&mut core), "{fields}");
+        }
     }
 
     #[test]

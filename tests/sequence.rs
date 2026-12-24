@@ -10,10 +10,12 @@ use karmaio::{
 };
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     convert::Infallible,
     io,
     net::SocketAddr,
     pin::pin,
+    rc::Rc,
     task::Poll,
     time::Duration,
 };
@@ -22,7 +24,7 @@ use support::{
     transport::{Gate, ObservedWriter, ReadStep, Reader, WriteStep, Writer},
 };
 use vakya::{
-    Request, Response,
+    HeaderMap, Request, Response,
     body::{Body, BodyExt, Empty, Frame, Full, Incoming},
     error::{Error, ErrorDetail, ErrorKind, TimeoutPhase},
     server::conn::http1::Builder,
@@ -160,6 +162,121 @@ fn the_next_frame_is_produced_while_the_last_one_is_written() {
         run.await.unwrap();
         assert_eq!(asked.get(), 6);
     });
+}
+
+/// Records every write, and marks where output was flushed.
+struct Writes(Rc<RefCell<Vec<String>>>);
+
+impl AsyncWrite for Writes {
+    async fn write<B: IoBuf>(&mut self, buffer: B) -> BufResult<usize, B> {
+        let text = String::from_utf8(buffer.as_init().to_vec()).unwrap();
+        self.0.borrow_mut().push(text);
+        BufResult(Ok(buffer.as_init().len()), buffer)
+    }
+
+    async fn write_vectored<V: IoVectoredBuf>(&mut self, buffers: V) -> BufResult<usize, V> {
+        let text = String::from_utf8(buffers.iter_slice().flatten().copied().collect()).unwrap();
+        let count = text.len();
+        self.0.borrow_mut().push(text);
+        BufResult(Ok(count), buffers)
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        self.0.borrow_mut().last_mut().unwrap().push('|');
+        Ok(())
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Yields its frames, and tells beforehand which data is the last. It then ends,
+/// or waits forever.
+struct Script {
+    frames: VecDeque<Frame<Bytes>>,
+    waits: bool,
+}
+
+impl Body for Script {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    async fn next_frame(&mut self) -> Result<Option<Frame<Bytes>>, Infallible> {
+        if self.frames.is_empty() && self.waits {
+            std::future::pending::<()>().await;
+        }
+        Ok(self.frames.pop_front())
+    }
+
+    fn is_end_stream(&self) -> bool {
+        !self.waits && self.frames.iter().all(|frame| frame.data_ref().is_none())
+    }
+}
+
+#[test]
+fn frames_leave_with_their_head_and_their_end_as_soon_as_they_can() {
+    const HEAD: &str = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+    let data = |length| Frame::data(Bytes::from(vec![b'.'; length]));
+    let large = ".".repeat(5000);
+    for (frames, waits, expected, fails) in [
+        (
+            vec![data(3)],
+            false,
+            vec![format!("{HEAD}3\r\n...\r\n0\r\n\r\n|")],
+            false,
+        ),
+        // Too large to be copied, and still one write.
+        (
+            vec![data(5000)],
+            false,
+            vec![format!("{HEAD}1388\r\n{large}\r\n0\r\n\r\n|")],
+            false,
+        ),
+        // The second frame is ready while the first is on its way.
+        (
+            vec![data(5000), data(3)],
+            false,
+            vec![
+                format!("{HEAD}1388\r\n{large}\r\n"),
+                "3\r\n...\r\n0\r\n\r\n|".to_owned(),
+            ],
+            false,
+        ),
+        // Nothing follows for now, so nothing is held back.
+        (vec![], true, vec![format!("{HEAD}|")], false),
+        (vec![data(3)], true, vec![format!("{HEAD}3\r\n...\r\n|")], false),
+        // It goes on after what it called its end.
+        (vec![data(3), Frame::trailers(HeaderMap::new())], false, vec![], true),
+    ] {
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let body = Cell::new(Some(Script {
+            frames: frames.into(),
+            waits,
+        }));
+        karmaio::Runtime::new().unwrap().block_on(async {
+            let service =
+                service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(body.take().unwrap())));
+            let reader = Reader::new([ReadStep::Data(REQUEST.into()), ReadStep::Wait(Gate::default())]);
+            let mut builder = Builder::new();
+            builder.auto_date(false);
+            let mut run = pin!(
+                builder
+                    .serve_connection((reader, Writes(writes.clone())), service)
+                    .run()
+            );
+            match poll(run.as_mut()) {
+                Poll::Ready(result) => {
+                    assert!(fails);
+                    assert_eq!(result.unwrap_err().kind(), ErrorKind::LocalMessage);
+                }
+                Poll::Pending => {
+                    assert!(!fails);
+                    assert_eq!(*writes.borrow(), expected);
+                }
+            }
+        });
+    }
 }
 
 #[test]

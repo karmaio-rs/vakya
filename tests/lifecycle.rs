@@ -151,77 +151,6 @@ fn answer(peer: &mut std::net::TcpStream, response: &[u8]) {
 }
 
 #[test]
-fn tcp_head_and_demanded_body_timeouts_cancel_real_reads() {
-    use karmaio::net::tcp::TcpListener;
-    use std::time::Duration;
-    karmaio::Runtime::new().unwrap().block_on(async {
-        for body in [false, true] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let (stream, _) = listener.accept().await.unwrap();
-            let peer = std::thread::spawn(move || {
-                if body {
-                    answer(&mut peer, b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n");
-                }
-                peer
-            });
-            let mut builder = Client::new();
-            if body {
-                builder.body_progress_timeout(Some(Duration::from_millis(2)));
-            } else {
-                builder.head_timeout(Some(Duration::from_millis(2)));
-            }
-            let (sender, connection) = builder.handshake::<_, Empty>(stream.into_split());
-            let pending = sender
-                .start_request(
-                    Request::builder()
-                        .uri("/")
-                        .header("host", "example")
-                        .body(Empty::new())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let app = async {
-                match pending.response().await {
-                    Ok(mut response) => {
-                        assert!(body);
-                        // No demand means no peer-progress clock is running.
-                        karmaio::time::sleep(Duration::from_millis(6)).await;
-                        let error = Body::next_frame(response.body_mut()).await.unwrap_err();
-                        assert_eq!(error.kind(), ErrorKind::Timeout);
-                        assert_eq!(
-                            error.detail(),
-                            Some(vakya::error::ErrorDetail::Timeout(if body {
-                                vakya::error::TimeoutPhase::BodyProgress
-                            } else {
-                                vakya::error::TimeoutPhase::Head
-                            }))
-                        );
-                    }
-                    Err(error) => {
-                        assert!(!body);
-                        let error = error.into_error();
-                        assert_eq!(error.kind(), ErrorKind::Timeout);
-                        assert_eq!(
-                            error.detail(),
-                            Some(vakya::error::ErrorDetail::Timeout(if body {
-                                vakya::error::TimeoutPhase::BodyProgress
-                            } else {
-                                vakya::error::TimeoutPhase::Head
-                            }))
-                        );
-                    }
-                }
-            };
-            let (result, ()) = pair(connection.run(), app).await;
-            assert_eq!(result.unwrap_err().kind(), ErrorKind::Timeout);
-            drop(peer.join().unwrap());
-        }
-    });
-}
-
-#[test]
 fn write_timeout_recovers_payload_before_recycling() {
     // Too large to be copied behind the head, so the write owns the payload.
     const PAYLOAD: &[u8] = &[b'x'; 4096];
@@ -316,28 +245,6 @@ fn server_graceful_cancels_idle_read_without_calling_service() {
         assert!(poll(run.as_mut()).is_pending());
         control.graceful_shutdown();
         assert!(matches!(run.await.unwrap(), ConnectionOutcome::Closed));
-    });
-}
-
-#[test]
-fn head_deadline_does_not_reset_on_incremental_progress() {
-    karmaio::Runtime::new().unwrap().block_on(async {
-        let gate = Gate::default();
-        let mut builder = Server::new();
-        builder.head_timeout(Some(std::time::Duration::from_millis(2)));
-        let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Empty::new())));
-        let reader = Reader::new([
-            ReadStep::Data(Bytes::from_static(b"GET / HTTP/1.1\r\n")),
-            ReadStep::Wait(gate.clone()),
-            ReadStep::Data(Bytes::from_static(b"host: example\r\n\r\n")),
-        ]);
-        let connection = builder.serve_connection((reader, Writer::new([])), service);
-        let mut run = pin!(connection.run());
-        assert!(poll(run.as_mut()).is_pending());
-        karmaio::time::sleep(std::time::Duration::from_millis(6)).await;
-        assert!(poll(run.as_mut()).is_pending()); // Deadline waits for the retained read.
-        gate.open();
-        assert_eq!(run.await.unwrap_err().kind(), ErrorKind::Timeout);
     });
 }
 

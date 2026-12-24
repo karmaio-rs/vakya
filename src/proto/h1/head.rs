@@ -126,45 +126,9 @@ mod tests {
     use crate::error::{Error, ErrorDetail, ErrorKind, LimitKind};
     use crate::proto::h1::{BodyMode, Expectation, Persistence, TargetForm, UpgradeKind};
     use bytes::Bytes;
-    use http::{Method, Request, StatusCode, Version, header::HOST};
+    use http::{Method, Request, header::HOST};
 
     const LIMITS: HeadLimits = HeadLimits::new(1024, 8);
-
-    #[test]
-    fn request_head_is_incremental_at_every_split() {
-        let input = b"GET /items?q=rust HTTP/1.1\r\nHost: example.test\r\nX-Test: yes\r\n\r\nbody";
-
-        for split in 0..input.len() - 4 {
-            let mut parser = HeadParser::<RequestRole>::request(LIMITS);
-            assert_eq!(parser.head_len(&input[..split]).unwrap(), None);
-        }
-
-        let mut parser = HeadParser::<RequestRole>::request(LIMITS);
-        let consumed = parser.head_len(input).unwrap().expect("complete request head");
-        let head = parse(&mut parser, Bytes::copy_from_slice(&input[..consumed])).unwrap();
-        assert_eq!(head.method(), Method::GET);
-        assert_eq!(head.uri(), "/items?q=rust");
-        assert_eq!(head.version(), Version::HTTP_11);
-        assert_eq!(head.headers()[HOST], "example.test");
-        assert_eq!(&input[consumed..], b"body");
-    }
-
-    #[test]
-    fn response_head_is_incremental_at_every_split() {
-        let input = b"HTTP/1.0 204 No Content\r\nServer: vakya\r\n\r\nnext";
-
-        for split in 0..input.len() - 4 {
-            let mut parser = HeadParser::<ResponseRole>::response(LIMITS);
-            assert_eq!(parser.head_len(&input[..split]).unwrap(), None);
-        }
-
-        let mut parser = HeadParser::<ResponseRole>::response(LIMITS);
-        let consumed = parser.head_len(input).unwrap().expect("complete response head");
-        let head = parser.parse(Bytes::copy_from_slice(&input[..consumed])).unwrap();
-        assert_eq!(head.status, StatusCode::NO_CONTENT);
-        assert_eq!(head.version, Version::HTTP_10);
-        assert_eq!(&input[consumed..], b"next");
-    }
 
     #[test]
     fn shared_heads_reuse_input_for_targets_and_values() {

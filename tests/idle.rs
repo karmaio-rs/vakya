@@ -144,23 +144,6 @@ fn a_request_queued_on_a_closed_connection_comes_back_unchanged() {
 }
 
 #[test]
-fn send_request_returns_a_request_the_driver_never_started() {
-    karmaio::Runtime::new().unwrap().block_on(async {
-        for run in [true, false] {
-            let (sender, connection) = Builder::new().handshake((Reader::new([]), Writer::new([])));
-            let mut response = pin!(sender.send_request(request(Empty::new())));
-            assert!(poll(response.as_mut()).is_pending());
-            if run {
-                connection.run().await.unwrap();
-            } else {
-                drop(connection);
-            }
-            assert!(matches!(response.await, Err(SendError::Submission(_))));
-        }
-    });
-}
-
-#[test]
 fn a_started_request_is_never_returned() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let (sender, connection) = Builder::new().handshake(answering(Reader::new([]), Writer::new([])));

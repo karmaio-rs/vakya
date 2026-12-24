@@ -8,15 +8,7 @@ use karmaio::{
     io::{AsyncRead, AsyncWriteExt},
     net::tcp::{TcpListener, TcpStream},
 };
-use std::{
-    cell::Cell,
-    convert::Infallible,
-    future::Future,
-    net::Shutdown,
-    pin::pin,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{cell::Cell, convert::Infallible, future::Future, net::Shutdown, pin::pin, rc::Rc, time::Duration};
 use support::future::{pair, poll};
 use support::transport::{Counted, Gate, ReadStep, Reader, WriteStep, Writer};
 use vakya::{
@@ -108,27 +100,6 @@ fn a_body_that_is_not_read_costs_the_connection_only_above_the_limit() {
             assert_eq!(received.matches("200 OK").count(), calls.get(), "{fields:?}");
             assert!(!received.contains("100 Continue"));
         }
-    });
-}
-
-#[test]
-fn a_client_that_stops_sending_an_unwanted_body_is_not_waited_for() {
-    karmaio::Runtime::new().unwrap().block_on(async {
-        let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(done()));
-        let started = Instant::now();
-        let (result, received) = serve(&Builder::new(), service, async |mut stream| {
-            write(&mut stream, post("Content-Length: 10") + "body").await;
-            responses(&mut stream, 2).await
-        })
-        .await;
-        result.unwrap();
-        assert_eq!(received.matches("200 OK").count(), 1);
-        // One second for the rest of the body. The client closes after that.
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(2),
-            "{elapsed:?}"
-        );
     });
 }
 

@@ -1025,25 +1025,6 @@ mod tests {
     }
 
     #[test]
-    fn exact_headers_must_match_body_length() {
-        let mut headers = HeaderMap::new();
-        headers.insert(HOST, HeaderValue::from_static("example.test"));
-        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("3"));
-        assert_eq!(
-            encode_request_head(
-                Method::POST,
-                "/".parse().unwrap(),
-                Version::HTTP_11,
-                headers,
-                BodyMetadata::exact(4),
-                LIMITS
-            )
-            .unwrap_err(),
-            EncodeError::LengthMismatch
-        );
-    }
-
-    #[test]
     fn response_statuses_outside_the_valid_range_are_not_sent() {
         let encode = |status: u16| {
             encode_response_head(

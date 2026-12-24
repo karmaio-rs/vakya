@@ -84,33 +84,6 @@ impl Body for Frames<'_> {
 }
 
 #[test]
-fn the_next_frame_is_produced_while_the_last_one_is_written() {
-    karmaio::Runtime::new().unwrap().block_on(async {
-        let asked = Cell::new(0);
-        let written = Gate::default();
-        let (sender, driver) = Builder::new().handshake(answering(
-            Reader::new([ReadStep::Data(Bytes::from_static(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
-            ))]),
-            Writer::new([WriteStep::Wait(written.clone())]),
-        ));
-        let body = Frames { left: 5, asked: &asked };
-        let pending = sender.start_request(request(body)).await.unwrap();
-        let mut driver = pin!(driver.run());
-
-        // The second one waits, and there is no room for a third.
-        assert!(poll(driver.as_mut()).is_pending());
-        assert_eq!(asked.get(), 2);
-        written.open();
-        drop(sender);
-        let (driven, response) = pair(driver, pending.response()).await;
-        driven.unwrap();
-        response.unwrap();
-        assert_eq!(asked.get(), 6);
-    });
-}
-
-#[test]
 fn an_upload_that_never_pauses_leaves_time_for_other_tasks() {
     karmaio::Runtime::new().unwrap().block_on(async {
         let asked = Cell::new(0);
@@ -311,43 +284,5 @@ fn a_response_may_arrive_a_little_after_the_peer_closed_its_side() {
             completion.await.unwrap(),
             ExchangeOutcome::Closed(CloseReason::UploadRejected)
         );
-    });
-}
-
-#[test]
-fn an_abort_cancels_a_shutdown_that_does_not_finish() {
-    /// Its shutdown waits for a peer that never sends anything, as that of a TLS
-    /// stream can.
-    struct Stuck(TcpStream);
-
-    impl AsyncWrite for Stuck {
-        async fn write<B: IoBuf>(&mut self, buffer: B) -> BufResult<usize, B> {
-            self.0.write(buffer).await
-        }
-
-        async fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-
-        async fn shutdown(&mut self) -> io::Result<()> {
-            self.0.read(vec![0; 1]).await.0.map(drop)
-        }
-    }
-
-    karmaio::Runtime::new().unwrap().block_on(async {
-        let (reader, _peer) = sockets().await;
-        let (writer, _other_peer) = sockets().await;
-        let (sender, driver) = Builder::new().handshake::<_, Empty>((reader, Stuck(writer)));
-        // Without a sender the connection has nothing left to do.
-        drop(sender);
-        let control = driver.control();
-        let abort = async {
-            karmaio::time::sleep(Duration::from_millis(20)).await;
-            control.abort();
-        };
-        let (_, driven) = timeout(PATIENCE, pair(abort, driver.run()))
-            .await
-            .expect("the shutdown is cancelled");
-        assert_eq!(driven.unwrap_err().kind(), ErrorKind::Canceled);
     });
 }

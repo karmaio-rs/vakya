@@ -557,16 +557,11 @@ where
 mod tests {
     use super::*;
     use crate::{
-        body::{SizeHint, TrailerHint},
-        proto::h1::{
-            BodyMode,
-            encode::{BodyEncoder, BodyMetadata, EncodeConfig},
-            transfer::read,
-        },
+        proto::h1::transfer::read,
         test_transport::{Gate, ReadStep, Reader, Writer},
     };
     use bytes::Bytes;
-    use std::{collections::VecDeque, future::poll_fn, pin::pin, task::Waker};
+    use std::{future::poll_fn, pin::pin};
 
     fn link<R: AsyncRead + 'static>(reader: R, config: &Config) -> Link<R, Writer, Vec<u8>> {
         Link::new(reader, Writer::new([]), config, 16)
@@ -593,163 +588,6 @@ mod tests {
         })
         .await;
         link.received(reader, filled)
-    }
-
-    enum Step {
-        Data(Vec<u8>),
-        Trailers,
-        Fail,
-        Wait,
-    }
-
-    /// Follows its script, then ends.
-    struct Script {
-        steps: VecDeque<Step>,
-        /// Whether it tells beforehand that its last data is the last.
-        announces_end: bool,
-        recycled: usize,
-    }
-
-    impl Body for Script {
-        type Data = Vec<u8>;
-        type Error = io::Error;
-
-        async fn next_frame(&mut self) -> Result<Option<Frame<Vec<u8>>>, io::Error> {
-            match self.steps.pop_front() {
-                None => Ok(None),
-                Some(Step::Data(data)) => Ok(Some(Frame::data(data))),
-                Some(Step::Trailers) => Ok(Some(Frame::trailers(http::HeaderMap::new()))),
-                Some(Step::Fail) => Err(io::Error::other("body failed")),
-                Some(Step::Wait) => std::future::pending().await,
-            }
-        }
-
-        fn is_end_stream(&self) -> bool {
-            self.announces_end
-                && self
-                    .steps
-                    .iter()
-                    .all(|step| matches!(step, Step::Fail | Step::Trailers))
-        }
-
-        fn recycle(&mut self, _: Vec<u8>) {
-            self.recycled += 1;
-        }
-    }
-
-    /// Produces a body behind a head, and submits as a driver does. Returns each
-    /// submission, whether it was flushed, and the outcome if there was one.
-    #[allow(clippy::type_complexity)]
-    fn send(
-        mode: BodyMode,
-        announces_end: bool,
-        steps: impl IntoIterator<Item = Step>,
-    ) -> (Vec<(String, bool)>, Option<(Result<(), Error>, usize)>) {
-        let metadata = BodyMetadata {
-            size: SizeHint::new(),
-            trailers: TrailerHint::MayHave,
-        };
-        let mut message = Output::Body(BodyEncoder::new(mode, metadata, EncodeConfig::new(1024, 1024)).unwrap());
-        let config = Config::default();
-        karmaio::Runtime::new().unwrap().block_on(async {
-            let mut link = link(Reader::new([]), &config);
-            let mut head = Vec::with_capacity(64);
-            head.extend_from_slice(b"HEAD ");
-            link.outgoing.outbox.push(head);
-            let mut body = Script {
-                steps: steps.into_iter().collect(),
-                announces_end,
-                recycled: 0,
-            };
-            let mut submissions = Vec::new();
-            let result = loop {
-                if !link.has_room(&mut body, &message) {
-                    submissions.extend(submit(&mut link, &message));
-                    continue;
-                }
-                let frame = match pin!(body.next_frame()).poll(&mut Context::from_waker(Waker::noop())) {
-                    Poll::Ready(frame) => frame,
-                    Poll::Pending => {
-                        submissions.extend(submit(&mut link, &message));
-                        return (submissions, None);
-                    }
-                };
-                let result = match frame {
-                    Ok(Some(frame)) => link.offer(frame, &mut body, &mut message),
-                    Ok(None) => break link.end_body(&mut message),
-                    Err(error) => Err(Error::with_source(ErrorKind::Body, "failed", error)),
-                };
-                if result.is_err() {
-                    break result;
-                }
-            };
-            submissions.extend(submit(&mut link, &message));
-            link.reclaim(&mut body);
-            assert_eq!(link.outgoing.lent, 0);
-            (submissions, Some((result, body.recycled)))
-        })
-    }
-
-    /// Submits what waits, and completes it at once.
-    fn submit(link: &mut Link<Reader, Writer, Vec<u8>>, message: &Output) -> Option<(String, bool)> {
-        let (writer, output, _) = link.transmission(message.sent_all())?;
-        let mut text = output.bytes.clone();
-        if let Some((data, tail)) = &output.payload {
-            text.extend_from_slice(data);
-            text.extend_from_slice(tail);
-        }
-        let flush = output.flush;
-        assert_eq!(link.wrote(writer, Ok(text.len()), output).unwrap(), Progress::All);
-        Some((String::from_utf8(text).unwrap(), flush))
-    }
-
-    fn data(length: usize) -> Step {
-        Step::Data(vec![b'.'; length])
-    }
-
-    #[test]
-    fn a_ready_body_leaves_with_its_head_in_one_write() {
-        let dots = ".".repeat(100);
-        for (mode, length, expected) in [
-            (BodyMode::Fixed(3), 3, "HEAD ...".to_owned()),
-            (BodyMode::Chunked, 3, "HEAD 3\r\n...\r\n0\r\n\r\n".to_owned()),
-            // Too large to be copied, and still one write.
-            (BodyMode::Chunked, 100, format!("HEAD 64\r\n{dots}\r\n0\r\n\r\n")),
-        ] {
-            let (submissions, outcome) = send(mode, true, [data(length)]);
-            assert_eq!(submissions, [(expected, true)]);
-            let (result, recycled) = outcome.unwrap();
-            result.unwrap();
-            assert_eq!(recycled, 1);
-        }
-    }
-
-    #[test]
-    fn output_is_flushed_when_nothing_follows_at_once() {
-        let (submissions, outcome) = send(BodyMode::Chunked, false, [Step::Wait]);
-        assert!(outcome.is_none());
-        assert_eq!(submissions, [("HEAD ".to_owned(), true)]);
-        // The second frame is ready while the first is on its way.
-        let (submissions, outcome) = send(BodyMode::Fixed(4), true, [data(2), data(2)]);
-        assert_eq!(submissions, [("HEAD ..".to_owned(), false), ("..".to_owned(), true)]);
-        assert_eq!(outcome.unwrap().1, 2);
-    }
-
-    #[test]
-    fn a_body_that_does_not_keep_its_word_fails() {
-        for (announces_end, steps, kind) in [
-            // It fails, before and after the last frame.
-            (false, vec![data(2), Step::Fail], ErrorKind::Body),
-            (true, vec![data(2), Step::Fail], ErrorKind::Body),
-            // It goes on after its end.
-            (false, vec![Step::Trailers, data(1)], ErrorKind::LocalMessage),
-            (true, vec![data(2), Step::Trailers], ErrorKind::LocalMessage),
-        ] {
-            let (_, outcome) = send(BodyMode::Chunked, announces_end, steps);
-            assert_eq!(outcome.unwrap().0.unwrap_err().kind(), kind);
-        }
-        let (_, outcome) = send(BodyMode::Fixed(3), false, [data(2)]);
-        assert_eq!(outcome.unwrap().0.unwrap_err().kind(), ErrorKind::LocalMessage);
     }
 
     #[test]

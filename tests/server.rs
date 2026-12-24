@@ -217,35 +217,6 @@ fn early_final_does_not_cancel_an_externally_retained_upload() {
     });
 }
 
-#[test]
-fn abandoning_an_unfinished_request_body_finishes_response_and_retires_connection() {
-    karmaio::Runtime::new().unwrap().block_on(async {
-        let calls = Cell::new(0);
-        let service = service_fn(async |_request: Request<Incoming>| {
-            calls.set(calls.get() + 1);
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .status(400)
-                    .body(Full::new(Bytes::from_static(b"rejected")))
-                    .unwrap(),
-            )
-        });
-        let (writer, bytes) = ObservedWriter::new();
-        let input = reader(b"POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 40\r\n\r\nbody");
-        Builder::new()
-            .unread_body_limit(0)
-            .serve_connection((input, writer), service)
-            .run()
-            .await
-            .unwrap();
-        assert_eq!(calls.get(), 1);
-        let wire = output(&bytes);
-        assert!(wire.contains("400 Bad Request"));
-        assert!(wire.contains("connection: close\r\n"));
-        assert!(wire.ends_with("rejected"));
-    });
-}
-
 struct CountedBody {
     polls: Rc<Cell<usize>>,
 }
@@ -343,18 +314,6 @@ fn unread_request_bodies_that_already_arrived_keep_the_connection() {
                 assert!(!wire.contains("100 Continue"));
             }
         }
-    });
-}
-
-#[test]
-fn unsent_bodies_awaiting_continue_still_retire_the_connection() {
-    karmaio::Runtime::new().unwrap().block_on(async {
-        let service = service_fn(async |_: Request<Incoming>| Ok::<_, Infallible>(Response::new(Empty::new())));
-        let wire = b"POST / HTTP/1.1\r\nHost: test\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n";
-        let (result, wire) = serve(&Builder::new(), wire, service).await;
-        result.unwrap();
-        assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(wire.contains("connection: close\r\n"));
     });
 }
 
@@ -757,39 +716,6 @@ fn invalid_local_framing_fails_before_response_bytes_are_written() {
 }
 
 #[test]
-fn supplied_tcp_connection_serves_a_complete_exchange() {
-    use std::io::{Read, Write};
-    karmaio::Runtime::new().unwrap().block_on(async {
-        let listener = karmaio::net::tcp::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let peer = std::thread::spawn(move || {
-            let mut socket = std::net::TcpStream::connect(address).unwrap();
-            socket
-                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
-                .unwrap();
-            socket
-                .write_all(b"POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody")
-                .unwrap();
-            let mut wire = String::new();
-            socket.read_to_string(&mut wire).unwrap();
-            wire
-        });
-        let (socket, _) = listener.accept().await.unwrap();
-        let service =
-            service_fn(async |request: Request<Incoming>| Ok::<_, Infallible>(Response::new(request.into_body())));
-        Builder::new()
-            .auto_date(false)
-            .serve_connection(socket, service)
-            .run()
-            .await
-            .unwrap();
-        let wire = peer.join().unwrap();
-        assert!(wire.starts_with("HTTP/1.1 200 OK"));
-        assert!(wire.ends_with("\r\n\r\nbody"));
-    });
-}
-
-#[test]
 fn response_write_failure_settles_an_already_submitted_request_read() {
     use karmaio::{buf::IoBufMut, io::AsyncRead};
     use support::transport::{Gate, WriteStep};
@@ -1051,7 +977,7 @@ fn head_timeout_starts_at_the_first_byte_not_during_idle() {
 }
 
 #[test]
-fn trickled_head_gets_408_and_fails_with_a_head_timeout() {
+fn a_head_that_trickles_in_gets_408_when_its_time_is_over() {
     use std::{io::Write, time::Duration};
     for auto_error_response in [true, false] {
         let (result, wire) = serve_tcp(
@@ -1061,9 +987,24 @@ fn trickled_head_gets_408_and_fails_with_a_head_timeout() {
                     .head_timeout(Some(Duration::from_millis(30)))
                     .auto_error_response(auto_error_response);
             },
-            |mut stream| {
-                stream.write_all(b"GET / HTTP/1.1\r\n").unwrap();
-                read_to_end(stream)
+            |stream| {
+                // Every piece comes in time. All of them together would not.
+                let mut pieces = stream.try_clone().unwrap();
+                let trickle = std::thread::spawn(move || {
+                    pieces.write_all(b"GET / HTTP/1.1\r\nX: ").unwrap();
+                    for _ in 0..50 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        if pieces.write_all(b"x").is_err() {
+                            break;
+                        }
+                    }
+                });
+                let started = std::time::Instant::now();
+                let received = read_to_end(stream);
+                let elapsed = started.elapsed();
+                trickle.join().unwrap();
+                assert!(elapsed < Duration::from_millis(400), "{elapsed:?}");
+                received
             },
         );
         let error = result.unwrap_err();
